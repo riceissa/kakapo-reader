@@ -1,0 +1,170 @@
+// File history: where you were in every document you've read, so reopening
+// one (double click, Ctrl+O, Ctrl+T, the command line) comes back at the
+// same page, zoom and sidebar state, like SumatraPDF. Also the list behind
+// Ctrl+R (recent files). #included from main.c, after session.c.
+//
+// Lives next to the session, at $XDG_STATE_HOME/kakapo-reader/history.
+// Plain text, one line per file, most recent first:
+//
+//   file <last opened, unix time in ms> <zoom %> <page> <y offset in page, pt> <center x, pt> sidebar=<0/1> <path>
+//
+// Updated when a document is closed (tab closed, replaced by Ctrl+O, quit)
+// and when one is opened. Tabs restored from the session use the session's
+// positions, which are newer. Keeps the HISTORY_MAX_FILES most recent.
+
+#include <time.h>
+
+constexpr int HISTORY_MAX_FILES = 1000;
+
+typedef struct {
+    char   *path;
+    int64_t last_opened; // unix time, milliseconds (seconds tie too easily)
+    int     zoom_pct;
+    int     page;
+    float   offset, center_x;
+    bool    sidebar_open;
+} HistoryEntry;
+
+static HistoryEntry *history;
+static int  history_count, history_cap;
+static bool history_loaded;
+
+static bool history_path(char *out, size_t size) {
+    char session[PATH_MAX];
+    if (!session_path(session, sizeof(session), true)) return false;
+    char *slash = strrchr(session, '/');
+    if (!slash) return false;
+    *slash = 0;
+    int n = snprintf(out, size, "%s/history", session);
+    return n > 0 && (size_t)n < size;
+}
+
+static HistoryEntry *history_find(const char *path) {
+    for (int i = 0; i < history_count; i++) {
+        if (strcmp(history[i].path, path) == 0) return &history[i];
+    }
+    return nullptr;
+}
+
+static void history_load(void) {
+    if (history_loaded) return;
+    history_loaded = true;
+    char path[PATH_MAX];
+    if (!history_path(path, sizeof(path))) return;
+    FILE *f = fopen(path, "r");
+    if (!f) return; // no history yet
+
+    char line[PATH_MAX + 256];
+    while (fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\r\n")] = 0;
+        long long last;
+        int zoom_pct, page, sidebar, used = 0;
+        float offset, center_x;
+        if (sscanf(line, "file %lld %d %d %f %f sidebar=%d %n", &last, &zoom_pct, &page, &offset, &center_x,
+                   &sidebar, &used) != 6 || used == 0 || !line[used]) {
+            continue; // comment, blank or damaged line
+        }
+        const char *file = line + used;
+        if (history_find(file)) continue; // keep the first (most recent)
+        if (history_count == history_cap) {
+            history_cap = history_cap ? history_cap * 2 : 256;
+            history = realloc(history, history_cap * sizeof(*history));
+        }
+        history[history_count++] = (HistoryEntry){
+            .path = strdup(file), .last_opened = last, .zoom_pct = zoom_pct, .page = page,
+            .offset = offset, .center_x = center_x, .sidebar_open = sidebar != 0,
+        };
+    }
+    fclose(f);
+}
+
+static int compare_history(const void *a, const void *b) {
+    const HistoryEntry *x = a, *y = b;
+    return (x->last_opened < y->last_opened) - (x->last_opened > y->last_opened); // newest first
+}
+
+static void history_save(void) {
+    if (!history_loaded) return; // nothing changed
+    char path[PATH_MAX], tmp[PATH_MAX + 8];
+    if (!history_path(path, sizeof(path))) return;
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+
+    qsort(history, history_count, sizeof(*history), compare_history);
+    if (history_count > HISTORY_MAX_FILES) {
+        for (int i = HISTORY_MAX_FILES; i < history_count; i++) free(history[i].path);
+        history_count = HISTORY_MAX_FILES;
+    }
+
+    FILE *f = fopen(tmp, "w");
+    if (!f) {
+        fprintf(stderr, "warning: could not save history to '%s': %s\n", tmp, strerror(errno));
+        return;
+    }
+    fprintf(f, "# kakapo-reader file history, most recent first\n");
+    for (int i = 0; i < history_count; i++) {
+        const HistoryEntry *h = &history[i];
+        fprintf(f, "file %lld %d %d %.2f %.2f sidebar=%d %s\n", (long long)h->last_opened, h->zoom_pct, h->page,
+                h->offset, h->center_x, h->sidebar_open ? 1 : 0, h->path);
+    }
+    bool ok = fflush(f) == 0;
+    ok = fclose(f) == 0 && ok;
+    if (!ok || rename(tmp, path) != 0) {
+        fprintf(stderr, "warning: could not save history to '%s': %s\n", path, strerror(errno));
+        remove(tmp);
+    }
+}
+
+// Record where we are in r's document (and that it was just open).
+static void history_remember(const Reader *r) {
+    if (!r->doc) return;
+    history_load();
+    HistoryEntry *h = history_find(r->path);
+    if (!h) {
+        if (history_count == history_cap) {
+            history_cap = history_cap ? history_cap * 2 : 256;
+            history = realloc(history, history_cap * sizeof(*history));
+        }
+        h = &history[history_count++];
+        *h = (HistoryEntry){ .path = strdup(r->path) };
+    }
+    int page = reader_current_page(r);
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    h->last_opened  = (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+    h->zoom_pct     = (int)SDL_roundf(ZOOM_LEVELS[r->zoom] * 100.0f);
+    h->page         = page;
+    h->offset       = r->scroll_y - r->page_top[page];
+    h->center_x     = r->center_x;
+    h->sidebar_open = r->sidebar_open;
+}
+
+// A document was just opened: put it back where it was last time, if it's
+// been read before. Then note that it's open now.
+static void history_restore(Reader *r) {
+    if (!r->doc) return;
+    history_load();
+    const HistoryEntry *h = history_find(r->path);
+    if (h) {
+        r->zoom         = zoom_index_for_percent(h->zoom_pct);
+        int page        = SDL_clamp(h->page, 0, r->page_count - 1);
+        r->scroll_y     = r->page_top[page] + h->offset;
+        r->center_x     = h->center_x;
+        r->sidebar_open = h->sidebar_open;
+    }
+    history_remember(r);
+}
+
+// Up to `max` recently opened files that still exist, newest first, minus
+// `exclude` (the document already in this tab). The strings belong to the
+// history.
+static int history_recent(const char **out, int max, const char *exclude) {
+    history_load();
+    qsort(history, history_count, sizeof(*history), compare_history);
+    int n = 0;
+    for (int i = 0; i < history_count && n < max; i++) {
+        if (exclude && strcmp(history[i].path, exclude) == 0) continue;
+        struct stat st;
+        if (stat(history[i].path, &st) == 0 && S_ISREG(st.st_mode)) out[n++] = history[i].path;
+    }
+    return n;
+}

@@ -20,6 +20,7 @@
 //   PageUp/PageDown, Space    scroll by a screenful
 //   Home/End                  start/end of document
 //   Ctrl+O                    open another file in this tab (see open_dialog.c)
+//   Ctrl+R                    open a recently read file in this tab (see history.c)
 //   Ctrl+T                    new tab (opens the open dialog; Esc closes the tab again)
 //   Ctrl+W                    close tab (quits on the last one)
 //   Ctrl+Tab                  previous tab in recently-used order (hold Ctrl,
@@ -800,6 +801,9 @@ static void reader_close(Reader *r) {
 #include "toolbar.c"
 #include "sidebar.c"
 
+static void history_remember(const Reader *r); // history.c
+static void history_save(void);
+
 // --- Tabs -------------------------------------------------------------------
 //
 // Each tab is a whole Reader (document, view and selection). A tab with no
@@ -864,6 +868,10 @@ static int tabs_add_blank(const Reader *like) {
 // active. Leaves tab_count == 0 when closing the last tab.
 static void tabs_close(int i) {
     tabs_end_cycle();
+    if (tabs[i].doc) {
+        history_remember(&tabs[i]); // so reopening it later comes back here
+        history_save();
+    }
     reader_close(&tabs[i]);
     memmove(&tabs[i], &tabs[i + 1], (tab_count - i - 1) * sizeof(tabs[0]));
 
@@ -900,6 +908,7 @@ static const char *tab_title(const Reader *r) {
 }
 
 #include "session.c"
+#include "history.c"
 
 // Open `path` in a new tab and switch to it, or just switch to it if it's
 // already open. Returns false (and says why on stderr) if it can't be opened.
@@ -924,6 +933,7 @@ static bool tabs_open_path(const char *path) {
     }
     printf("opened '%s' (%d pages)\n", fresh.path, fresh.page_count);
     if (tab_count > 0) fresh.max_texture_size = tabs[0].max_texture_size;
+    history_restore(&fresh); // back where it was last time, if read before
     tabs[tab_count] = fresh;
     mru[tab_count] = tab_count;
     tab_count++;
@@ -1228,9 +1238,21 @@ int main(int argc, char **argv) {
                     }
                     dialog_for_new_tab = false;
                     break;
+                case OPEN_ACTION_TOGGLE_RECENT:
+                    if (open_dialog.recent_mode) {
+                        open_dialog_begin(&open_dialog, open_dialog.doc_path);
+                    } else {
+                        static const char *recent[HISTORY_MAX_FILES];
+                        int n = history_recent(recent, HISTORY_MAX_FILES, reader->doc ? reader->path : nullptr);
+                        open_dialog_begin_recent(&open_dialog, open_dialog.doc_path, recent, n);
+                    }
+                    break;
                 case OPEN_ACTION_OPEN_FILE:
+                    if (reader->doc) history_remember(reader); // the document being replaced
                     if (reader_replace(reader, open_dialog.result, open_dialog.error, sizeof(open_dialog.error))) {
                         printf("opened '%s' (%d pages)\n", reader->path, reader->page_count);
+                        history_restore(reader);
+                        history_save();
                         described_link = nullptr; // the old document's links are gone
                         open_dialog_end(&open_dialog);
                         dialog_for_new_tab = false;
@@ -1421,6 +1443,11 @@ int main(int argc, char **argv) {
                     case SDLK_q: running = false; break;
                     case SDLK_c: reader_copy_selection(reader); break;
                     case SDLK_o: open_dialog_begin(&open_dialog, reader->path); break;
+                    case SDLK_r: {
+                        static const char *recent[HISTORY_MAX_FILES];
+                        int n = history_recent(recent, HISTORY_MAX_FILES, reader->doc ? reader->path : nullptr);
+                        open_dialog_begin_recent(&open_dialog, reader->path, recent, n);
+                    } break;
                     case SDLK_g: search_move(reader, (e.key.keysym.mod & KMOD_SHIFT) ? -1 : 1); break;
                     case SDLK_f: if (reader->doc) toolbar_begin_search_edit(&toolbar, reader); break;
                     case SDLK_t: {
@@ -1484,6 +1511,8 @@ int main(int argc, char **argv) {
 
     single_instance_stop(); // new launches start their own reader from now on
     session_save(win);
+    for (int i = 0; i < tab_count; i++) history_remember(&tabs[i]);
+    history_save();
 
     // The OS reclaims everything on exit; only drop the docs/contexts so mupdf
     // can flush anything it cares about.

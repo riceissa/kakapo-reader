@@ -5,12 +5,16 @@
 // names in that folder. Only folders and files mupdf can open are listed.
 // The part of the input that isn't a valid path is drawn in red.
 //
+// Recent mode (Ctrl+R) lists recently read files instead, newest first;
+// the input filters them (case-insensitive substring of the full path).
+//
 // Keys:
 //   typing, Backspace, Delete, Left/Right, Home/End   edit the input
 //   Ctrl+Backspace                                     delete back to the previous '/'
 //   Ctrl+V                                             paste
 //   Tab/Down, Shift+Tab/Up                             cycle through matches
 //   Enter                                              open the selected match (enter it if it's a folder)
+//   Ctrl+R                                             switch between folder and recent files
 //   Esc                                                close
 
 #include <dirent.h>
@@ -30,6 +34,7 @@ enum open_action : int {
     OPEN_ACTION_NONE,
     OPEN_ACTION_CLOSE,
     OPEN_ACTION_OPEN_FILE, // path to open is in OpenDialog.result
+    OPEN_ACTION_TOGGLE_RECENT, // Ctrl+R: the caller switches modes (it has the history)
 };
 
 typedef struct {
@@ -55,6 +60,12 @@ typedef struct {
     int  valid_len;   // bytes of input that form a valid path; the rest is red
     char error[512];  // shown under the list, e.g. when a file fails to open
     char result[PATH_MAX];
+
+    // Recent mode: a list of paths (copies) instead of a folder listing.
+    bool   recent_mode;
+    char **recent;
+    int    recent_count;
+    char   doc_path[PATH_MAX]; // the document the dialog was opened from, for switching modes
 
     SDL_Texture *texture;
     int  tex_w, tex_h;
@@ -121,6 +132,14 @@ static void open_dialog_refresh(OpenDialog *d) {
     d->match_count = 0;
     d->error[0] = 0;
 
+    if (d->recent_mode) {
+        for (int i = 0; i < d->recent_count; i++) {
+            if (contains_ignoring_case(d->recent[i], d->input)) d->matches[d->match_count++] = i;
+        }
+        d->valid_len = (d->match_count > 0 || d->input_len == 0) ? d->input_len : 0;
+        return;
+    }
+
     // Walk the folders in the input one '/' at a time; the first one that
     // isn't a folder ends the valid part.
     const char *last_slash = strrchr(d->input, '/');
@@ -161,6 +180,8 @@ static void open_dialog_set_input(OpenDialog *d, const char *s) {
 
 static void open_dialog_begin(OpenDialog *d, const char *current_doc_path) {
     ui_init();
+    if (current_doc_path != d->doc_path) snprintf(d->doc_path, sizeof(d->doc_path), "%s", current_doc_path);
+    d->recent_mode = false;
 
     // Start in the current document's folder. Only the folder is resolved
     // (to get an absolute path without "..") so that opening a symlinked
@@ -182,6 +203,24 @@ static void open_dialog_begin(OpenDialog *d, const char *current_doc_path) {
 
     d->listed_ok = false; // the folder may have changed since last time
     open_dialog_set_input(d, resolved);
+    d->active = true;
+}
+
+// Open (or switch to) recent mode, listing `paths` (copied), newest first.
+static void open_dialog_begin_recent(OpenDialog *d, const char *current_doc_path, const char **paths, int count) {
+    ui_init();
+    if (current_doc_path != d->doc_path) snprintf(d->doc_path, sizeof(d->doc_path), "%s", current_doc_path);
+    for (int i = 0; i < d->recent_count; i++) free(d->recent[i]);
+    d->recent = realloc(d->recent, SDL_max(1, count) * sizeof(*d->recent));
+    for (int i = 0; i < count; i++) d->recent[i] = strdup(paths[i]);
+    d->recent_count = count;
+    if (count > d->entry_cap) {
+        d->entry_cap = count;
+        d->entries = realloc(d->entries, d->entry_cap * sizeof(*d->entries));
+        d->matches = realloc(d->matches, d->entry_cap * sizeof(*d->matches));
+    }
+    d->recent_mode = true;
+    open_dialog_set_input(d, "");
     d->active = true;
 }
 
@@ -231,6 +270,11 @@ static void open_dialog_move_selection(OpenDialog *d, int delta) {
 // Enter: open the selected file, or move into the selected folder. With no
 // matches, try the input itself as a file.
 [[nodiscard]] static enum open_action open_dialog_accept(OpenDialog *d) {
+    if (d->recent_mode) {
+        if (d->match_count == 0) return OPEN_ACTION_NONE;
+        snprintf(d->result, sizeof(d->result), "%s", d->recent[d->matches[d->selected]]);
+        return OPEN_ACTION_OPEN_FILE;
+    }
     if (d->match_count == 0) {
         if (d->input_len > 0 && !path_is_dir(d->input)) {
             snprintf(d->result, sizeof(d->result), "%s", d->input);
@@ -297,6 +341,9 @@ static void open_dialog_move_selection(OpenDialog *d, int delta) {
             SDL_free(clip);
         }
         break;
+    case SDLK_r:
+        if (ctrl) return OPEN_ACTION_TOGGLE_RECENT;
+        break;
     }
     return OPEN_ACTION_NONE;
 }
@@ -347,17 +394,42 @@ static void open_dialog_render(OpenDialog *d, SDL_Renderer *renderer, int w, int
         // Input: valid part normal, the rest red.
         float x = ui_draw_text(dev, d->input, d->valid_len, text_x0 - shift, input_y + text_dy, size, theme.text);
         ui_draw_text(dev, d->input + d->valid_len, d->input_len - d->valid_len, x, input_y + text_dy, size, theme.invalid);
+        if (d->recent_mode && d->input_len == 0) {
+            ui_draw_text(dev, "Recent files (type to filter, Ctrl+R for folders)", -1, text_x0 + pad * 0.4f,
+                         input_y + text_dy, size, theme.dim);
+        }
 
         // Matches.
         float y = list_y;
+        const char *home = getenv("HOME");
+        size_t home_len = home ? strlen(home) : 0;
         for (int row = 0; row < OPEN_VISIBLE_ROWS && d->list_scroll + row < d->match_count; row++) {
-            const DirEntry *e = &d->entries[d->matches[d->list_scroll + row]];
-            float nx = ui_draw_text(dev, e->name, -1, pad * 1.6f, y + text_dy, size, e->is_dir ? theme.accent : theme.text);
-            if (e->is_dir) ui_draw_text(dev, "/", 1, nx, y + text_dy, size, theme.accent);
+            if (d->recent_mode) {
+                // File name, then its folder dimmed (with ~ for the home folder).
+                const char *path = d->recent[d->matches[d->list_scroll + row]];
+                const char *slash = strrchr(path, '/');
+                const char *name = slash ? slash + 1 : path;
+                char folder[PATH_MAX];
+                int folder_len = slash ? (int)(slash - path) : 0;
+                if (home_len && strncmp(path, home, home_len) == 0 && (path[home_len] == '/' || path[home_len] == 0)) {
+                    snprintf(folder, sizeof(folder), "~%.*s", folder_len - (int)home_len, path + home_len);
+                } else {
+                    snprintf(folder, sizeof(folder), "%.*s", folder_len, path);
+                }
+                float nx = ui_draw_text(dev, name, -1, pad * 1.6f, y + text_dy, size, theme.text);
+                char shown[PATH_MAX];
+                ui_ellipsize(shown, sizeof(shown), folder, (float)w - pad * 2.0f - (nx + pad), size * 0.9f);
+                ui_draw_text(dev, shown, -1, nx + pad, y + text_dy, size * 0.9f, theme.dim);
+            } else {
+                const DirEntry *e = &d->entries[d->matches[d->list_scroll + row]];
+                float nx = ui_draw_text(dev, e->name, -1, pad * 1.6f, y + text_dy, size, e->is_dir ? theme.accent : theme.text);
+                if (e->is_dir) ui_draw_text(dev, "/", 1, nx, y + text_dy, size, theme.accent);
+            }
             y += row_h;
         }
         if (d->match_count == 0 && d->valid_len == d->input_len) {
-            ui_draw_text(dev, "no documents here", -1, pad * 1.6f, y + text_dy, size, theme.dim);
+            const char *empty = d->recent_mode ? "no recent files yet" : "no documents here";
+            ui_draw_text(dev, empty, -1, pad * 1.6f, y + text_dy, size, theme.dim);
             y += row_h;
         }
 
