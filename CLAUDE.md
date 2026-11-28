@@ -14,6 +14,13 @@ the Ubuntu repos.
 
 The two sample documents are local test files only. Never commit them.
 
+## Design decisions
+
+- EPUBs (and other reflowable formats) are laid out once at a fixed page
+  size (`REFLOW_PAGE_W`/`REFLOW_PAGE_H`) and then treated exactly like a
+  PDF, as SumatraPDF does. Don't reflow on window resize or tie font size
+  to zoom: the point is that every format behaves the same.
+
 ## Style: "handmade"
 
 In the spirit of Casey Muratori / Jonathan Blow / Tsoding:
