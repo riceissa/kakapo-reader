@@ -27,6 +27,7 @@
 //   Click page box            type a page number in the toolbar, Enter to go
 //   Ctrl+F, click search box  search (as you type); Enter/Shift+Enter next/previous
 //   Ctrl+G / Ctrl+Shift+G     next/previous search match (also F3 / Shift+F3)
+//   F12, toolbar button       toggle the table of contents sidebar
 //   Ctrl+Q                    quit (tabs and positions are saved; see session.c)
 
 #define _DEFAULT_SOURCE // realpath, strcasecmp, dirent: POSIX bits hidden by -std=c23
@@ -97,6 +98,17 @@ typedef struct {
     bool  jump;        // current changed: scroll to it
 } Search;
 
+// One table of contents entry.
+typedef struct {
+    char *title;
+    int   depth;
+    int   parent;  // index of the parent entry, or -1
+    int   end;     // index just past this entry's subtree
+    int   page;    // destination page, or -1 if it has none
+    float y;       // destination as strip y
+    bool  open;    // children shown
+} OutlineItem;
+
 // A position on a page, in that page's coordinate space (points).
 typedef struct {
     int      page;
@@ -140,6 +152,15 @@ typedef struct {
     TextPos sel_head;
 
     Search search;
+
+    // Table of contents (see sidebar.c), flattened in document order and
+    // loaded the first time the sidebar shows this tab.
+    bool         outline_loaded;
+    OutlineItem *outline;
+    int          outline_count;
+    int         *outline_visible; // indices of rows not hidden by a collapsed parent
+    int          outline_visible_count;
+    float        outline_scroll;  // first visible row (fractional)
 } Reader;
 
 // Open `path` into a zeroed Reader. On failure r->error says why; call
@@ -524,6 +545,9 @@ static void reader_close(Reader *r) {
     free(r->stext);
     free(r->search.hits);
     free(r->search.quads);
+    for (int i = 0; i < r->outline_count; i++) free(r->outline[i].title);
+    free(r->outline);
+    free(r->outline_visible);
     *r = (Reader){};
 }
 
@@ -551,6 +575,7 @@ static void reader_close(Reader *r) {
 #include "scrollbar.c"
 #include "search.c"
 #include "toolbar.c"
+#include "sidebar.c"
 
 // --- Tabs -------------------------------------------------------------------
 //
@@ -749,6 +774,8 @@ int main(int argc, char **argv) {
     SDL_Cursor *cursor_ibeam = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_IBEAM);
     SDL_Cursor *cursor_shown = nullptr;
     TabBar tab_bar = { .dirty = true };
+    Sidebar sidebar = {};
+    bool sidebar_open = win.sidebar_open;
     Toolbar toolbar = {};
 
     // What the window title currently shows; -1 forces an update.
@@ -775,13 +802,17 @@ int main(int argc, char **argv) {
         float pixel_ratio = window_w > 0 ? (float)out_w / (float)window_w : 1.0f;
         reader->pixel_ratio = pixel_ratio;
 
-        // Top to bottom: tab bar, toolbar, then the document view (with the
-        // scrollbar on its right). bar_h is where the document view starts.
+        // Top to bottom: tab bar, toolbar, then the sidebar (if open), the
+        // document view and the scrollbar side by side. bar_h is where the
+        // document view starts vertically, view_x horizontally.
         int tab_h  = tab_bar_height(pixel_ratio);
         int bar_h  = tab_h + toolbar_height(pixel_ratio);
         int sb_w   = scrollbar_width(pixel_ratio);
-        int view_w = SDL_max(1, out_w - sb_w);
+        int side_w = sidebar_open ? sidebar_width(out_w, pixel_ratio) : 0;
+        int view_x = side_w;
+        int view_w = SDL_max(1, out_w - sb_w - side_w);
         int view_h = SDL_max(1, out_h - bar_h);
+        win.sidebar_open = sidebar_open;
         ToolbarLayout tl = toolbar_layout(out_w, (float)tab_h, pixel_ratio);
 
         // Scale depends only on zoom and pixel density, not window size. Zoom
@@ -802,14 +833,16 @@ int main(int argc, char **argv) {
         }
         if (reader->doc) reader_clamp_scroll(reader, view_w, view_h);
 
-        // Mouse position in output pixels, relative to the document view.
-        // While dragging, the selection follows the mouse every frame, so
-        // scrolling mid-drag extends it.
+        // Mouse position in output pixels: abs_* in the window, mx/my
+        // relative to the document view. While dragging, the selection
+        // follows the mouse every frame, so scrolling mid-drag extends it.
         int mouse_x, mouse_y;
         SDL_GetMouseState(&mouse_x, &mouse_y);
-        float mx = (float)mouse_x * pixel_ratio;
+        float abs_mx = (float)mouse_x * pixel_ratio;
+        float mx = abs_mx - (float)view_x;
         float my = (float)mouse_y * pixel_ratio - (float)bar_h;
         bool over_scrollbar = mx >= (float)view_w && my >= 0.0f && !open_dialog.active;
+        bool over_sidebar   = abs_mx < (float)side_w && my >= 0.0f;
 
         // Scrollbar drag: the thumb follows the mouse, like the selection does.
         ScrollbarGeometry sb = scrollbar_geometry(reader, (float)bar_h, (float)view_h, pixel_ratio);
@@ -826,11 +859,11 @@ int main(int argc, char **argv) {
             bool over_page = false;
             TextPos mouse_pos = reader_hit_test(reader, mx, my, view_w, &over_page);
             if (reader->selecting) reader->sel_head = mouse_pos;
-            over_text = over_page && my >= 0.0f && !over_scrollbar && !sb_dragging &&
+            over_text = over_page && my >= 0.0f && !over_scrollbar && !over_sidebar && !sb_dragging &&
                         !open_dialog.active && reader_text_at(reader, mouse_pos);
         }
         bool over_field = reader->doc && !open_dialog.active &&
-                          (point_in_frect(mx, abs_my, tl.page_box) || point_in_frect(mx, abs_my, tl.search_box));
+                          (point_in_frect(abs_mx, abs_my, tl.page_box) || point_in_frect(abs_mx, abs_my, tl.search_box));
         SDL_Cursor *want = (over_text || over_field || reader->selecting) ? cursor_ibeam : cursor_arrow;
         if (want && want != cursor_shown) {
             SDL_SetCursor(want);
@@ -855,18 +888,19 @@ int main(int argc, char **argv) {
         SDL_SetRenderDrawColor(renderer, 40, 40, 40, 255);
         SDL_RenderClear(renderer);
         if (reader->doc) {
-            SDL_Rect view = { 0, bar_h, view_w, view_h };
+            SDL_Rect view = { view_x, bar_h, view_w, view_h };
             SDL_RenderSetViewport(renderer, &view);
             reader_draw(reader, renderer, view_w, view_h);
             SDL_RenderSetViewport(renderer, nullptr);
-            scrollbar_draw(renderer, sb, (float)view_w, (float)sb_w, pixel_ratio, over_thumb, sb_dragging);
+            scrollbar_draw(renderer, sb, (float)(view_x + view_w), (float)sb_w, pixel_ratio, over_thumb, sb_dragging);
         }
         {
             const char *titles[MAX_TABS];
             for (int i = 0; i < tab_count; i++) titles[i] = tab_title(&tabs[i]);
             tab_bar_draw(&tab_bar, renderer, out_w, pixel_ratio, titles, tab_count, active_tab);
         }
-        toolbar_draw(&toolbar, renderer, out_w, tab_h, pixel_ratio, reader);
+        toolbar_draw(&toolbar, renderer, out_w, tab_h, pixel_ratio, reader, sidebar_open);
+        if (sidebar_open) sidebar_draw(&sidebar, renderer, reader, bar_h, side_w, view_h, pixel_ratio);
         if (open_dialog.active) open_dialog_draw(&open_dialog, renderer, out_w, out_h, pixel_ratio);
         SDL_RenderPresent(renderer);
 
@@ -924,6 +958,11 @@ int main(int argc, char **argv) {
             case SDL_QUIT: running = false; break;
             case SDL_MOUSEWHEEL: {
                 if (!reader->doc) break;
+                if (over_sidebar) {
+                    float dy = e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.preciseY : e.wheel.preciseY;
+                    sidebar_scroll(reader, -dy * 3.0f, (float)view_h, pixel_ratio);
+                    break;
+                }
                 // precise* carry fractional notches from touchpads and hi-res wheels.
                 float wheel_step = WHEEL_STEP_PX * pixel_ratio / reader->scale;
                 float dx = e.wheel.preciseX;
@@ -950,7 +989,9 @@ int main(int argc, char **argv) {
 
                 if (by >= (float)tab_h && by < (float)bar_h) {
                     // Toolbar.
-                    if (e.button.button != SDL_BUTTON_LEFT || !reader->doc) break;
+                    if (e.button.button != SDL_BUTTON_LEFT) break;
+                    if (point_in_frect(bx, by, tl.sidebar_button)) { sidebar_open = !sidebar_open; break; }
+                    if (!reader->doc) break;
                     if (on_page_box && toolbar.focus != TOOLBAR_FIELD_PAGE) {
                         toolbar_begin_page_edit(&toolbar, reader_current_page(reader) + 1);
                     }
@@ -967,6 +1008,14 @@ int main(int argc, char **argv) {
                     if (e.button.button == SDL_BUTTON_MIDDLE) tabs_close(hit);
                     break;
                 }
+                if (bx < (float)side_w) {
+                    // Sidebar: jump to an entry or expand/collapse it.
+                    if (e.button.button == SDL_BUTTON_LEFT && reader->doc) {
+                        sidebar_click(reader, bx, by - (float)bar_h, (float)view_h, pixel_ratio);
+                    }
+                    break;
+                }
+                bx -= (float)view_x; // document view coordinates from here on
                 if (bx >= (float)view_w) {
                     // Scrollbar: grab the thumb where it was clicked, or, on the
                     // track, jump so the thumb is centered on the click. Either
@@ -996,7 +1045,7 @@ int main(int argc, char **argv) {
                     SDL_CaptureMouse(SDL_FALSE);
                 }
                 if (e.button.button == SDL_BUTTON_LEFT && reader->selecting) {
-                    reader->sel_head = reader_hit_test(reader, (float)e.button.x * pixel_ratio,
+                    reader->sel_head = reader_hit_test(reader, (float)e.button.x * pixel_ratio - (float)view_x,
                                                        (float)e.button.y * pixel_ratio - (float)bar_h, view_w, nullptr);
                     reader->selecting = false;
                     SDL_CaptureMouse(SDL_FALSE);
@@ -1044,6 +1093,7 @@ int main(int argc, char **argv) {
                 }
                 switch (key) {
                 case SDLK_F3: search_move(reader, (e.key.keysym.mod & KMOD_SHIFT) ? -1 : 1); break;
+                case SDLK_F12: sidebar_open = !sidebar_open; break;
                 case SDLK_DOWN: reader->scroll_y += step; break;
                 case SDLK_UP:   reader->scroll_y -= step; break;
                 case SDLK_PAGEDOWN: case SDLK_SPACE: reader->scroll_y += screen; break;

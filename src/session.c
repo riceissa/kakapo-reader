@@ -6,6 +6,7 @@
 //
 //   window <width> <height> <maximized 0/1>  size in logical pixels; when
 //                                             maximized, the size to restore to
+//   sidebar <0/1>                              table of contents sidebar open
 //   active <tab index>
 //   mru <tab index> <tab index> ...        most recently used first
 //   tab <zoom %> <page> <y offset in page, pt> <center x, pt> <path>
@@ -62,6 +63,7 @@ static int zoom_index_for_percent(int percent) {
 typedef struct {
     int  normal_w, normal_h;
     bool maximized;
+    bool sidebar_open;
 } SessionWindow;
 
 static void session_save(SessionWindow win) {
@@ -86,6 +88,7 @@ static void session_save(SessionWindow win) {
 
     fprintf(f, "# document-reader session\n");
     fprintf(f, "window %d %d %d\n", win.normal_w, win.normal_h, win.maximized ? 1 : 0);
+    fprintf(f, "sidebar %d\n", win.sidebar_open ? 1 : 0);
     if (saved > 0 && saved_index[active_tab] >= 0) fprintf(f, "active %d\n", saved_index[active_tab]);
     fprintf(f, "mru");
     for (int k = 0; k < tab_count; k++) {
@@ -109,8 +112,9 @@ static void session_save(SessionWindow win) {
     }
 }
 
-// Read just the window line (needed before the window is created; the tabs
-// are opened afterwards by session_load). Leaves `win` as is if there's none.
+// Read just the window and sidebar lines (needed before the window is
+// created; the tabs are opened afterwards by session_load). Leaves `win` as
+// is for lines that aren't there.
 static void session_load_window(SessionWindow *win) {
     char path[PATH_MAX];
     if (!session_path(path, sizeof(path), false)) return;
@@ -118,13 +122,14 @@ static void session_load_window(SessionWindow *win) {
     if (!f) return;
     char line[PATH_MAX + 256];
     while (fgets(line, sizeof(line), f)) {
-        int w, h, maximized;
+        int w, h, maximized, sidebar;
         if (sscanf(line, "window %d %d %d", &w, &h, &maximized) == 3) {
             // Guard against a corrupt or hand-edited file making a useless window.
             win->normal_w  = SDL_clamp(w, 200, 16384);
             win->normal_h  = SDL_clamp(h, 200, 16384);
             win->maximized = maximized != 0;
-            break;
+        } else if (sscanf(line, "sidebar %d", &sidebar) == 1) {
+            win->sidebar_open = sidebar != 0;
         }
     }
     fclose(f);

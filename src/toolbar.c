@@ -1,5 +1,7 @@
 // Toolbar under the tab bar. #included from main.c (after search.c).
 //
+// Far left: sidebar button (toggles the table of contents, like F12).
+//
 // Left: page number box ("[ 12 ] / 207"). Click it, type a page number,
 // Enter to jump there.
 //
@@ -33,6 +35,7 @@ typedef struct {
 } Toolbar;
 
 typedef struct {
+    SDL_FRect sidebar_button;
     SDL_FRect page_box;
     SDL_FRect search_box;
 } ToolbarLayout;
@@ -47,7 +50,9 @@ static ToolbarLayout toolbar_layout(int out_w, float y, float pr) {
     float inset = SDL_roundf(6.0f * pr);
     float h     = SDL_roundf(TOOLBAR_H_PX * pr) - 2.0f * inset;
     ToolbarLayout l;
-    l.page_box = (SDL_FRect){ pad, y + inset, SDL_roundf(56.0f * pr), h };
+    l.sidebar_button = (SDL_FRect){ pad, y + inset, h + SDL_roundf(4.0f * pr), h };
+    float x = l.sidebar_button.x + l.sidebar_button.w + SDL_roundf(10.0f * pr);
+    l.page_box = (SDL_FRect){ x, y + inset, SDL_roundf(56.0f * pr), h };
     // Search box on the right; it gives way on narrow windows.
     float search_w = SDL_min(TOOLBAR_SEARCH_W_PX * pr, (float)out_w * 0.45f);
     l.search_box = (SDL_FRect){ (float)out_w - pad - search_w, y + inset, search_w, h };
@@ -157,6 +162,8 @@ static bool toolbar_handle_event(Toolbar *t, Reader *r, const SDL_Event *e) {
     }
 
     switch (key) {
+    case SDLK_F12:
+        return false; // sidebar toggle works while typing too
     case SDLK_ESCAPE:
         if (search) r->search.visible = false;
         toolbar_end_edit(t);
@@ -198,7 +205,22 @@ static void draw_field_frame(fz_pixmap *pix, SDL_FRect box, bool focused, int li
     pixmap_fill_rect(pix, (int)box.x + line, (int)box.y + line, (int)box.w - 2 * line, (int)box.h - 2 * line, UI_COLOR_BG_DARK);
 }
 
-static void toolbar_render(Toolbar *t, SDL_Renderer *renderer, int w, int h, float pr, const Reader *r) {
+// Sidebar icon: a page outline with a left pane, filled in when open.
+static void draw_sidebar_icon(fz_pixmap *pix, SDL_FRect b, bool open, float pr, int line) {
+    if (open) pixmap_fill_rect(pix, (int)b.x, (int)b.y, (int)b.w, (int)b.h, UI_COLOR_SELECTED);
+    float iw = SDL_roundf(16.0f * pr), ih = SDL_roundf(12.0f * pr);
+    int x = (int)(b.x + (b.w - iw) / 2.0f), y = (int)(b.y + (b.h - ih) / 2.0f);
+    int w = (int)iw, h = (int)ih, pane = (int)SDL_roundf(iw * 0.35f);
+    uint32_t c = UI_COLOR_TEXT;
+    pixmap_fill_rect(pix, x, y, w, line, c);
+    pixmap_fill_rect(pix, x, y + h - line, w, line, c);
+    pixmap_fill_rect(pix, x, y, line, h, c);
+    pixmap_fill_rect(pix, x + w - line, y, line, h, c);
+    if (open) pixmap_fill_rect(pix, x, y, pane, h, c);
+    else      pixmap_fill_rect(pix, x + pane, y, line, h, c);
+}
+
+static void toolbar_render(Toolbar *t, SDL_Renderer *renderer, int w, int h, float pr, const Reader *r, bool sidebar_open) {
     fz_context *ctx = ui.ctx;
     float size = TOOLBAR_FONT_PX * pr;
     int   line = SDL_max(1, (int)pr);
@@ -252,6 +274,7 @@ static void toolbar_render(Toolbar *t, SDL_Renderer *renderer, int w, int h, flo
         pix = fz_new_pixmap(ctx, fz_device_rgb(ctx), w, h, nullptr, 0);
         pixmap_fill_rect(pix, 0, 0, w, h, UI_COLOR_BG);
         pixmap_fill_rect(pix, 0, h - line, w, line, UI_COLOR_BORDER);
+        draw_sidebar_icon(pix, l.sidebar_button, sidebar_open, pr, line);
 
         if (has_doc) {
             bool page_focus = t->focus == TOOLBAR_FIELD_PAGE;
@@ -304,19 +327,19 @@ static void toolbar_render(Toolbar *t, SDL_Renderer *renderer, int w, int h, flo
 }
 
 // Draw the toolbar at y for the active tab's reader.
-static void toolbar_draw(Toolbar *t, SDL_Renderer *renderer, int out_w, int y, float pr, const Reader *r) {
+static void toolbar_draw(Toolbar *t, SDL_Renderer *renderer, int out_w, int y, float pr, const Reader *r, bool sidebar_open) {
     int h = toolbar_height(pr);
     if (out_w < 1 || h < 1) return;
 
     // Redraw only when something shown changed.
     const Search *s = &r->search;
     char key[sizeof(t->drawn)];
-    snprintf(key, sizeof(key), "%d %d %.3f %d %d %d %d %s|%d %d %d %d %d %d %s", out_w, h, pr,
+    snprintf(key, sizeof(key), "%d %d %d %.3f %d %d %d %d %s|%d %d %d %d %d %d %s", sidebar_open, out_w, h, pr,
              r->doc ? reader_current_page(r) : -1, r->page_count, (int)t->focus, t->replace_on_type, t->page_text,
              s->visible, s->scanned, s->hit_count, s->current, r->page_count ? s->scanned * 100 / r->page_count : 0,
              (int)strlen(s->query), s->query);
     if (strcmp(key, t->drawn) != 0 || !t->texture) {
-        toolbar_render(t, renderer, out_w, h, pr, r);
+        toolbar_render(t, renderer, out_w, h, pr, r, sidebar_open);
         memcpy(t->drawn, key, sizeof(key));
     }
     if (!t->texture) return;

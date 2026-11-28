@@ -1,0 +1,246 @@
+// Table of contents sidebar. #included from main.c.
+//
+// The document's outline is flattened into an array in document order
+// (each entry knows its depth, parent and where its subtree ends), which
+// makes the tree easy to walk, show and hit-test. Click a title to jump
+// there, the triangle to expand/collapse; the wheel scrolls the list. The
+// entry for the current reading position is highlighted (or, if it's in a
+// collapsed section, the nearest visible parent).
+
+#include <math.h>
+
+constexpr float SIDEBAR_W_PX     = 260.0f; // logical pixels
+constexpr float SIDEBAR_ROW_PX   = 24.0f;
+constexpr float SIDEBAR_INDENT   = 14.0f;
+constexpr float SIDEBAR_FONT_PX  = 13.0f;
+constexpr float SIDEBAR_HEADING_GAP_PT = 12.0f; // land a little above a heading
+
+typedef struct {
+    SDL_Texture *texture;
+    int  tex_w, tex_h;
+    char drawn[256];
+} Sidebar;
+
+static int sidebar_width(int out_w, float pr) {
+    // Never more than half the window.
+    return (int)SDL_min(SDL_roundf(SIDEBAR_W_PX * pr), (float)out_w / 2.0f);
+}
+
+static void outline_append(Reader *r, fz_outline *o, int depth, int parent, int *cap) {
+    fz_context *ctx = r->ctx;
+    for (; o; o = o->next) {
+        if (r->outline_count == *cap) {
+            *cap = *cap ? *cap * 2 : 64;
+            r->outline = realloc(r->outline, *cap * sizeof(*r->outline));
+        }
+        int i = r->outline_count++;
+
+        // PDFs give the page directly; EPUBs give a link to resolve.
+        float x = 0.0f, y = o->y;
+        int page = fz_page_number_from_location(ctx, r->doc, o->page);
+        if (page < 0 && o->uri && !fz_is_external_link(ctx, o->uri)) {
+            fz_location loc = fz_resolve_link(ctx, r->doc, o->uri, &x, &y);
+            page = fz_page_number_from_location(ctx, r->doc, loc);
+        }
+        if (page >= r->page_count) page = -1;
+        float strip_y = 0.0f;
+        if (page >= 0) {
+            if (!isfinite(y)) y = 0.0f;
+            float offset = y - r->page_bounds[page].y0;
+            offset = offset > SIDEBAR_HEADING_GAP_PT ? offset - SIDEBAR_HEADING_GAP_PT : 0.0f;
+            strip_y = r->page_top[page] + offset;
+        }
+
+        r->outline[i] = (OutlineItem){
+            .title  = strdup(o->title ? o->title : ""),
+            .depth  = depth,
+            .parent = parent,
+            .page   = page,
+            .y      = strip_y,
+            .open   = o->is_open,
+        };
+        outline_append(r, o->down, depth + 1, i, cap);
+        r->outline[i].end = r->outline_count;
+    }
+}
+
+static void outline_update_visible(Reader *r) {
+    r->outline_visible_count = 0;
+    for (int i = 0; i < r->outline_count; ) {
+        r->outline_visible[r->outline_visible_count++] = i;
+        i = r->outline[i].open ? i + 1 : r->outline[i].end; // skip a collapsed subtree
+    }
+}
+
+static void outline_load(Reader *r) {
+    if (r->outline_loaded || !r->doc) return;
+    r->outline_loaded = true;
+    fz_context *ctx = r->ctx;
+    fz_outline *root = nullptr;
+    fz_var(root);
+    fz_try(ctx) {
+        root = fz_load_outline(ctx, r->doc);
+        int cap = 0;
+        outline_append(r, root, 0, -1, &cap);
+    }
+    fz_always(ctx) {
+        fz_drop_outline(ctx, root);
+    }
+    fz_catch(ctx) {
+        fprintf(stderr, "warning: could not load table of contents: %s\n", fz_caught_message(ctx));
+        fz_ignore_error(ctx); // reported above; tells mupdf it's handled
+    }
+    r->outline_visible = malloc(SDL_max(1, r->outline_count) * sizeof(int));
+    outline_update_visible(r);
+}
+
+static bool outline_is_shown(const Reader *r, int i) {
+    for (int p = r->outline[i].parent; p >= 0; p = r->outline[p].parent) {
+        if (!r->outline[p].open) return false;
+    }
+    return true;
+}
+
+// The entry to highlight for the current reading position, or -1.
+static int outline_current(const Reader *r) {
+    int best = -1;
+    float pos = r->scroll_y + 1.0f;
+    for (int i = 0; i < r->outline_count; i++) {
+        const OutlineItem *it = &r->outline[i];
+        if (it->page >= 0 && it->y <= pos && (best < 0 || it->y >= r->outline[best].y)) best = i;
+    }
+    while (best >= 0 && !outline_is_shown(r, best)) best = r->outline[best].parent;
+    return best;
+}
+
+static int sidebar_rows_fit(float h, float pr) {
+    return (int)(h / SDL_roundf(SIDEBAR_ROW_PX * pr));
+}
+
+static void sidebar_clamp_scroll(Reader *r, float h, float pr) {
+    float max_scroll = (float)SDL_max(0, r->outline_visible_count - sidebar_rows_fit(h, pr));
+    r->outline_scroll = SDL_clamp(r->outline_scroll, 0.0f, max_scroll);
+}
+
+static void sidebar_scroll(Reader *r, float rows, float h, float pr) {
+    r->outline_scroll += rows;
+    sidebar_clamp_scroll(r, h, pr);
+}
+
+// Click at (x, y) relative to the sidebar's top-left. Returns true if the
+// view jumped somewhere.
+static bool sidebar_click(Reader *r, float x, float y, float h, float pr) {
+    float row_h = SDL_roundf(SIDEBAR_ROW_PX * pr);
+    int row = (int)SDL_floorf(y / row_h + r->outline_scroll);
+    if (y < 0.0f || row < 0 || row >= r->outline_visible_count) return false;
+    int i = r->outline_visible[row];
+    OutlineItem *it = &r->outline[i];
+
+    // The triangle sits just left of the title.
+    float pad = SDL_roundf(6.0f * pr), indent = SDL_roundf(SIDEBAR_INDENT * pr);
+    float tri_x0 = pad + it->depth * indent, tri_x1 = tri_x0 + indent;
+    bool has_children = it->end > i + 1;
+    if (has_children && x >= tri_x0 - pad && x < tri_x1) {
+        it->open = !it->open;
+        outline_update_visible(r);
+        sidebar_clamp_scroll(r, h, pr);
+        return false;
+    }
+    if (it->page < 0) return false;
+    r->scroll_y = it->y;
+    return true;
+}
+
+// Triangle for an expandable row: pointing right (closed) or down (open),
+// drawn one scanline at a time, each shorter toward the tip.
+static void pixmap_fill_triangle(fz_pixmap *pix, float cx, float cy, float size, bool down, uint32_t rgb) {
+    int half = (int)(size / 2.0f);
+    for (int k = 0; k <= half; k++) {
+        int span = half - k; // half-length of this scanline
+        if (down) pixmap_fill_rect(pix, (int)cx - span, (int)(cy - half / 2.0f) + k, 2 * span + 1, 1, rgb);
+        else      pixmap_fill_rect(pix, (int)(cx - half / 2.0f) + k, (int)cy - span, 1, 2 * span + 1, rgb);
+    }
+}
+
+static void sidebar_render(Sidebar *sb, SDL_Renderer *renderer, Reader *r, int w, int h, float pr, int current) {
+    fz_context *ctx = ui.ctx;
+    float size   = SIDEBAR_FONT_PX * pr;
+    float row_h  = SDL_roundf(SIDEBAR_ROW_PX * pr);
+    float pad    = SDL_roundf(6.0f * pr);
+    float indent = SDL_roundf(SIDEBAR_INDENT * pr);
+    int   line   = SDL_max(1, (int)pr);
+
+    fz_pixmap *pix = nullptr;
+    fz_device *dev = nullptr;
+    fz_var(pix);
+    fz_var(dev);
+    fz_try(ctx) {
+        pix = fz_new_pixmap(ctx, fz_device_rgb(ctx), w, h, nullptr, 0);
+        pixmap_fill_rect(pix, 0, 0, w, h, UI_COLOR_BG);
+        pixmap_fill_rect(pix, w - line, 0, line, h, UI_COLOR_BORDER); // divider
+
+        int first = (int)SDL_floorf(r->outline_scroll);
+        float y0 = -(r->outline_scroll - (float)first) * row_h;
+        int rows = sidebar_rows_fit((float)h, pr) + 2;
+
+        for (int k = 0; k < rows && first + k < r->outline_visible_count; k++) {
+            int i = r->outline_visible[first + k];
+            const OutlineItem *it = &r->outline[i];
+            float y = y0 + k * row_h;
+            if (i == current) pixmap_fill_rect(pix, 0, (int)y, w - line, (int)row_h, UI_COLOR_SELECTED);
+            if (it->end > i + 1) {
+                float tri = SDL_roundf(7.0f * pr);
+                pixmap_fill_triangle(pix, pad + it->depth * indent + indent / 2.0f, y + row_h / 2.0f, tri, it->open, UI_COLOR_DIM);
+            }
+        }
+
+        dev = fz_new_draw_device(ctx, fz_identity, pix);
+        if (!r->doc) {
+            // Blank tab: nothing to show.
+        } else if (r->outline_count == 0) {
+            ui_draw_text(dev, "No table of contents", -1, pad * 2.0f, row_h * 0.5f + size * 0.35f + pad, size, UI_COLOR_DIM);
+        }
+        for (int k = 0; k < rows && first + k < r->outline_visible_count; k++) {
+            int i = r->outline_visible[first + k];
+            const OutlineItem *it = &r->outline[i];
+            float x = pad + (it->depth + 1) * indent + SDL_roundf(2.0f * pr);
+            char label[512];
+            ui_ellipsize(label, sizeof(label), it->title, (float)w - x - pad, size);
+            uint32_t color = it->page < 0 ? UI_COLOR_DIM : UI_COLOR_TEXT;
+            ui_draw_text(dev, label, -1, x, y0 + k * row_h + row_h * 0.5f + size * 0.35f, size, color);
+        }
+        fz_close_device(ctx, dev);
+        ui_upload(renderer, pix, &sb->texture, &sb->tex_w, &sb->tex_h);
+    }
+    fz_always(ctx) {
+        fz_drop_device(ctx, dev);
+        fz_drop_pixmap(ctx, pix);
+    }
+    fz_catch(ctx) {
+        fprintf(stderr, "error: could not draw sidebar: %s\n", fz_caught_message(ctx));
+        fz_ignore_error(ctx); // reported above; tells mupdf it's handled
+    }
+}
+
+// Draw the sidebar for reader r at (0, y), w x h output pixels.
+static void sidebar_draw(Sidebar *sb, SDL_Renderer *renderer, Reader *r, int y, int w, int h, float pr) {
+    if (w < 1 || h < 1) return;
+    outline_load(r);
+    sidebar_clamp_scroll(r, (float)h, pr);
+    int current = outline_current(r);
+
+    // Redraw only when something shown changed. The visible-row signature
+    // catches expand/collapse.
+    unsigned sig = 2166136261u;
+    for (int k = 0; k < r->outline_visible_count; k++) sig = (sig ^ (unsigned)r->outline_visible[k]) * 16777619u;
+    char key[sizeof(sb->drawn)];
+    snprintf(key, sizeof(key), "%p %d %d %.3f %.3f %d %d %u", (void *)r->doc, w, h, pr, r->outline_scroll,
+             current, r->outline_visible_count, sig);
+    if (strcmp(key, sb->drawn) != 0 || !sb->texture) {
+        sidebar_render(sb, renderer, r, w, h, pr, current);
+        memcpy(sb->drawn, key, sizeof(key));
+    }
+    if (!sb->texture) return;
+    SDL_Rect dst = { 0, y, w, h };
+    SDL_RenderCopy(renderer, sb->texture, nullptr, &dst);
+}
