@@ -291,10 +291,17 @@ int main(int argc, char **argv) {
     if (!reader_open(&reader, path)) return 1;
     printf("opened '%s' (%d pages)\n", path, reader.page_count);
 
+    // SDL2 defaults to X11, which on a Wayland desktop means running under
+    // XWayland: no fractional scaling and the wrong cursor theme and size.
+    // Prefer native Wayland, falling back to X11. An explicit SDL_VIDEODRIVER
+    // environment variable still overrides this.
+    SDL_SetHint(SDL_HINT_VIDEODRIVER, "wayland,x11");
+
     if (SDL_Init(SDL_INIT_VIDEO) != 0) {
         fprintf(stderr, "error: SDL_Init: %s\n", SDL_GetError());
         return 1;
     }
+    printf("video driver: %s\n", SDL_GetCurrentVideoDriver());
 
     SDL_Window *window = SDL_CreateWindow("reader", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
                                           800, 1000, SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
