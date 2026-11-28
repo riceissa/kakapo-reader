@@ -7,9 +7,11 @@
 // with xdg-open. Other schemes (file:, javascript:, ...) are ignored so a
 // document can't make us launch arbitrary things.
 //
-// Jumps (links, table of contents, page box) are recorded per tab, so
-// Alt+Left / Alt+Right and the mouse's back/forward buttons go back and
-// forth like a browser. Plain scrolling isn't recorded.
+// Jumps are recorded per tab, so Alt+Left / Alt+Right and the mouse's
+// back/forward buttons go back and forth like a browser. Recorded: links,
+// table of contents, page box, Home/End, scrollbar moves of more than half
+// a screen, and search (only the spot a search started from, not every
+// match stepped through). Plain scrolling isn't recorded.
 
 #include <spawn.h>
 #include <sys/wait.h>
@@ -101,10 +103,23 @@ static ViewPos reader_view_pos(const Reader *r) {
     return (ViewPos){ r->scroll_y, r->center_x };
 }
 
-// Jump to strip y, remembering where we were for Back.
-static void reader_jump(Reader *r, float y) {
-    history_push(r->back, &r->back_count, reader_view_pos(r));
+static bool view_pos_equal(ViewPos a, ViewPos b) {
+    return SDL_fabsf(a.scroll_y - b.scroll_y) < 0.5f && SDL_fabsf(a.center_x - b.center_x) < 0.5f;
+}
+
+// Record v (normally where we are now, before moving) for Back. A new
+// branch of history starts, so Forward is cleared.
+static void reader_remember(Reader *r, ViewPos v) {
+    if (r->back_count == 0 || !view_pos_equal(r->back[r->back_count - 1], v)) {
+        history_push(r->back, &r->back_count, v);
+    }
     r->forward_count = 0;
+}
+
+// Jump to strip y, remembering where we were for Back (unless it's where
+// we already are).
+static void reader_jump(Reader *r, float y) {
+    if (SDL_fabsf(y - r->scroll_y) >= 0.5f) reader_remember(r, reader_view_pos(r));
     r->scroll_y = y;
 }
 
@@ -113,8 +128,11 @@ static void reader_history_go(Reader *r, int dir) {
     int *from_count = dir < 0 ? &r->back_count : &r->forward_count;
     ViewPos *to = dir < 0 ? r->forward : r->back;
     int *to_count = dir < 0 ? &r->forward_count : &r->back_count;
+    // Skip entries that are where we already are (e.g. Home pressed at the top).
+    ViewPos here = reader_view_pos(r);
+    while (*from_count > 0 && view_pos_equal(from[*from_count - 1], here)) (*from_count)--;
     if (*from_count == 0) return;
-    history_push(to, to_count, reader_view_pos(r));
+    history_push(to, to_count, here);
     ViewPos v = from[--(*from_count)];
     r->scroll_y = v.scroll_y;
     r->center_x = v.center_x;

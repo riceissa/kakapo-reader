@@ -124,6 +124,7 @@ static bool toolbar_handle_event(Toolbar *t, Reader *r, const SDL_Event *e) {
         return true;
     }
     if (e->type != SDL_KEYDOWN) return false;
+    if (e->key.keysym.mod & KMOD_ALT) return false; // Alt shortcuts (back/forward) work while typing
 
     SDL_Keycode key = e->key.keysym.sym;
     bool ctrl  = e->key.keysym.mod & KMOD_CTRL;

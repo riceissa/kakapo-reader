@@ -102,6 +102,9 @@ typedef struct {
     int   pending;     // waiting for the scan: +1 next, -1 previous, 2 first at/after pending_y
     float pending_y;
     bool  jump;        // current changed: scroll to it
+    bool  landed;      // landed_y is valid
+    float landed_y;    // where the last search jump left the view; if we're
+                       // still there, the next one isn't recorded in history
 } Search;
 
 // One table of contents entry.
@@ -1003,6 +1006,7 @@ int main(int argc, char **argv) {
     int title_tab = -1, title_page = -1, title_zoom = -1;
     float texture_scale = 0.0f; // scale the active tab's cached textures were rendered at
     bool  sb_dragging = false;  // dragging the scrollbar thumb
+    ViewPos sb_start = {};      // where the view was when the scrollbar was grabbed
     float sb_grab = 0.0f;       // where on the thumb it was grabbed (output pixels from its top)
     bool running = true;
     while (running && tab_count > 0) {
@@ -1048,8 +1052,17 @@ int main(int argc, char **argv) {
         // newly found current match.
         search_step(reader);
         if (reader->search.jump) {
-            reader->search.jump = false;
+            // Record where the search started from (but not each match
+            // stepped through: only if we've moved since the last one).
+            Search *s = &reader->search;
+            s->jump = false;
+            ViewPos before = reader_view_pos(reader);
+            bool moved_away = !s->landed || SDL_fabsf(reader->scroll_y - s->landed_y) > 0.5f;
             search_scroll_to_current(reader, view_w, view_h);
+            reader_clamp_scroll(reader, view_w, view_h);
+            if (moved_away && !view_pos_equal(before, reader_view_pos(reader))) reader_remember(reader, before);
+            s->landed = true;
+            s->landed_y = reader->scroll_y;
         }
         if (reader->doc) reader_clamp_scroll(reader, view_w, view_h);
 
@@ -1293,6 +1306,7 @@ int main(int argc, char **argv) {
                     ScrollbarGeometry g = scrollbar_geometry(reader, (float)bar_h, (float)view_h, pixel_ratio);
                     if (!g.scrollable) break;
                     bool on_thumb = by >= g.thumb_y && by < g.thumb_y + g.thumb_h;
+                    sb_start = reader_view_pos(reader); // recorded on release if we went far
                     sb_grab = on_thumb ? by - g.thumb_y : g.thumb_h / 2.0f;
                     if (!on_thumb) scrollbar_drag_to(reader, g, by - sb_grab);
                     sb_dragging = true;
@@ -1326,6 +1340,10 @@ int main(int argc, char **argv) {
                 if (e.button.button == SDL_BUTTON_LEFT && sb_dragging) {
                     sb_dragging = false;
                     SDL_CaptureMouse(SDL_FALSE);
+                    // A scrollbar move of more than half a screen counts as a jump.
+                    if (SDL_fabsf(reader->scroll_y - sb_start.scroll_y) > 0.5f * (float)view_h / reader->scale) {
+                        reader_remember(reader, sb_start);
+                    }
                 }
                 if (e.button.button == SDL_BUTTON_LEFT && reader->selecting) {
                     reader->sel_head = reader_hit_test(reader, (float)e.button.x * pixel_ratio - (float)view_x,
@@ -1395,8 +1413,8 @@ int main(int argc, char **argv) {
                 case SDLK_PAGEUP:                    reader->scroll_y -= screen; break;
                 case SDLK_RIGHT: if (reader->doc) reader_goto_page(reader, reader_current_page(reader) + 1); break;
                 case SDLK_LEFT:  if (reader->doc) reader_goto_page(reader, reader_current_page(reader) - 1); break;
-                case SDLK_HOME: reader->scroll_y = 0.0f; break;
-                case SDLK_END:  reader->scroll_y = reader->doc_h; break; // clamped next frame
+                case SDLK_HOME: reader_jump(reader, 0.0f); break;
+                case SDLK_END:  reader_jump(reader, SDL_max(0.0f, reader->doc_h - (float)view_h / reader->scale)); break;
                 }
             } break;
             }
