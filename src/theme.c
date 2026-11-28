@@ -6,11 +6,18 @@
 // thread turns into a THEME_EVENT, so the reader switches live. Set
 // READER_THEME=dark or READER_THEME=light to override.
 //
+// The window's title bar on Wayland is drawn by libdecor's GTK plugin,
+// which only reads the preference when the window is created. On every
+// theme change we set GTK's gtk-application-prefer-dark-theme ourselves
+// (the same thing Emacs 31's pure GTK build does), reaching the GTK the
+// plugin already loaded with dlopen(RTLD_NOLOAD). No GTK, no effect.
+//
 // In the dark theme pages are recolored after rendering: white paper
 // becomes a soft near-black and black ink a soft off-white (not a plain
 // inversion, which is harshly contrasted), keeping the hue of colored
 // content.
 
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
@@ -148,6 +155,21 @@ static void theme_init(void) {
     pthread_t thread;
     if (pthread_create(&thread, nullptr, theme_watch_thread, (void *)(intptr_t)fds[0]) == 0) pthread_detach(thread);
     else close(fds[0]);
+}
+
+// Tell the GTK that draws our title bar (if it's loaded) which variant to
+// use. Must run on the main thread, where libdecor runs GTK.
+static void theme_sync_title_bar(bool dark) {
+    void *gtk = dlopen("libgtk-3.so.0", RTLD_LAZY | RTLD_NOLOAD);
+    if (!gtk) return;
+    // dlsym on a library handle also searches its dependencies (GObject).
+    void *(*settings_get_default)(void) = (void *(*)(void))dlsym(gtk, "gtk_settings_get_default");
+    void (*object_set)(void *, const char *, ...) = (void (*)(void *, const char *, ...))dlsym(gtk, "g_object_set");
+    void *settings = settings_get_default ? settings_get_default() : nullptr;
+    if (settings && object_set) {
+        object_set(settings, "gtk-application-prefer-dark-theme", dark ? 1 : 0, (char *)nullptr);
+    }
+    dlclose(gtk); // only drops the reference RTLD_NOLOAD took
 }
 
 // Dark theme page recoloring, in place on an RGB pixmap. Each pixel's

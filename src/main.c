@@ -726,6 +726,8 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    theme_sync_title_bar(theme.dark); // the window (and libdecor's GTK) exists now
+
     int max_texture_size = 0;
     SDL_RendererInfo info = {};
     if (SDL_GetRendererInfo(renderer, &info) == 0) {
@@ -974,6 +976,11 @@ int main(int argc, char **argv) {
                 if (e.type == THEME_EVENT && theme.dark != (e.user.code == 1)) {
                     // Everything drawn ahead of time is in the old colors.
                     theme_set(e.user.code == 1);
+                    theme_sync_title_bar(theme.dark);
+                    // libdecor repaints the title bar when the title changes,
+                    // so change it; the real title is set again this frame.
+                    SDL_SetWindowTitle(window, "");
+                    title_tab = -1;
                     for (int i = 0; i < tab_count; i++) reader_invalidate_cache(&tabs[i]);
                     tab_bar.dirty = true;
                     toolbar.drawn[0] = 0;
