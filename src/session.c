@@ -4,6 +4,8 @@
 // Lives at $XDG_STATE_HOME/document-reader/session (default
 // ~/.local/state/document-reader/session). Plain text, one item per line:
 //
+//   window <width> <height> <maximized 0/1>  size in logical pixels; when
+//                                             maximized, the size to restore to
 //   active <tab index>
 //   mru <tab index> <tab index> ...        most recently used first
 //   tab <zoom %> <page> <y offset in page, pt> <center x, pt> <path>
@@ -54,7 +56,15 @@ static int zoom_index_for_percent(int percent) {
     return best;
 }
 
-static void session_save(void) {
+// The window as it should be restored. normal_w/h is the size when not
+// maximized (main keeps it up to date, since a maximized window's own size
+// is the screen's).
+typedef struct {
+    int  normal_w, normal_h;
+    bool maximized;
+} SessionWindow;
+
+static void session_save(SessionWindow win) {
     char path[PATH_MAX], tmp[PATH_MAX + 8];
     if (!session_path(path, sizeof(path), true)) {
         fprintf(stderr, "warning: no place to save the session (HOME not set?)\n");
@@ -75,6 +85,7 @@ static void session_save(void) {
     for (int i = 0; i < tab_count; i++) saved_index[i] = tabs[i].doc ? saved++ : -1;
 
     fprintf(f, "# document-reader session\n");
+    fprintf(f, "window %d %d %d\n", win.normal_w, win.normal_h, win.maximized ? 1 : 0);
     if (saved > 0 && saved_index[active_tab] >= 0) fprintf(f, "active %d\n", saved_index[active_tab]);
     fprintf(f, "mru");
     for (int k = 0; k < tab_count; k++) {
@@ -96,6 +107,27 @@ static void session_save(void) {
         fprintf(stderr, "warning: could not save session to '%s': %s\n", path, strerror(errno));
         remove(tmp);
     }
+}
+
+// Read just the window line (needed before the window is created; the tabs
+// are opened afterwards by session_load). Leaves `win` as is if there's none.
+static void session_load_window(SessionWindow *win) {
+    char path[PATH_MAX];
+    if (!session_path(path, sizeof(path), false)) return;
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char line[PATH_MAX + 256];
+    while (fgets(line, sizeof(line), f)) {
+        int w, h, maximized;
+        if (sscanf(line, "window %d %d %d", &w, &h, &maximized) == 3) {
+            // Guard against a corrupt or hand-edited file making a useless window.
+            win->normal_w  = SDL_clamp(w, 200, 16384);
+            win->normal_h  = SDL_clamp(h, 200, 16384);
+            win->maximized = maximized != 0;
+            break;
+        }
+    }
+    fclose(f);
 }
 
 // Open the tabs from the last session. Files that can't be opened anymore

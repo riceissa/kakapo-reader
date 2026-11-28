@@ -631,8 +631,19 @@ int main(int argc, char **argv) {
     printf("video driver: %s\n", SDL_GetCurrentVideoDriver());
     SDL_StopTextInput(); // SDL2 starts with text input on; we only want it in the open dialog
 
+    // Window size and maximized state come back from the last session.
+    SessionWindow win = { .normal_w = 800, .normal_h = 1000 };
+    session_load_window(&win);
+    SDL_Rect usable;
+    if (SDL_GetDisplayUsableBounds(0, &usable) == 0 && usable.w > 0 && usable.h > 0) {
+        // The screen may be smaller than when the size was saved.
+        win.normal_w = SDL_min(win.normal_w, usable.w);
+        win.normal_h = SDL_min(win.normal_h, usable.h);
+    }
+    Uint32 window_flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI;
+    if (win.maximized) window_flags |= SDL_WINDOW_MAXIMIZED;
     SDL_Window *window = SDL_CreateWindow("reader", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                                          800, 1000, SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
+                                          win.normal_w, win.normal_h, window_flags);
     if (!window) {
         fprintf(stderr, "error: SDL_CreateWindow: %s\n", SDL_GetError());
         return 1;
@@ -712,6 +723,14 @@ int main(int argc, char **argv) {
         int out_w, out_h, window_w, window_h;
         SDL_GetRendererOutputSize(renderer, &out_w, &out_h);
         SDL_GetWindowSize(window, &window_w, &window_h);
+
+        // Remember the un-maximized size, to save with the session.
+        Uint32 flags = SDL_GetWindowFlags(window);
+        win.maximized = flags & SDL_WINDOW_MAXIMIZED;
+        if (!(flags & (SDL_WINDOW_MAXIMIZED | SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MINIMIZED)) && window_w > 0) {
+            win.normal_w = window_w;
+            win.normal_h = window_h;
+        }
         float pixel_ratio = window_w > 0 ? (float)out_w / (float)window_w : 1.0f;
         reader->pixel_ratio = pixel_ratio;
 
@@ -959,7 +978,7 @@ int main(int argc, char **argv) {
         } while (SDL_PollEvent(&e));
     }
 
-    session_save();
+    session_save(win);
 
     // The OS reclaims everything on exit; only drop the docs/contexts so mupdf
     // can flush anything it cares about.
