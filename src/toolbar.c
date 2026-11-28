@@ -173,7 +173,7 @@ static bool toolbar_handle_event(Toolbar *t, Reader *r, const SDL_Event *e) {
             search_move(r, shift ? -1 : 1);
             t->replace_on_type = false;
         } else {
-            if (t->page_text[0]) reader_goto_page(r, SDL_clamp(atoi(t->page_text), 1, r->page_count) - 1);
+            if (t->page_text[0]) reader_jump(r, r->page_top[SDL_clamp(atoi(t->page_text), 1, r->page_count) - 1]);
             toolbar_end_edit(t);
         }
         break;

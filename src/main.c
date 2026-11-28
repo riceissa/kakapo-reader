@@ -13,6 +13,8 @@
 //   Ctrl+0                    reset zoom to 100%
 //   Left-drag                 select text (can span pages)
 //   Double / triple click     select a word / line (drag to extend by words / lines)
+//   Click a link              follow it (web links open in the browser)
+//   Alt+Left / Alt+Right      back / forward through jumps (also mouse back/forward buttons)
 //   Ctrl+C                    copy selected text
 //   Left/Right                previous/next page (snaps to the top of it)
 //   PageUp/PageDown, Space    scroll by a screenful
@@ -121,6 +123,12 @@ enum select_mode : int {
     SELECT_LINES = FZ_SELECT_LINES,
 };
 
+// A view position remembered for Back/Forward.
+constexpr int HISTORY_MAX = 64;
+typedef struct {
+    float scroll_y, center_x;
+} ViewPos;
+
 // A position on a page, in that page's coordinate space (points).
 typedef struct {
     int      page;
@@ -178,6 +186,16 @@ typedef struct {
     int          outline_visible_count;
     float        outline_scroll;  // first visible row (fractional)
     bool         sidebar_open;    // per document: some want a sidebar, some don't
+
+    // Links per page (see links.c), loaded the first time they're needed.
+    fz_link **links;        // [page_count]
+    bool     *links_loaded; // [page_count]
+
+    // Back/forward history of jumps (links, table of contents, page box).
+    ViewPos back[HISTORY_MAX];
+    int     back_count;
+    ViewPos forward[HISTORY_MAX];
+    int     forward_count;
 } Reader;
 
 // Open `path` into a zeroed Reader. On failure r->error says why; call
@@ -221,6 +239,8 @@ typedef struct {
     r->page_bounds = calloc(r->page_count, sizeof(*r->page_bounds));
     r->page_top    = calloc(r->page_count, sizeof(*r->page_top));
     r->stext       = calloc(r->page_count, sizeof(*r->stext));
+    r->links       = calloc(r->page_count, sizeof(*r->links));
+    r->links_loaded = calloc(r->page_count, sizeof(*r->links_loaded));
 
     // Measure every page so we know where each one sits in the strip.
     // A page that fails to load gets the size of a US Letter page.
@@ -729,6 +749,11 @@ static void reader_close(Reader *r) {
     free(r->page_bounds);
     free(r->page_top);
     free(r->stext);
+    if (r->ctx && r->links) {
+        for (int i = 0; i < r->page_count; i++) fz_drop_link(r->ctx, r->links[i]);
+    }
+    free(r->links);
+    free(r->links_loaded);
     free(r->search.hits);
     free(r->search.quads);
     for (int i = 0; i < r->outline_count; i++) free(r->outline[i].title);
@@ -760,6 +785,7 @@ static void reader_close(Reader *r) {
 #include "tab_bar.c"
 #include "scrollbar.c"
 #include "search.c"
+#include "links.c"
 #include "toolbar.c"
 #include "sidebar.c"
 
@@ -962,6 +988,11 @@ int main(int argc, char **argv) {
     SDL_Cursor *cursor_arrow = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_ARROW);
     SDL_Cursor *cursor_ibeam = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_IBEAM);
     SDL_Cursor *cursor_resize = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_SIZEWE);
+    SDL_Cursor *cursor_hand = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_HAND);
+    StatusLabel status_label = {};
+    fz_link *described_link = nullptr; // link whose description is in link_text
+    char link_text[1024] = "";
+    fz_link *pressed_link = nullptr;   // link under a left button press, followed on release
     SDL_Cursor *cursor_shown = nullptr;
     TabBar tab_bar = { .dirty = true };
     Sidebar sidebar = {};
@@ -1051,16 +1082,24 @@ int main(int argc, char **argv) {
         bool over_thumb = over_scrollbar && abs_my >= sb.thumb_y && abs_my < sb.thumb_y + sb.thumb_h;
 
         bool over_text = false;
+        fz_link *hover_link = nullptr;
         if (reader->doc) {
             bool over_page = false;
             TextPos mouse_pos = reader_hit_test(reader, mx, my, view_w, &over_page);
             if (reader->selecting) reader->sel_head = mouse_pos;
-            over_text = over_page && my >= 0.0f && !over_scrollbar && !over_sidebar && !sb_dragging &&
-                        !open_dialog.active && reader_text_at(reader, mouse_pos);
+            bool in_view = over_page && my >= 0.0f && !over_scrollbar && !over_sidebar && !sb_dragging &&
+                           !side_dragging && !open_dialog.active;
+            if (in_view && !reader->selecting) hover_link = reader_link_at(reader, mouse_pos);
+            over_text = in_view && reader_text_at(reader, mouse_pos);
+        }
+        if (hover_link != described_link) {
+            described_link = hover_link;
+            if (hover_link) link_description(reader, hover_link, link_text, sizeof(link_text));
         }
         bool over_field = reader->doc && !open_dialog.active &&
                           (point_in_frect(abs_mx, abs_my, tl.page_box) || point_in_frect(abs_mx, abs_my, tl.search_box));
         SDL_Cursor *want = (over_side_edge || side_dragging) ? cursor_resize
+                         : hover_link ? cursor_hand
                          : (over_text || over_field || reader->selecting) ? cursor_ibeam : cursor_arrow;
         if (want && want != cursor_shown) {
             SDL_SetCursor(want);
@@ -1098,6 +1137,10 @@ int main(int argc, char **argv) {
         }
         toolbar_draw(&toolbar, renderer, out_w, tab_h, pixel_ratio, reader, reader->sidebar_open);
         if (side_w > 0) sidebar_draw(&sidebar, renderer, reader, bar_h, side_w, view_h, pixel_ratio, side_dragging);
+        if (hover_link) {
+            int pad = (int)SDL_roundf(6.0f * pixel_ratio);
+            status_label_draw(&status_label, renderer, link_text, view_x + pad, bar_h + view_h - pad, view_w - 2 * pad, pixel_ratio);
+        }
         if (open_dialog.active) open_dialog_draw(&open_dialog, renderer, out_w, out_h, pixel_ratio);
         SDL_RenderPresent(renderer);
 
@@ -1139,6 +1182,7 @@ int main(int argc, char **argv) {
                 case OPEN_ACTION_OPEN_FILE:
                     if (reader_replace(reader, open_dialog.result, open_dialog.error, sizeof(open_dialog.error))) {
                         printf("opened '%s' (%d pages)\n", reader->path, reader->page_count);
+                        described_link = nullptr; // the old document's links are gone
                         open_dialog_end(&open_dialog);
                         dialog_for_new_tab = false;
                         title_tab = -1;
@@ -1190,6 +1234,13 @@ int main(int argc, char **argv) {
                 if (open_dialog.active) break;
                 float bx = (float)e.button.x * pixel_ratio;
                 float by = (float)e.button.y * pixel_ratio;
+                pressed_link = nullptr;
+
+                // Mouse back/forward buttons.
+                if (e.button.button == SDL_BUTTON_X1 || e.button.button == SDL_BUTTON_X2) {
+                    if (reader->doc) reader_history_go(reader, e.button.button == SDL_BUTTON_X1 ? -1 : 1);
+                    break;
+                }
 
                 // Clicking a toolbar box focuses it; clicking anywhere else
                 // leaves whichever box had focus.
@@ -1249,7 +1300,10 @@ int main(int argc, char **argv) {
                     break;
                 }
                 if (e.button.button == SDL_BUTTON_LEFT && reader->doc) {
-                    TextPos pos = reader_hit_test(reader, bx, by - (float)bar_h, view_w, nullptr);
+                    bool on_page = false;
+                    TextPos pos = reader_hit_test(reader, bx, by - (float)bar_h, view_w, &on_page);
+                    // A link is followed on release if the mouse didn't move.
+                    if (on_page && e.button.clicks == 1) pressed_link = reader_link_at(reader, pos);
                     // Double click: words; triple (or more): lines. Only on
                     // text, otherwise mupdf would snap to the nearest word
                     // even from far away in a margin.
@@ -1285,8 +1339,12 @@ int main(int argc, char **argv) {
                         reader->sel_anchor.p.x == reader->sel_head.p.x &&
                         reader->sel_anchor.p.y == reader->sel_head.p.y) {
                         reader->has_selection = false;
+                        if (pressed_link && reader_link_at(reader, reader->sel_head) == pressed_link) {
+                            reader_follow_link(reader, pressed_link);
+                        }
                     }
                 }
+                pressed_link = nullptr;
                 break;
             case SDL_KEYDOWN: {
                 SDL_Keycode key = e.key.keysym.sym;
@@ -1322,6 +1380,12 @@ int main(int argc, char **argv) {
                     }
                     break;
                 }
+                if (e.key.keysym.mod & KMOD_ALT) {
+                    // Back / forward through jumps, like a browser.
+                    if (reader->doc && key == SDLK_LEFT)  reader_history_go(reader, -1);
+                    if (reader->doc && key == SDLK_RIGHT) reader_history_go(reader, +1);
+                    break;
+                }
                 switch (key) {
                 case SDLK_F3: search_move(reader, (e.key.keysym.mod & KMOD_SHIFT) ? -1 : 1); break;
                 case SDLK_F12: reader->sidebar_open = !reader->sidebar_open; break;
@@ -1344,6 +1408,8 @@ int main(int argc, char **argv) {
                 if (sb_dragging) { sb_dragging = false; SDL_CaptureMouse(SDL_FALSE); }
                 if (side_dragging) { side_dragging = false; SDL_CaptureMouse(SDL_FALSE); }
                 toolbar_end_edit(&toolbar);
+                pressed_link = nullptr;
+                described_link = nullptr;
             }
         } while (SDL_PollEvent(&e));
     }

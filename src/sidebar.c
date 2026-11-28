@@ -161,7 +161,7 @@ static bool sidebar_click(Reader *r, float x, float y, float h, float pr) {
         return false;
     }
     if (it->page < 0) return false;
-    r->scroll_y = it->y;
+    reader_jump(r, it->y);
     return true;
 }
 
