@@ -1,119 +1,248 @@
-// Toolbar under the tab bar. #included from main.c.
+// Toolbar under the tab bar. #included from main.c (after search.c).
 //
-// For now it holds one control: a page number box ("[ 12 ] / 207"). It
-// shows the current page; click it (or press Ctrl+G) to type a page
-// number, Enter to jump there, Esc or a click elsewhere to cancel. When
-// editing starts the number is selected, so typing replaces it.
+// Left: page number box ("[ 12 ] / 207"). Click it, type a page number,
+// Enter to jump there.
+//
+// Right: search box. Click it or press Ctrl+F and type; matches are found
+// as you type. Enter / Shift+Enter in the box, or Ctrl+G / Ctrl+Shift+G
+// and F3 / Shift+F3 anywhere, go to the next / previous match. Esc leaves
+// the box and hides the highlights.
+//
+// When a box gets focus its text is "selected", so typing replaces it.
+// Esc or a click elsewhere leaves a box; Ctrl shortcuts other than the
+// box's own editing keys leave it too and then work as usual.
 
-constexpr float TOOLBAR_H_PX    = 34.0f; // logical pixels
-constexpr float TOOLBAR_FONT_PX = 13.0f; // logical pixels
+constexpr float TOOLBAR_H_PX       = 34.0f;  // logical pixels
+constexpr float TOOLBAR_FONT_PX    = 13.0f;  // logical pixels
+constexpr float TOOLBAR_SEARCH_W_PX = 240.0f; // logical pixels
+
+enum toolbar_field : int {
+    TOOLBAR_FIELD_NONE,
+    TOOLBAR_FIELD_PAGE,
+    TOOLBAR_FIELD_SEARCH,
+};
 
 typedef struct {
-    bool editing;
-    bool replace_on_type; // the text is "selected": the next digit replaces it
-    char text[12];
-    int  len;
+    enum toolbar_field focus;
+    bool replace_on_type; // the field's text is "selected": typing replaces it
+    char page_text[12];   // the search text lives in the active Reader's Search
 
     SDL_Texture *texture;
     int tex_w, tex_h;
-
-    // What the texture shows, to only redraw when something changed.
-    struct {
-        int  w, page, page_count;
-        bool editing, replace_on_type;
-        char text[12];
-    } drawn;
+    char drawn[1024]; // summary of what the texture shows; redraw when it changes
 } Toolbar;
+
+typedef struct {
+    SDL_FRect page_box;
+    SDL_FRect search_box;
+} ToolbarLayout;
 
 static int toolbar_height(float pr) {
     return (int)SDL_roundf(TOOLBAR_H_PX * pr);
 }
 
-// The page box, in window output pixels, for a toolbar whose top is at y.
-static SDL_FRect toolbar_page_box(float y, float pr) {
-    float pad = SDL_roundf(8.0f * pr);
-    float h   = SDL_roundf(TOOLBAR_H_PX * pr) - 2.0f * SDL_roundf(6.0f * pr);
-    return (SDL_FRect){ pad, y + SDL_roundf(6.0f * pr), SDL_roundf(56.0f * pr), h };
+// Where the boxes are, in window output pixels, for a toolbar whose top is at y.
+static ToolbarLayout toolbar_layout(int out_w, float y, float pr) {
+    float pad   = SDL_roundf(8.0f * pr);
+    float inset = SDL_roundf(6.0f * pr);
+    float h     = SDL_roundf(TOOLBAR_H_PX * pr) - 2.0f * inset;
+    ToolbarLayout l;
+    l.page_box = (SDL_FRect){ pad, y + inset, SDL_roundf(56.0f * pr), h };
+    // Search box on the right; it gives way on narrow windows.
+    float search_w = SDL_min(TOOLBAR_SEARCH_W_PX * pr, (float)out_w * 0.45f);
+    l.search_box = (SDL_FRect){ (float)out_w - pad - search_w, y + inset, search_w, h };
+    return l;
 }
 
 static bool point_in_frect(float x, float y, SDL_FRect r) {
     return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
 }
 
-static void toolbar_begin_edit(Toolbar *t, int current_page) {
-    snprintf(t->text, sizeof(t->text), "%d", current_page);
-    t->len = (int)strlen(t->text);
-    t->editing = true;
-    t->replace_on_type = true;
-    SDL_StartTextInput();
-}
-
 static void toolbar_end_edit(Toolbar *t) {
-    if (!t->editing) return;
-    t->editing = false;
-    SDL_StopTextInput();
+    if (t->focus == TOOLBAR_FIELD_NONE) return;
+    t->focus = TOOLBAR_FIELD_NONE;
 }
 
-enum toolbar_action : int {
-    TOOLBAR_ACTION_NONE,
-    TOOLBAR_ACTION_GOTO_PAGE, // 1-based page number in *page
-};
+static void toolbar_begin_page_edit(Toolbar *t, int current_page) {
+    toolbar_end_edit(t);
+    snprintf(t->page_text, sizeof(t->page_text), "%d", current_page);
+    t->focus = TOOLBAR_FIELD_PAGE;
+    t->replace_on_type = true;
+}
 
-// Handle a key or text event while editing. Ctrl shortcuts end the edit
-// and are left for the caller (returns false = not consumed).
-static bool toolbar_handle_event(Toolbar *t, const SDL_Event *e, enum toolbar_action *action, int *page) {
-    *action = TOOLBAR_ACTION_NONE;
+static void toolbar_begin_search_edit(Toolbar *t, Reader *r) {
+    toolbar_end_edit(t);
+    t->focus = TOOLBAR_FIELD_SEARCH;
+    t->replace_on_type = r->search.query[0] != 0;
+    r->search.visible = true;
+}
+
+// The search text changed: restart the search from the current hit (or
+// the top of the view), so the view only moves if it has to.
+static void toolbar_search_changed(Reader *r, const char *query) {
+    Search *s = &r->search;
+    float from = (s->current >= 0 && s->current < s->hit_count) ? s->hits[s->current].y : r->scroll_y;
+    search_set_query(r, query, from);
+}
+
+static void toolbar_search_insert(Toolbar *t, Reader *r, const char *text) {
+    char q[sizeof(r->search.query)];
+    snprintf(q, sizeof(q), "%s", t->replace_on_type ? "" : r->search.query);
+    t->replace_on_type = false;
+    size_t len = strlen(q);
+    for (const char *c = text; *c && len + 1 < sizeof(q); c++) {
+        if (*c == '\n' || *c == '\r' || *c == '\t') continue;
+        q[len++] = *c;
+    }
+    q[len] = 0;
+    toolbar_search_changed(r, q);
+}
+
+// Key/text event while a field has focus. Returns false if the event wasn't
+// consumed (a Ctrl shortcut that isn't the field's own), after leaving the
+// field, so the caller handles it as usual.
+static bool toolbar_handle_event(Toolbar *t, Reader *r, const SDL_Event *e) {
+    if (!r->doc) { toolbar_end_edit(t); return false; }
+    bool search = t->focus == TOOLBAR_FIELD_SEARCH;
+
     if (e->type == SDL_TEXTINPUT) {
-        for (const char *c = e->text.text; *c; c++) {
-            if (*c < '0' || *c > '9') continue;
-            if (t->replace_on_type) { t->len = 0; t->replace_on_type = false; }
-            if (t->len < 6) t->text[t->len++] = *c;
+        if (search) {
+            toolbar_search_insert(t, r, e->text.text);
+        } else {
+            int len = t->replace_on_type ? 0 : (int)strlen(t->page_text);
+            t->replace_on_type = false;
+            for (const char *c = e->text.text; *c; c++) {
+                if (*c >= '0' && *c <= '9' && len < 6) t->page_text[len++] = *c;
+            }
+            t->page_text[len] = 0;
         }
-        t->text[t->len] = 0;
         return true;
     }
     if (e->type != SDL_KEYDOWN) return false;
-    if (e->key.keysym.mod & KMOD_CTRL) {
+
+    SDL_Keycode key = e->key.keysym.sym;
+    bool ctrl  = e->key.keysym.mod & KMOD_CTRL;
+    bool shift = e->key.keysym.mod & KMOD_SHIFT;
+    char *text = search ? r->search.query : t->page_text;
+
+    if (ctrl) {
+        if (search && key == SDLK_v) {
+            char *clip = SDL_GetClipboardText();
+            if (clip) toolbar_search_insert(t, r, clip);
+            SDL_free(clip);
+            return true;
+        }
+        if (key == SDLK_a) { t->replace_on_type = text[0] != 0; return true; }
+        if (search && key == SDLK_g) {
+            // Like Firefox's find bar: next/previous without leaving the box.
+            search_move(r, shift ? -1 : 1);
+            t->replace_on_type = false;
+            return true;
+        }
+        if (key == SDLK_BACKSPACE) {
+            // Delete the last word (and the spaces after it).
+            char q[sizeof(r->search.query)];
+            snprintf(q, sizeof(q), "%s", t->replace_on_type ? "" : text);
+            int len = (int)strlen(q);
+            while (len > 0 && q[len - 1] == ' ') len--;
+            while (len > 0 && q[len - 1] != ' ') len--;
+            q[len] = 0;
+            t->replace_on_type = false;
+            if (search) toolbar_search_changed(r, q);
+            else        snprintf(t->page_text, sizeof(t->page_text), "%.11s", q);
+            return true;
+        }
         toolbar_end_edit(t);
         return false;
     }
-    switch (e->key.keysym.sym) {
+
+    switch (key) {
     case SDLK_ESCAPE:
+        if (search) r->search.visible = false;
         toolbar_end_edit(t);
         break;
-    case SDLK_RETURN: case SDLK_KP_ENTER:
-        if (t->len > 0) {
-            *action = TOOLBAR_ACTION_GOTO_PAGE;
-            *page = atoi(t->text);
+    case SDLK_RETURN: case SDLK_KP_ENTER: case SDLK_F3:
+        if (search) {
+            search_move(r, shift ? -1 : 1);
+            t->replace_on_type = false;
+        } else {
+            if (t->page_text[0]) reader_goto_page(r, SDL_clamp(atoi(t->page_text), 1, r->page_count) - 1);
+            toolbar_end_edit(t);
         }
-        toolbar_end_edit(t);
         break;
-    case SDLK_BACKSPACE:
-        if (t->replace_on_type) t->len = 0;
-        else if (t->len > 0) t->len--;
-        t->text[t->len] = 0;
+    case SDLK_BACKSPACE: {
+        char q[sizeof(r->search.query)];
+        snprintf(q, sizeof(q), "%s", t->replace_on_type ? "" : text);
+        int len = (int)strlen(q);
+        if (!t->replace_on_type && len > 0) {
+            len--;
+            while (len > 0 && (q[len] & 0xC0) == 0x80) len--; // whole UTF-8 character
+        }
+        q[len] = 0;
         t->replace_on_type = false;
-        break;
+        if (search) toolbar_search_changed(r, q);
+        else        snprintf(t->page_text, sizeof(t->page_text), "%.11s", q);
+    } break;
     case SDLK_LEFT: case SDLK_RIGHT: case SDLK_HOME: case SDLK_END:
         t->replace_on_type = false; // "deselect"; the caret always sits at the end
         break;
     }
-    return true; // everything else is swallowed while editing
+    return true; // everything else is swallowed while a field has focus
 }
 
-static void toolbar_render(Toolbar *t, SDL_Renderer *renderer, int w, int h, float pr, int page, int page_count) {
+// --- Drawing ----------------------------------------------------------------
+
+// A text field: border (blue when focused), dark inside.
+static void draw_field_frame(fz_pixmap *pix, SDL_FRect box, bool focused, int line) {
+    pixmap_fill_rect(pix, (int)box.x, (int)box.y, (int)box.w, (int)box.h, focused ? UI_COLOR_DIR : UI_COLOR_BORDER);
+    pixmap_fill_rect(pix, (int)box.x + line, (int)box.y + line, (int)box.w - 2 * line, (int)box.h - 2 * line, UI_COLOR_BG_DARK);
+}
+
+static void toolbar_render(Toolbar *t, SDL_Renderer *renderer, int w, int h, float pr, const Reader *r) {
     fz_context *ctx = ui.ctx;
     float size = TOOLBAR_FONT_PX * pr;
     int   line = SDL_max(1, (int)pr);
-    SDL_FRect box = toolbar_page_box(0.0f, pr);
-    float baseline = box.y + box.h * 0.5f + size * 0.35f;
+    float tpad = SDL_roundf(6.0f * pr); // text padding inside a box
+    ToolbarLayout l = toolbar_layout(w, 0.0f, pr);
+    float baseline = l.page_box.y + l.page_box.h * 0.5f + size * 0.35f;
+    float sel_y = l.page_box.y + l.page_box.h * 0.2f, sel_h = l.page_box.h * 0.6f;
+    bool has_doc = r->doc != nullptr;
+    const Search *s = &r->search;
 
-    char number[16];
-    if (t->editing)        snprintf(number, sizeof(number), "%s", t->text);
-    else if (page_count)   snprintf(number, sizeof(number), "%d", page);
-    else                   number[0] = 0;
+    // Page box text, right-aligned like a number field.
+    char number[16] = "";
+    if (t->focus == TOOLBAR_FIELD_PAGE) snprintf(number, sizeof(number), "%s", t->page_text);
+    else if (has_doc)                   snprintf(number, sizeof(number), "%d", reader_current_page(r) + 1);
     float number_w = ui_text_width(number, -1, size);
-    float number_x = box.x + box.w - SDL_roundf(6.0f * pr) - number_w; // right-aligned, like a number field
+    float number_x = l.page_box.x + l.page_box.w - tpad - number_w;
+
+    // Search box text: if it doesn't fit, show the end of it.
+    const char *query = s->query;
+    float avail = l.search_box.w - 2.0f * tpad - line;
+    while (*query && ui_text_width(query, -1, size) > avail) {
+        query++;
+        while ((*query & 0xC0) == 0x80) query++;
+    }
+    float query_w = ui_text_width(query, -1, size);
+    float query_x = l.search_box.x + tpad;
+
+    // Match count, right-aligned against the left of the search box.
+    char status[64] = "";
+    uint32_t status_color = UI_COLOR_DIM;
+    if (has_doc && s->query[0] && s->visible) {
+        bool scanning = s->scanned < r->page_count;
+        bool have_current = s->current >= 0 && s->current < s->hit_count;
+        if (s->hit_count == 0 && scanning) {
+            snprintf(status, sizeof(status), "Searching… %d%%", s->scanned * 100 / r->page_count);
+        } else if (s->hit_count == 0) {
+            snprintf(status, sizeof(status), "No matches");
+            status_color = UI_COLOR_INVALID;
+        } else if (have_current) {
+            snprintf(status, sizeof(status), "%d of %d%s", s->current + 1, s->hit_count, scanning ? "+…" : "");
+        } else {
+            snprintf(status, sizeof(status), "%d match%s%s", s->hit_count, s->hit_count == 1 ? "" : "es", scanning ? "+…" : "");
+        }
+    }
 
     fz_pixmap *pix = nullptr;
     fz_device *dev = nullptr;
@@ -124,27 +253,42 @@ static void toolbar_render(Toolbar *t, SDL_Renderer *renderer, int w, int h, flo
         pixmap_fill_rect(pix, 0, 0, w, h, UI_COLOR_BG);
         pixmap_fill_rect(pix, 0, h - line, w, line, UI_COLOR_BORDER);
 
-        if (page_count > 0) {
-            // Box: border (blue while editing), dark inside.
-            uint32_t border = t->editing ? UI_COLOR_DIR : UI_COLOR_BORDER;
-            pixmap_fill_rect(pix, (int)box.x, (int)box.y, (int)box.w, (int)box.h, border);
-            pixmap_fill_rect(pix, (int)box.x + line, (int)box.y + line, (int)box.w - 2 * line, (int)box.h - 2 * line, UI_COLOR_BG_DARK);
-            if (t->editing && t->replace_on_type && t->len > 0) {
-                pixmap_fill_rect(pix, (int)number_x - line, (int)(box.y + box.h * 0.2f), (int)number_w + 2 * line,
-                                 (int)(box.h * 0.6f), UI_COLOR_SELECTED);
+        if (has_doc) {
+            bool page_focus = t->focus == TOOLBAR_FIELD_PAGE;
+            draw_field_frame(pix, l.page_box, page_focus, line);
+            if (page_focus && t->replace_on_type && number[0]) {
+                pixmap_fill_rect(pix, (int)number_x - line, (int)sel_y, (int)number_w + 2 * line, (int)sel_h, UI_COLOR_SELECTED);
             }
-            if (t->editing && !t->replace_on_type) {
-                pixmap_fill_rect(pix, (int)(number_x + number_w) + line, (int)(box.y + box.h * 0.2f), line,
-                                 (int)(box.h * 0.6f), UI_COLOR_TEXT);
+            if (page_focus && !t->replace_on_type) {
+                pixmap_fill_rect(pix, (int)(number_x + number_w) + line, (int)sel_y, line, (int)sel_h, UI_COLOR_TEXT);
+            }
+
+            bool search_focus = t->focus == TOOLBAR_FIELD_SEARCH;
+            draw_field_frame(pix, l.search_box, search_focus, line);
+            if (search_focus && t->replace_on_type && query[0]) {
+                pixmap_fill_rect(pix, (int)query_x - line, (int)sel_y, (int)query_w + 2 * line, (int)sel_h, UI_COLOR_SELECTED);
+            }
+            if (search_focus && !t->replace_on_type) {
+                pixmap_fill_rect(pix, (int)(query_x + query_w) + line, (int)sel_y, line, (int)sel_h, UI_COLOR_TEXT);
             }
         }
 
         dev = fz_new_draw_device(ctx, fz_identity, pix);
-        if (page_count > 0) {
+        if (has_doc) {
             ui_draw_text(dev, number, -1, number_x, baseline, size, UI_COLOR_TEXT);
             char of[32];
-            snprintf(of, sizeof(of), "/ %d", page_count);
-            ui_draw_text(dev, of, -1, box.x + box.w + SDL_roundf(8.0f * pr), baseline, size, UI_COLOR_DIM);
+            snprintf(of, sizeof(of), "/ %d", r->page_count);
+            ui_draw_text(dev, of, -1, l.page_box.x + l.page_box.w + SDL_roundf(8.0f * pr), baseline, size, UI_COLOR_DIM);
+
+            if (query[0]) {
+                ui_draw_text(dev, query, -1, query_x, baseline, size, UI_COLOR_TEXT);
+            } else if (t->focus != TOOLBAR_FIELD_SEARCH) {
+                ui_draw_text(dev, "Search", -1, query_x, baseline, size, UI_COLOR_DIM);
+            }
+            if (status[0]) {
+                float status_w = ui_text_width(status, -1, size);
+                ui_draw_text(dev, status, -1, l.search_box.x - SDL_roundf(10.0f * pr) - status_w, baseline, size, status_color);
+            }
         }
         fz_close_device(ctx, dev);
         ui_upload(renderer, pix, &t->texture, &t->tex_w, &t->tex_h);
@@ -159,23 +303,21 @@ static void toolbar_render(Toolbar *t, SDL_Renderer *renderer, int w, int h, flo
     }
 }
 
-// Draw the toolbar at y. page is 1-based; page_count 0 means no document.
-static void toolbar_draw(Toolbar *t, SDL_Renderer *renderer, int out_w, int y, float pr, int page, int page_count) {
+// Draw the toolbar at y for the active tab's reader.
+static void toolbar_draw(Toolbar *t, SDL_Renderer *renderer, int out_w, int y, float pr, const Reader *r) {
     int h = toolbar_height(pr);
     if (out_w < 1 || h < 1) return;
 
-    bool changed = !t->texture || t->tex_w != out_w || t->tex_h != h ||
-                   t->drawn.page != page || t->drawn.page_count != page_count ||
-                   t->drawn.editing != t->editing || t->drawn.replace_on_type != t->replace_on_type ||
-                   strcmp(t->drawn.text, t->text) != 0;
-    if (changed) {
-        toolbar_render(t, renderer, out_w, h, pr, page, page_count);
-        t->drawn.w = out_w;
-        t->drawn.page = page;
-        t->drawn.page_count = page_count;
-        t->drawn.editing = t->editing;
-        t->drawn.replace_on_type = t->replace_on_type;
-        memcpy(t->drawn.text, t->text, sizeof(t->text));
+    // Redraw only when something shown changed.
+    const Search *s = &r->search;
+    char key[sizeof(t->drawn)];
+    snprintf(key, sizeof(key), "%d %d %.3f %d %d %d %d %s|%d %d %d %d %d %d %s", out_w, h, pr,
+             r->doc ? reader_current_page(r) : -1, r->page_count, (int)t->focus, t->replace_on_type, t->page_text,
+             s->visible, s->scanned, s->hit_count, s->current, r->page_count ? s->scanned * 100 / r->page_count : 0,
+             (int)strlen(s->query), s->query);
+    if (strcmp(key, t->drawn) != 0 || !t->texture) {
+        toolbar_render(t, renderer, out_w, h, pr, r);
+        memcpy(t->drawn, key, sizeof(key));
     }
     if (!t->texture) return;
     SDL_Rect dst = { 0, y, out_w, h };

@@ -183,12 +183,10 @@ static void open_dialog_begin(OpenDialog *d, const char *current_doc_path) {
     d->listed_ok = false; // the folder may have changed since last time
     open_dialog_set_input(d, resolved);
     d->active = true;
-    SDL_StartTextInput();
 }
 
 static void open_dialog_end(OpenDialog *d) {
     d->active = false;
-    SDL_StopTextInput();
 }
 
 static void open_dialog_insert(OpenDialog *d, const char *s) {
