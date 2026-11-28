@@ -10,6 +10,8 @@
 //   Ctrl+= / Ctrl++           zoom in
 //   Ctrl+-                    zoom out
 //   Ctrl+0                    reset zoom to 100%
+//   Left-drag                 select text (can span pages)
+//   Ctrl+C                    copy selected text
 //   Left/Right                previous/next page (snaps to the top of it)
 //   PageUp/PageDown, Space    scroll by a screenful
 //   Home/End                  start/end of document
@@ -45,6 +47,8 @@ constexpr float ZOOM_LEVELS[] = { 0.25f, 0.33f, 0.5f, 0.67f, 0.75f, 0.8f, 0.9f, 
 constexpr int ZOOM_LEVEL_COUNT = sizeof(ZOOM_LEVELS) / sizeof(ZOOM_LEVELS[0]);
 constexpr int ZOOM_DEFAULT = 7; // 1.0
 
+constexpr int MAX_HIGHLIGHT_QUADS = 2048; // per page
+
 // A rendered page, uploaded to the GPU.
 typedef struct {
     int page;           // -1 = empty slot
@@ -52,6 +56,12 @@ typedef struct {
     int w, h;
     uint64_t last_used; // for LRU eviction
 } PageTexture;
+
+// A position on a page, in that page's coordinate space (points).
+typedef struct {
+    int      page;
+    fz_point p;
+} TextPos;
 
 typedef struct {
     fz_context  *ctx;
@@ -75,6 +85,17 @@ typedef struct {
 
     PageTexture cache[PAGE_CACHE_SLOTS];
     uint64_t frame;
+
+    // Extracted text per page, built the first time a page is selected
+    // from and kept until exit. [page_count], nullptr = not built yet.
+    fz_stext_page **stext;
+
+    // Selection, from where the drag started (anchor) to where the mouse
+    // is now (head). Points are in each page's own coordinates.
+    bool    selecting;     // left button held
+    bool    has_selection;
+    TextPos sel_anchor;
+    TextPos sel_head;
 } Reader;
 
 [[nodiscard]] static bool reader_open(Reader *r, const char *path) {
@@ -106,6 +127,7 @@ typedef struct {
 
     r->page_bounds = calloc(r->page_count, sizeof(*r->page_bounds));
     r->page_top    = calloc(r->page_count, sizeof(*r->page_top));
+    r->stext       = calloc(r->page_count, sizeof(*r->stext));
 
     // Measure every page so we know where each one sits in the strip.
     // A page that fails to load gets the size of a US Letter page.
@@ -260,6 +282,148 @@ static PageTexture *reader_get_page_texture(Reader *r, SDL_Renderer *renderer, i
     return ok ? slot : nullptr;
 }
 
+// Left edge of page i within the strip. Pages narrower than the widest one
+// are centered.
+static float page_left(const Reader *r, int i) {
+    return (r->doc_w - (r->page_bounds[i].x1 - r->page_bounds[i].x0)) / 2.0f;
+}
+
+// Map a point in output pixels to a position on the nearest page, clamped to
+// that page's bounds. If `on_page` is given, it's set to whether the point
+// was actually over the page (not the gap or the background beside it).
+static TextPos reader_hit_test(const Reader *r, float px, float py, int out_w, bool *on_page) {
+    float strip_y = r->scroll_y + py / r->scale;
+    float strip_x = r->center_x + (px - (float)out_w / 2.0f) / r->scale;
+
+    // First page whose bottom (plus the gap below it) is past the point.
+    // Start from the page at the top of the view; walk back for points above
+    // the window (dragging upward outside it).
+    int i = reader_current_page(r);
+    while (i > 0 && r->page_top[i] > strip_y) i--;
+    while (i + 1 < r->page_count && r->page_top[i] + page_height(r, i) + PAGE_GAP_PT <= strip_y) i++;
+
+    fz_rect b = r->page_bounds[i];
+    fz_point p = {
+        .x = strip_x - page_left(r, i) + b.x0,
+        .y = strip_y - r->page_top[i]  + b.y0,
+    };
+    if (on_page) *on_page = p.x >= b.x0 && p.x <= b.x1 && p.y >= b.y0 && p.y <= b.y1;
+    p.x = SDL_clamp(p.x, b.x0, b.x1);
+    p.y = SDL_clamp(p.y, b.y0, b.y1);
+    return (TextPos){ .page = i, .p = p };
+}
+
+// Text of page i, extracted on first use. nullptr on failure.
+static fz_stext_page *reader_get_stext(Reader *r, int i) {
+    if (r->stext[i]) return r->stext[i];
+    fz_context *ctx = r->ctx;
+    fz_try(ctx) {
+        fz_stext_options opts = {};
+        r->stext[i] = fz_new_stext_page_from_page_number(ctx, r->doc, i, &opts);
+    }
+    fz_catch(ctx) {
+        fprintf(stderr, "error: could not extract text from page %d: %s\n", i + 1, fz_caught_message(ctx));
+    }
+    return r->stext[i];
+}
+
+static bool blocks_have_text_at(fz_stext_block *block, fz_point p) {
+    for (; block; block = block->next) {
+        if (block->type == FZ_STEXT_BLOCK_STRUCT) {
+            if (block->u.s.down && blocks_have_text_at(block->u.s.down->first_block, p)) return true;
+        } else if (block->type == FZ_STEXT_BLOCK_TEXT && fz_is_point_inside_rect(p, block->bbox)) {
+            for (fz_stext_line *line = block->u.t.first_line; line; line = line->next) {
+                if (fz_is_point_inside_rect(p, line->bbox)) return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Whether there's a line of text under this position (for the I-beam cursor).
+static bool reader_text_at(Reader *r, TextPos pos) {
+    fz_stext_page *stext = reader_get_stext(r, pos.page);
+    return stext && blocks_have_text_at(stext->first_block, pos.p);
+}
+
+// The part of the selection on page i, as two points for mupdf's selection
+// functions. Pages strictly inside a multi-page selection are selected from
+// their top-left to their bottom-right corner. Returns false if the
+// selection doesn't touch page i.
+static bool reader_selection_on_page(const Reader *r, int i, fz_point *a, fz_point *b) {
+    if (!r->has_selection) return false;
+    TextPos first = r->sel_anchor, last = r->sel_head;
+    if (first.page > last.page) { TextPos t = first; first = last; last = t; }
+    if (i < first.page || i > last.page) return false;
+
+    fz_rect bounds = r->page_bounds[i];
+    *a = i == first.page ? first.p : (fz_point){ bounds.x0, bounds.y0 };
+    *b = i == last.page  ? last.p  : (fz_point){ bounds.x1, bounds.y1 };
+    return true;
+}
+
+static void reader_draw_selection(Reader *r, SDL_Renderer *renderer, int i, float page_x, float page_y) {
+    fz_point a, b;
+    if (!reader_selection_on_page(r, i, &a, &b)) return;
+    fz_stext_page *stext = reader_get_stext(r, i);
+    if (!stext) return;
+
+    static fz_quad quads[MAX_HIGHLIGHT_QUADS];
+    int n = fz_highlight_selection(r->ctx, stext, a, b, quads, MAX_HIGHLIGHT_QUADS);
+
+    fz_rect bounds = r->page_bounds[i];
+    SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(renderer, 40, 110, 255, 80);
+    for (int q = 0; q < n; q++) {
+        fz_rect qr = fz_rect_from_quad(quads[q]);
+        SDL_FRect rect = {
+            .x = page_x + (qr.x0 - bounds.x0) * r->scale,
+            .y = page_y + (qr.y0 - bounds.y0) * r->scale,
+            .w = (qr.x1 - qr.x0) * r->scale,
+            .h = (qr.y1 - qr.y0) * r->scale,
+        };
+        SDL_RenderFillRectF(renderer, &rect);
+    }
+    SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_NONE);
+}
+
+// Put the selected text on the clipboard. Pages are joined with a newline.
+static void reader_copy_selection(Reader *r) {
+    if (!r->has_selection) return;
+    int first = SDL_min(r->sel_anchor.page, r->sel_head.page);
+    int last  = SDL_max(r->sel_anchor.page, r->sel_head.page);
+
+    fz_context *ctx = r->ctx;
+    fz_buffer *buf = nullptr;
+    char *text = nullptr;
+    fz_var(buf);
+    fz_var(text);
+    fz_try(ctx) {
+        buf = fz_new_buffer(ctx, 1024);
+        for (int i = first; i <= last; i++) {
+            fz_point a, b;
+            fz_stext_page *stext = reader_get_stext(r, i);
+            if (!stext || !reader_selection_on_page(r, i, &a, &b)) continue;
+            text = fz_copy_selection(ctx, stext, a, b, 0);
+            if (buf->len > 0 && buf->data[buf->len - 1] != '\n' && text[0]) fz_append_byte(ctx, buf, '\n');
+            fz_append_string(ctx, buf, text);
+            fz_free(ctx, text);
+            text = nullptr;
+        }
+        const char *all = fz_string_from_buffer(ctx, buf);
+        if (SDL_SetClipboardText(all) != 0) {
+            fprintf(stderr, "error: could not set clipboard: %s\n", SDL_GetError());
+        }
+    }
+    fz_always(ctx) {
+        fz_free(ctx, text);
+        fz_drop_buffer(ctx, buf);
+    }
+    fz_catch(ctx) {
+        fprintf(stderr, "error: could not copy selection: %s\n", fz_caught_message(ctx));
+    }
+}
+
 static void reader_draw(Reader *r, SDL_Renderer *renderer, int out_w, int out_h) {
     r->frame++;
 
@@ -272,15 +436,14 @@ static void reader_draw(Reader *r, SDL_Renderer *renderer, int out_w, int out_h)
         PageTexture *t = reader_get_page_texture(r, renderer, i);
         if (!t) continue;
 
-        // Pages narrower than the widest one are centered in the strip.
-        float page_left = (r->doc_w - (r->page_bounds[i].x1 - r->page_bounds[i].x0)) / 2.0f;
         SDL_Rect dst = {
-            .x = (int)SDL_floorf((float)out_w / 2.0f + (page_left - r->center_x) * r->scale),
+            .x = (int)SDL_floorf((float)out_w / 2.0f + (page_left(r, i) - r->center_x) * r->scale),
             .y = (int)SDL_floorf((r->page_top[i] - r->scroll_y) * r->scale),
             .w = t->w,
             .h = t->h,
         };
         SDL_RenderCopy(renderer, t->texture, nullptr, &dst);
+        reader_draw_selection(r, renderer, i, (float)dst.x, (float)dst.y);
     }
 }
 
@@ -322,6 +485,10 @@ int main(int argc, char **argv) {
                                 ? info.max_texture_width : info.max_texture_height;
     }
 
+    SDL_Cursor *cursor_arrow = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_ARROW);
+    SDL_Cursor *cursor_ibeam = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_IBEAM);
+    SDL_Cursor *cursor_shown = nullptr;
+
     int title_page = -1;
     int title_zoom = -1;
     float texture_scale = 0.0f; // scale the cached textures were rendered at
@@ -342,6 +509,23 @@ int main(int argc, char **argv) {
             reader_invalidate_cache(&reader);
         }
         reader_clamp_scroll(&reader, out_w, out_h);
+
+        // Mouse position in output pixels. While dragging, the selection
+        // follows the mouse every frame, so scrolling mid-drag extends it.
+        int mouse_x, mouse_y;
+        SDL_GetMouseState(&mouse_x, &mouse_y);
+        float mx = (float)mouse_x * reader.pixel_ratio;
+        float my = (float)mouse_y * reader.pixel_ratio;
+        bool over_page = false;
+        TextPos mouse_pos = reader_hit_test(&reader, mx, my, out_w, &over_page);
+        if (reader.selecting) reader.sel_head = mouse_pos;
+
+        bool over_text = over_page && reader_text_at(&reader, mouse_pos);
+        SDL_Cursor *want = (over_text || reader.selecting) ? cursor_ibeam : cursor_arrow;
+        if (want && want != cursor_shown) {
+            SDL_SetCursor(want);
+            cursor_shown = want;
+        }
 
         int current = reader_current_page(&reader);
         if (current != title_page || reader.zoom != title_zoom) {
@@ -376,9 +560,35 @@ int main(int argc, char **argv) {
                 reader.center_x += dx * step;
                 reader.scroll_y -= dy * step;
             } break;
+            case SDL_MOUSEBUTTONDOWN:
+                if (e.button.button == SDL_BUTTON_LEFT) {
+                    TextPos pos = reader_hit_test(&reader, (float)e.button.x * reader.pixel_ratio,
+                                                  (float)e.button.y * reader.pixel_ratio, out_w, nullptr);
+                    reader.sel_anchor = pos;
+                    reader.sel_head = pos;
+                    reader.selecting = true;
+                    reader.has_selection = true;
+                    SDL_CaptureMouse(SDL_TRUE); // keep getting motion if dragged outside the window
+                }
+                break;
+            case SDL_MOUSEBUTTONUP:
+                if (e.button.button == SDL_BUTTON_LEFT && reader.selecting) {
+                    reader.sel_head = reader_hit_test(&reader, (float)e.button.x * reader.pixel_ratio,
+                                                      (float)e.button.y * reader.pixel_ratio, out_w, nullptr);
+                    reader.selecting = false;
+                    SDL_CaptureMouse(SDL_FALSE);
+                    // A click without a drag just clears the selection.
+                    if (reader.sel_anchor.page == reader.sel_head.page &&
+                        reader.sel_anchor.p.x == reader.sel_head.p.x &&
+                        reader.sel_anchor.p.y == reader.sel_head.p.y) {
+                        reader.has_selection = false;
+                    }
+                }
+                break;
             case SDL_KEYDOWN:
                 if (e.key.keysym.mod & KMOD_CTRL) {
                     switch (e.key.keysym.sym) {
+                    case SDLK_c: reader_copy_selection(&reader); break;
                     // Ctrl++ is Ctrl+Shift+= on most layouts, which arrives as SDLK_EQUALS.
                     case SDLK_EQUALS: case SDLK_PLUS: case SDLK_KP_PLUS:
                         reader_set_zoom(&reader, reader.zoom + 1, out_h); break;
