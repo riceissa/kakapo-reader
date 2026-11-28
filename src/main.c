@@ -443,17 +443,169 @@ static bool reader_text_at(Reader *r, TextPos pos) {
     return stext && blocks_have_text_at(stext->first_block, pos.p);
 }
 
-// Snap a selection on one page to whole words or lines (mupdf orders the
-// two points itself). No-op for character selections.
-static void reader_snap(Reader *r, int page, fz_point *a, fz_point *b) {
+// --- Word snapping -----------------------------------------------------------
+//
+// mupdf snaps words at spaces, which is fine for languages that use them,
+// but Japanese and Chinese don't: a double click would select a whole
+// line. For those we do what Firefox does: a "word" is a run of characters
+// of the same kind (kanji, hiragana, katakana, punctuation, ...). No
+// dictionary needed. This is used for everything from U+2000 up (CJK,
+// fullwidth forms, punctuation); Latin, Greek, Cyrillic etc. keep mupdf's
+// space-based words.
+
+enum char_kind : int {
+    KIND_SPACE,
+    KIND_PUNCT,
+    KIND_WORD,     // letters, digits, everything else
+    KIND_HAN,      // kanji
+    KIND_HIRAGANA,
+    KIND_KATAKANA,
+};
+
+static enum char_kind char_kind(int c) {
+    if (c <= 0x20 || c == 0x3000 || c == 0xA0) return KIND_SPACE;
+    if (c == 0x3005 || c == 0x3006 || c == 0x3007 || c == 0x30F6) return KIND_HAN; // 々 〆 〇 ヶ
+    if ((c >= 0x4E00 && c <= 0x9FFF) || (c >= 0x3400 && c <= 0x4DBF) ||
+        (c >= 0xF900 && c <= 0xFAFF) || (c >= 0x20000 && c <= 0x2FFFF)) return KIND_HAN;
+    if (c >= 0x3040 && c <= 0x309F) return KIND_HIRAGANA;
+    if (c == 0x30FB) return KIND_PUNCT; // ・ (katakana middle dot)
+    if ((c >= 0x30A0 && c <= 0x30FF) || (c >= 0x31F0 && c <= 0x31FF) || (c >= 0xFF66 && c <= 0xFF9F)) return KIND_KATAKANA;
+    if (c >= 0x3000 && c <= 0x303F) return KIND_PUNCT; // CJK punctuation: 、。「」 etc.
+    if ((c >= 0xFF01 && c <= 0xFF0F) || (c >= 0xFF1A && c <= 0xFF20) || (c >= 0xFF3B && c <= 0xFF40) ||
+        (c >= 0xFF5B && c <= 0xFF65)) return KIND_PUNCT; // fullwidth punctuation
+    if (c >= 0x2000 && c <= 0x206F) return KIND_PUNCT; // general punctuation: dashes, quotes, …
+    if (c < 0x80 && !((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))) return KIND_PUNCT;
+    return KIND_WORD;
+}
+
+// The character nearest to a point: its line, and its index in reading
+// order (to tell which of two points comes first).
+typedef struct {
+    fz_stext_line *line;
+    fz_stext_char *ch;
+    int index;
+} CharHit;
+
+static void find_char_in_blocks(fz_stext_block *block, fz_point p, CharHit *best, float *best_d, int *index) {
+    for (; block; block = block->next) {
+        if (block->type == FZ_STEXT_BLOCK_STRUCT) {
+            if (block->u.s.down) find_char_in_blocks(block->u.s.down->first_block, p, best, best_d, index);
+            continue;
+        }
+        if (block->type != FZ_STEXT_BLOCK_TEXT) continue;
+        for (fz_stext_line *line = block->u.t.first_line; line; line = line->next) {
+            for (fz_stext_char *ch = line->first_char; ch; ch = ch->next, (*index)++) {
+                fz_rect r = fz_rect_from_quad(ch->quad);
+                float dx = p.x < r.x0 ? r.x0 - p.x : p.x > r.x1 ? p.x - r.x1 : 0.0f;
+                float dy = p.y < r.y0 ? r.y0 - p.y : p.y > r.y1 ? p.y - r.y1 : 0.0f;
+                float d = dx * dx + dy * dy;
+                if (d < *best_d) {
+                    *best_d = d;
+                    *best = (CharHit){ line, ch, *index };
+                }
+            }
+        }
+    }
+}
+
+static bool find_char(fz_stext_page *stext, fz_point p, CharHit *hit) {
+    float best_d = 1e30f;
+    int index = 0;
+    *hit = (CharHit){};
+    find_char_in_blocks(stext->first_block, p, hit, &best_d, &index);
+    return hit->ch != nullptr;
+}
+
+// Points just inside a character's start / end, along the text direction,
+// which mupdf's selection functions read as "before it" / "after it".
+static fz_point char_start_point(const fz_stext_char *ch) {
+    fz_quad q = ch->quad;
+    return (fz_point){ q.ul.x * 0.375f + q.ll.x * 0.375f + q.ur.x * 0.125f + q.lr.x * 0.125f,
+                       q.ul.y * 0.375f + q.ll.y * 0.375f + q.ur.y * 0.125f + q.lr.y * 0.125f };
+}
+static fz_point char_end_point(const fz_stext_char *ch) {
+    fz_quad q = ch->quad;
+    return (fz_point){ q.ur.x * 0.375f + q.lr.x * 0.375f + q.ul.x * 0.125f + q.ll.x * 0.125f,
+                       q.ur.y * 0.375f + q.lr.y * 0.375f + q.ul.y * 0.125f + q.ll.y * 0.125f };
+}
+
+// The word around point p, as start/end points. Returns the index of the
+// character under p (for ordering), or -1 if the page has no text.
+static int word_at(fz_context *ctx, fz_stext_page *stext, fz_point p, fz_point *start, fz_point *end) {
+    CharHit hit;
+    if (!find_char(stext, p, &hit)) return -1;
+
+    enum char_kind kind = char_kind(hit.ch->c);
+    if (hit.ch->c >= 0x2000) {
+        // The run of same-kind characters around the hit, within its line.
+        fz_stext_char *run_start = nullptr, *run_end = nullptr;
+        bool past_hit = false;
+        for (fz_stext_char *ch = hit.line->first_char; ch; ch = ch->next) {
+            bool same = char_kind(ch->c) == kind;
+            if (!past_hit) {
+                if (!same) run_start = nullptr;
+                else if (!run_start) run_start = ch;
+                if (ch == hit.ch) past_hit = true;
+                if (past_hit) run_end = ch;
+            } else {
+                if (!same) break;
+                run_end = ch;
+            }
+        }
+        *start = char_start_point(run_start);
+        *end = char_end_point(run_end);
+    } else {
+        // Spaces delimit words: mupdf knows how.
+        *start = *end = p;
+        fz_try(ctx) {
+            fz_snap_selection(ctx, stext, start, end, FZ_SELECT_WORDS);
+        }
+        fz_catch(ctx) {
+            fz_ignore_error(ctx);
+            *start = *end = p;
+        }
+    }
+    return hit.index;
+}
+
+// Snap a selection on one page to whole words or lines. snap_a/snap_b say
+// whether a and b are the selection's real ends (on the first/last page of
+// a multi-page selection only one is; pages in between aren't snapped).
+static void reader_snap(Reader *r, int page, fz_point *a, fz_point *b, bool snap_a, bool snap_b) {
     if (r->sel_mode == SELECT_CHARS) return;
     fz_stext_page *stext = reader_get_stext(r, page);
     if (!stext) return;
-    fz_try(r->ctx) {
-        fz_snap_selection(r->ctx, stext, a, b, r->sel_mode);
+
+    if (r->sel_mode == SELECT_LINES) {
+        // mupdf orders the points itself; on a page where only one end is
+        // the selection's, snap that end's own line.
+        fz_point sa = *a, sb = *b;
+        if (!(snap_a && snap_b)) { if (snap_a) sb = sa; else sa = sb; }
+        fz_try(r->ctx) {
+            fz_snap_selection(r->ctx, stext, &sa, &sb, FZ_SELECT_LINES);
+        }
+        fz_catch(r->ctx) {
+            fz_ignore_error(r->ctx);
+            return;
+        }
+        if (snap_a) *a = sa;
+        if (snap_b) *b = sb;
+        return;
     }
-    fz_catch(r->ctx) {
-        fz_ignore_error(r->ctx); // keep the unsnapped points
+
+    // Words: snap each end to its own word, then the earlier end's word
+    // start and the later end's word end bound the selection.
+    fz_point a0, a1, b0, b1;
+    int ia = snap_a ? word_at(r->ctx, stext, *a, &a0, &a1) : -1;
+    int ib = snap_b ? word_at(r->ctx, stext, *b, &b0, &b1) : -1;
+    if (snap_a && snap_b) {
+        if (ia < 0 || ib < 0) return;
+        if (ia <= ib) { *a = a0; *b = b1; }
+        else          { *a = b0; *b = a1; }
+    } else if (snap_a && ia >= 0) {
+        *a = a0; // first page of a multi-page selection: from its word's start
+    } else if (snap_b && ib >= 0) {
+        *b = b1; // last page: to its word's end
     }
 }
 
@@ -471,19 +623,7 @@ static bool reader_selection_on_page(Reader *r, int i, fz_point *a, fz_point *b)
     *a = i == first.page ? first.p : (fz_point){ bounds.x0, bounds.y0 };
     *b = i == last.page  ? last.p  : (fz_point){ bounds.x1, bounds.y1 };
 
-    if (first.page == last.page) {
-        reader_snap(r, i, a, b);
-    } else if (i == first.page) {
-        // Start of the word/line the selection starts in.
-        fz_point s = first.p, e = first.p;
-        reader_snap(r, i, &s, &e);
-        *a = s;
-    } else if (i == last.page) {
-        // End of the word/line the selection ends in.
-        fz_point s = last.p, e = last.p;
-        reader_snap(r, i, &s, &e);
-        *b = e;
-    }
+    reader_snap(r, i, a, b, i == first.page, i == last.page);
     return true;
 }
 
