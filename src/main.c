@@ -23,6 +23,7 @@
 //                             press Tab again to go further back)
 //   Ctrl+PageDown/PageUp      next/previous tab in the tab bar
 //   Click / middle-click tab  switch to / close it
+//   Scrollbar                 drag the thumb; click the track to jump there
 //   Ctrl+Q                    quit (tabs and positions are saved; see session.c)
 
 #define _DEFAULT_SOURCE // realpath, strcasecmp, dirent: POSIX bits hidden by -std=c23
@@ -513,6 +514,7 @@ static void reader_close(Reader *r) {
 #include "ui.c"
 #include "open_dialog.c"
 #include "tab_bar.c"
+#include "scrollbar.c"
 
 // --- Tabs -------------------------------------------------------------------
 //
@@ -700,6 +702,8 @@ int main(int argc, char **argv) {
     // What the window title currently shows; -1 forces an update.
     int title_tab = -1, title_page = -1, title_zoom = -1;
     float texture_scale = 0.0f; // scale the active tab's cached textures were rendered at
+    bool  sb_dragging = false;  // dragging the scrollbar thumb
+    float sb_grab = 0.0f;       // where on the thumb it was grabbed (output pixels from its top)
     bool running = true;
     while (running && tab_count > 0) {
         Reader *reader = &tabs[active_tab];
@@ -711,8 +715,10 @@ int main(int argc, char **argv) {
         float pixel_ratio = window_w > 0 ? (float)out_w / (float)window_w : 1.0f;
         reader->pixel_ratio = pixel_ratio;
 
-        // The document is drawn below the tab bar.
+        // The document is drawn below the tab bar, left of the scrollbar.
         int bar_h  = tab_bar_height(pixel_ratio);
+        int sb_w   = scrollbar_width(pixel_ratio);
+        int view_w = SDL_max(1, out_w - sb_w);
         int view_h = SDL_max(1, out_h - bar_h);
 
         // Scale depends only on zoom and pixel density, not window size. Zoom
@@ -723,7 +729,7 @@ int main(int argc, char **argv) {
             texture_scale = reader->scale;
             reader_invalidate_cache(reader);
         }
-        if (reader->doc) reader_clamp_scroll(reader, out_w, view_h);
+        if (reader->doc) reader_clamp_scroll(reader, view_w, view_h);
 
         // Mouse position in output pixels, relative to the document view.
         // While dragging, the selection follows the mouse every frame, so
@@ -732,12 +738,25 @@ int main(int argc, char **argv) {
         SDL_GetMouseState(&mouse_x, &mouse_y);
         float mx = (float)mouse_x * pixel_ratio;
         float my = (float)mouse_y * pixel_ratio - (float)bar_h;
+        bool over_scrollbar = mx >= (float)view_w && my >= 0.0f && !open_dialog.active;
+
+        // Scrollbar drag: the thumb follows the mouse, like the selection does.
+        ScrollbarGeometry sb = scrollbar_geometry(reader, (float)bar_h, (float)view_h, pixel_ratio);
+        if (sb_dragging) {
+            scrollbar_drag_to(reader, sb, (float)mouse_y * pixel_ratio - sb_grab);
+            reader_clamp_scroll(reader, view_w, view_h);
+            sb = scrollbar_geometry(reader, (float)bar_h, (float)view_h, pixel_ratio);
+        }
+        float abs_my = (float)mouse_y * pixel_ratio;
+        bool over_thumb = over_scrollbar && abs_my >= sb.thumb_y && abs_my < sb.thumb_y + sb.thumb_h;
+
         bool over_text = false;
         if (reader->doc) {
             bool over_page = false;
-            TextPos mouse_pos = reader_hit_test(reader, mx, my, out_w, &over_page);
+            TextPos mouse_pos = reader_hit_test(reader, mx, my, view_w, &over_page);
             if (reader->selecting) reader->sel_head = mouse_pos;
-            over_text = over_page && my >= 0.0f && !open_dialog.active && reader_text_at(reader, mouse_pos);
+            over_text = over_page && my >= 0.0f && !over_scrollbar && !sb_dragging &&
+                        !open_dialog.active && reader_text_at(reader, mouse_pos);
         }
         SDL_Cursor *want = (over_text || reader->selecting) ? cursor_ibeam : cursor_arrow;
         if (want && want != cursor_shown) {
@@ -763,10 +782,11 @@ int main(int argc, char **argv) {
         SDL_SetRenderDrawColor(renderer, 40, 40, 40, 255);
         SDL_RenderClear(renderer);
         if (reader->doc) {
-            SDL_Rect view = { 0, bar_h, out_w, view_h };
+            SDL_Rect view = { 0, bar_h, view_w, view_h };
             SDL_RenderSetViewport(renderer, &view);
-            reader_draw(reader, renderer, out_w, view_h);
+            reader_draw(reader, renderer, view_w, view_h);
             SDL_RenderSetViewport(renderer, nullptr);
+            scrollbar_draw(renderer, sb, (float)view_w, (float)sb_w, pixel_ratio, over_thumb, sb_dragging);
         }
         {
             const char *titles[MAX_TABS];
@@ -844,8 +864,22 @@ int main(int argc, char **argv) {
                     if (e.button.button == SDL_BUTTON_MIDDLE) tabs_close(hit);
                     break;
                 }
+                if (bx >= (float)view_w) {
+                    // Scrollbar: grab the thumb where it was clicked, or, on the
+                    // track, jump so the thumb is centered on the click. Either
+                    // way the button now drags the thumb until released.
+                    if (e.button.button != SDL_BUTTON_LEFT || !reader->doc) break;
+                    ScrollbarGeometry g = scrollbar_geometry(reader, (float)bar_h, (float)view_h, pixel_ratio);
+                    if (!g.scrollable) break;
+                    bool on_thumb = by >= g.thumb_y && by < g.thumb_y + g.thumb_h;
+                    sb_grab = on_thumb ? by - g.thumb_y : g.thumb_h / 2.0f;
+                    if (!on_thumb) scrollbar_drag_to(reader, g, by - sb_grab);
+                    sb_dragging = true;
+                    SDL_CaptureMouse(SDL_TRUE);
+                    break;
+                }
                 if (e.button.button == SDL_BUTTON_LEFT && reader->doc) {
-                    TextPos pos = reader_hit_test(reader, bx, by - (float)bar_h, out_w, nullptr);
+                    TextPos pos = reader_hit_test(reader, bx, by - (float)bar_h, view_w, nullptr);
                     reader->sel_anchor = pos;
                     reader->sel_head = pos;
                     reader->selecting = true;
@@ -854,9 +888,13 @@ int main(int argc, char **argv) {
                 }
             } break;
             case SDL_MOUSEBUTTONUP:
+                if (e.button.button == SDL_BUTTON_LEFT && sb_dragging) {
+                    sb_dragging = false;
+                    SDL_CaptureMouse(SDL_FALSE);
+                }
                 if (e.button.button == SDL_BUTTON_LEFT && reader->selecting) {
                     reader->sel_head = reader_hit_test(reader, (float)e.button.x * pixel_ratio,
-                                                       (float)e.button.y * pixel_ratio - (float)bar_h, out_w, nullptr);
+                                                       (float)e.button.y * pixel_ratio - (float)bar_h, view_w, nullptr);
                     reader->selecting = false;
                     SDL_CaptureMouse(SDL_FALSE);
                     // A click without a drag just clears the selection.
@@ -916,6 +954,7 @@ int main(int argc, char **argv) {
                 tab_bar.dirty = true;
                 texture_scale = 0.0f; // the newly active tab has no textures yet
                 if (tabs[active_tab].selecting) { tabs[active_tab].selecting = false; SDL_CaptureMouse(SDL_FALSE); }
+                if (sb_dragging) { sb_dragging = false; SDL_CaptureMouse(SDL_FALSE); }
             }
         } while (SDL_PollEvent(&e));
     }
