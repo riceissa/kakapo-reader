@@ -7,7 +7,7 @@
 //
 // Keys:
 //   typing, Backspace, Delete, Left/Right, Home/End   edit the input
-//   Ctrl+Backspace, Ctrl+W                             delete back to the previous '/'
+//   Ctrl+Backspace                                     delete back to the previous '/'
 //   Ctrl+V                                             paste
 //   Tab/Down, Shift+Tab/Up                             cycle through matches
 //   Enter                                              open the selected match (enter it if it's a folder)
@@ -56,10 +56,6 @@ typedef struct {
     char error[512];  // shown under the list, e.g. when a file fails to open
     char result[PATH_MAX];
 
-    // Rendering. The overlay has its own mupdf context so it doesn't depend
-    // on the document's (which is replaced when a new file is opened).
-    fz_context  *ctx;
-    fz_font     *font;
     SDL_Texture *texture;
     int  tex_w, tex_h;
     bool dirty;
@@ -102,7 +98,7 @@ static void open_dialog_list_dir(OpenDialog *d, const char *dir) {
         char full[PATH_MAX];
         snprintf(full, sizeof(full), "%s%s", dir, de->d_name);
         bool is_dir = path_is_dir(full); // follows symlinks, unlike d_type
-        if (!is_dir && !fz_recognize_document(d->ctx, de->d_name)) continue;
+        if (!is_dir && !fz_recognize_document(ui.ctx, de->d_name)) continue;
 
         if (d->entry_count == d->entry_cap) {
             d->entry_cap = d->entry_cap ? d->entry_cap * 2 : 256;
@@ -164,11 +160,7 @@ static void open_dialog_set_input(OpenDialog *d, const char *s) {
 }
 
 static void open_dialog_begin(OpenDialog *d, const char *current_doc_path) {
-    if (!d->ctx) {
-        d->ctx = fz_new_context(nullptr, nullptr, FZ_STORE_DEFAULT);
-        fz_register_document_handlers(d->ctx);
-        d->font = fz_new_base14_font(d->ctx, "Helvetica");
-    }
+    ui_init();
 
     // Start in the current document's folder. Only the folder is resolved
     // (to get an absolute path without "..") so that opening a symlinked
@@ -288,9 +280,6 @@ static void open_dialog_move_selection(OpenDialog *d, int delta) {
     case SDLK_DELETE:
         open_dialog_delete_range(d, d->caret, utf8_next(d->input, d->input_len, d->caret));
         break;
-    case SDLK_w:
-        if (!ctrl) break;
-        [[fallthrough]];
     case SDLK_BACKSPACE:
         if (ctrl) {
             // Delete back to just after the previous '/' (skipping one
@@ -316,61 +305,11 @@ static void open_dialog_move_selection(OpenDialog *d, int delta) {
 
 // --- Drawing ----------------------------------------------------------------
 //
-// The whole panel is drawn into one mupdf pixmap (rectangles written directly,
-// text through mupdf's draw device) and uploaded as a texture, only when
-// something changed.
-
-static void pixmap_fill_rect(fz_pixmap *pix, int x, int y, int w, int h, uint32_t rgb) {
-    int x0 = SDL_max(x, 0), y0 = SDL_max(y, 0);
-    int x1 = SDL_min(x + w, pix->w), y1 = SDL_min(y + h, pix->h);
-    for (int py = y0; py < y1; py++) {
-        unsigned char *p = pix->samples + py * pix->stride + x0 * pix->n;
-        for (int px = x0; px < x1; px++, p += pix->n) {
-            p[0] = (rgb >> 16) & 0xFF;
-            p[1] = (rgb >> 8) & 0xFF;
-            p[2] = rgb & 0xFF;
-        }
-    }
-}
-
-static float text_width(OpenDialog *d, const char *s, int len, float size) {
-    char buf[PATH_MAX];
-    if (len < 0) len = (int)strlen(s);
-    if (len >= (int)sizeof(buf)) len = sizeof(buf) - 1;
-    memcpy(buf, s, len);
-    buf[len] = 0;
-    fz_matrix end = fz_measure_string(d->ctx, d->font, fz_scale(size, -size), buf, 0, 0, FZ_BIDI_LTR, FZ_LANG_UNSET);
-    return end.e;
-}
-
-// Draw `len` bytes of `s` with its baseline at (x, y). Returns the x after it.
-static float draw_text(OpenDialog *d, fz_device *dev, const char *s, int len, float x, float y, float size, uint32_t rgb) {
-    char buf[PATH_MAX];
-    if (len < 0) len = (int)strlen(s);
-    if (len >= (int)sizeof(buf)) len = sizeof(buf) - 1;
-    memcpy(buf, s, len);
-    buf[len] = 0;
-
-    fz_context *ctx = d->ctx;
-    float color[3] = { ((rgb >> 16) & 0xFF) / 255.0f, ((rgb >> 8) & 0xFF) / 255.0f, (rgb & 0xFF) / 255.0f };
-    fz_text *text = fz_new_text(ctx);
-    fz_matrix end = fz_show_string(ctx, text, d->font, fz_make_matrix(size, 0, 0, -size, x, y), buf, 0, 0, FZ_BIDI_LTR, FZ_LANG_UNSET);
-    fz_fill_text(ctx, dev, text, fz_identity, fz_device_rgb(ctx), color, 1.0f, fz_default_color_params);
-    fz_drop_text(ctx, text);
-    return end.e;
-}
-
-constexpr uint32_t OPEN_COLOR_BG        = 0x2B2B2B;
-constexpr uint32_t OPEN_COLOR_BORDER    = 0x5A5A5A;
-constexpr uint32_t OPEN_COLOR_INPUT_BG  = 0x1E1E1E;
-constexpr uint32_t OPEN_COLOR_TEXT      = 0xE6E6E6;
-constexpr uint32_t OPEN_COLOR_INVALID   = 0xFF5555;
-constexpr uint32_t OPEN_COLOR_DIR       = 0x8AB4F8;
-constexpr uint32_t OPEN_COLOR_DIM       = 0x8A8A8A;
-constexpr uint32_t OPEN_COLOR_SELECTED  = 0x2F4F7F;
+// The whole panel is drawn into one pixmap (see ui.c) and uploaded as a
+// texture, only when something changed.
 
 static void open_dialog_render(OpenDialog *d, SDL_Renderer *renderer, int w, int h, float pr) {
-    fz_context *ctx = d->ctx;
+    fz_context *ctx = ui.ctx;
     float size  = OPEN_FONT_PX * pr;
     float row_h = SDL_roundf(size * 1.6f);
     float pad   = SDL_roundf(10.0f * pr);
@@ -385,64 +324,58 @@ static void open_dialog_render(OpenDialog *d, SDL_Renderer *renderer, int w, int
 
         // Frame, background, input box.
         int border = SDL_max(1, (int)pr);
-        pixmap_fill_rect(pix, 0, 0, w, h, OPEN_COLOR_BORDER);
-        pixmap_fill_rect(pix, border, border, w - 2 * border, h - 2 * border, OPEN_COLOR_BG);
+        pixmap_fill_rect(pix, 0, 0, w, h, UI_COLOR_BORDER);
+        pixmap_fill_rect(pix, border, border, w - 2 * border, h - 2 * border, UI_COLOR_BG);
         float input_x = pad, input_y = pad, input_w = (float)w - 2 * pad;
-        pixmap_fill_rect(pix, (int)input_x, (int)input_y, (int)input_w, (int)row_h, OPEN_COLOR_INPUT_BG);
+        pixmap_fill_rect(pix, (int)input_x, (int)input_y, (int)input_w, (int)row_h, UI_COLOR_BG_DARK);
 
         // Scroll the input sideways if the caret would be past the right edge.
         float text_x0 = input_x + pad * 0.6f;
         float avail   = input_w - pad * 1.2f;
-        float caret_w = text_width(d, d->input, d->caret, size);
+        float caret_w = ui_text_width(d->input, d->caret, size);
         float shift   = caret_w > avail ? caret_w - avail : 0.0f;
         float caret_x = text_x0 + caret_w - shift;
-        pixmap_fill_rect(pix, (int)caret_x, (int)(input_y + row_h * 0.2f), SDL_max(1, (int)pr), (int)(row_h * 0.6f), OPEN_COLOR_TEXT);
+        pixmap_fill_rect(pix, (int)caret_x, (int)(input_y + row_h * 0.2f), SDL_max(1, (int)pr), (int)(row_h * 0.6f), UI_COLOR_TEXT);
 
         // Selected-row highlight.
         float list_y = input_y + row_h + pad * 0.5f;
         int sel_row = d->selected - d->list_scroll;
         if (d->match_count > 0 && sel_row >= 0 && sel_row < OPEN_VISIBLE_ROWS) {
-            pixmap_fill_rect(pix, (int)pad, (int)(list_y + sel_row * row_h), (int)input_w, (int)row_h, OPEN_COLOR_SELECTED);
+            pixmap_fill_rect(pix, (int)pad, (int)(list_y + sel_row * row_h), (int)input_w, (int)row_h, UI_COLOR_SELECTED);
         }
 
         dev = fz_new_draw_device(ctx, fz_identity, pix);
 
         // Input: valid part normal, the rest red.
-        float x = draw_text(d, dev, d->input, d->valid_len, text_x0 - shift, input_y + text_dy, size, OPEN_COLOR_TEXT);
-        draw_text(d, dev, d->input + d->valid_len, d->input_len - d->valid_len, x, input_y + text_dy, size, OPEN_COLOR_INVALID);
+        float x = ui_draw_text(dev, d->input, d->valid_len, text_x0 - shift, input_y + text_dy, size, UI_COLOR_TEXT);
+        ui_draw_text(dev, d->input + d->valid_len, d->input_len - d->valid_len, x, input_y + text_dy, size, UI_COLOR_INVALID);
 
         // Matches.
         float y = list_y;
         for (int row = 0; row < OPEN_VISIBLE_ROWS && d->list_scroll + row < d->match_count; row++) {
             const DirEntry *e = &d->entries[d->matches[d->list_scroll + row]];
-            float nx = draw_text(d, dev, e->name, -1, pad * 1.6f, y + text_dy, size, e->is_dir ? OPEN_COLOR_DIR : OPEN_COLOR_TEXT);
-            if (e->is_dir) draw_text(d, dev, "/", 1, nx, y + text_dy, size, OPEN_COLOR_DIR);
+            float nx = ui_draw_text(dev, e->name, -1, pad * 1.6f, y + text_dy, size, e->is_dir ? UI_COLOR_DIR : UI_COLOR_TEXT);
+            if (e->is_dir) ui_draw_text(dev, "/", 1, nx, y + text_dy, size, UI_COLOR_DIR);
             y += row_h;
         }
         if (d->match_count == 0 && d->valid_len == d->input_len) {
-            draw_text(d, dev, "no documents here", -1, pad * 1.6f, y + text_dy, size, OPEN_COLOR_DIM);
+            ui_draw_text(dev, "no documents here", -1, pad * 1.6f, y + text_dy, size, UI_COLOR_DIM);
             y += row_h;
         }
 
         // Footer: position in the list, or an error.
         y = (float)h - pad - row_h;
         if (d->error[0]) {
-            draw_text(d, dev, d->error, -1, pad * 1.6f, y + text_dy, size, OPEN_COLOR_INVALID);
+            ui_draw_text(dev, d->error, -1, pad * 1.6f, y + text_dy, size, UI_COLOR_INVALID);
         } else if (d->match_count > OPEN_VISIBLE_ROWS) {
             char info[64];
             snprintf(info, sizeof(info), "%d of %d", d->selected + 1, d->match_count);
-            draw_text(d, dev, info, -1, pad * 1.6f, y + text_dy, size, OPEN_COLOR_DIM);
+            ui_draw_text(dev, info, -1, pad * 1.6f, y + text_dy, size, UI_COLOR_DIM);
         }
 
         fz_close_device(ctx, dev);
 
-        if (!d->texture || d->tex_w != w || d->tex_h != h) {
-            if (d->texture) SDL_DestroyTexture(d->texture);
-            d->texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGB24, SDL_TEXTUREACCESS_STATIC, w, h);
-            d->tex_w = w;
-            d->tex_h = h;
-        }
-        if (d->texture) SDL_UpdateTexture(d->texture, nullptr, pix->samples, (int)pix->stride);
+        ui_upload(renderer, pix, &d->texture, &d->tex_w, &d->tex_h);
     }
     fz_always(ctx) {
         fz_drop_device(ctx, dev);

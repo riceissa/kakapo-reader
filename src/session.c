@@ -1,0 +1,173 @@
+// Session file: the open tabs and where each one was scrolled to, saved on
+// quit and restored on startup. #included from main.c (after the tab code).
+//
+// Lives at $XDG_STATE_HOME/document-reader/session (default
+// ~/.local/state/document-reader/session). Plain text, one item per line:
+//
+//   active <tab index>
+//   mru <tab index> <tab index> ...        most recently used first
+//   tab <zoom %> <page> <y offset in page, pt> <center x, pt> <path>
+//
+// The path is last so it can contain spaces. Positions are stored as page +
+// offset rather than an absolute scroll so they survive small layout changes.
+
+#include <errno.h>
+
+// Fills `out` with the session file path (and creates its folder if `create`).
+static bool session_path(char *out, size_t size, bool create) {
+    char dir[PATH_MAX];
+    const char *state = getenv("XDG_STATE_HOME");
+    const char *home  = getenv("HOME");
+    if (state && state[0] == '/') {
+        snprintf(dir, sizeof(dir), "%s", state);
+    } else if (home && home[0]) {
+        snprintf(dir, sizeof(dir), "%s/.local/state", home);
+    } else {
+        return false;
+    }
+
+    if (create) {
+        // mkdir -p, one component at a time.
+        char partial[PATH_MAX];
+        snprintf(partial, sizeof(partial), "%.*s/document-reader", (int)(PATH_MAX - 64), dir);
+        for (char *p = partial + 1; ; p++) {
+            if (*p == '/' || *p == 0) {
+                char c = *p;
+                *p = 0;
+                if (mkdir(partial, 0755) != 0 && errno != EEXIST) return false;
+                *p = c;
+                if (c == 0) break;
+            }
+        }
+    }
+    int n = snprintf(out, size, "%.*s/document-reader/session", (int)(PATH_MAX - 64), dir);
+    return n > 0 && (size_t)n < size;
+}
+
+static int zoom_index_for_percent(int percent) {
+    int best = ZOOM_DEFAULT;
+    float best_diff = 1e9f;
+    for (int i = 0; i < ZOOM_LEVEL_COUNT; i++) {
+        float diff = SDL_fabsf(ZOOM_LEVELS[i] * 100.0f - (float)percent);
+        if (diff < best_diff) { best_diff = diff; best = i; }
+    }
+    return best;
+}
+
+static void session_save(void) {
+    char path[PATH_MAX], tmp[PATH_MAX + 8];
+    if (!session_path(path, sizeof(path), true)) {
+        fprintf(stderr, "warning: no place to save the session (HOME not set?)\n");
+        return;
+    }
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+
+    FILE *f = fopen(tmp, "w");
+    if (!f) {
+        fprintf(stderr, "warning: could not save session to '%s': %s\n", tmp, strerror(errno));
+        return;
+    }
+
+    // Blank tabs (an open dialog still up at quit) aren't saved, so number
+    // the saved tabs separately.
+    int saved_index[MAX_TABS];
+    int saved = 0;
+    for (int i = 0; i < tab_count; i++) saved_index[i] = tabs[i].doc ? saved++ : -1;
+
+    fprintf(f, "# document-reader session\n");
+    if (saved > 0 && saved_index[active_tab] >= 0) fprintf(f, "active %d\n", saved_index[active_tab]);
+    fprintf(f, "mru");
+    for (int k = 0; k < tab_count; k++) {
+        if (saved_index[mru[k]] >= 0) fprintf(f, " %d", saved_index[mru[k]]);
+    }
+    fprintf(f, "\n");
+    for (int i = 0; i < tab_count; i++) {
+        const Reader *r = &tabs[i];
+        if (!r->doc) continue;
+        int page = reader_current_page(r);
+        fprintf(f, "tab %d %d %.2f %.2f %s\n",
+                (int)SDL_roundf(ZOOM_LEVELS[r->zoom] * 100.0f), page,
+                r->scroll_y - r->page_top[page], r->center_x, r->path);
+    }
+
+    bool ok = fflush(f) == 0;
+    ok = fclose(f) == 0 && ok;
+    if (!ok || rename(tmp, path) != 0) {
+        fprintf(stderr, "warning: could not save session to '%s': %s\n", path, strerror(errno));
+        remove(tmp);
+    }
+}
+
+// Open the tabs from the last session. Files that can't be opened anymore
+// are skipped with a warning.
+static void session_load(void) {
+    char path[PATH_MAX];
+    if (!session_path(path, sizeof(path), false)) return;
+    FILE *f = fopen(path, "r");
+    if (!f) return; // first run
+
+    int saved_active = 0;
+    int saved_mru[MAX_TABS], saved_mru_count = 0;
+    int new_index[MAX_TABS]; // saved tab number -> index in tabs[], or -1
+    int saved_tabs = 0;
+
+    char line[PATH_MAX + 256];
+    while (fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\r\n")] = 0;
+
+        if (strncmp(line, "active ", 7) == 0) {
+            saved_active = atoi(line + 7);
+        } else if (strncmp(line, "mru", 3) == 0) {
+            char *p = line + 3;
+            int value, used;
+            while (saved_mru_count < MAX_TABS && sscanf(p, "%d%n", &value, &used) == 1) {
+                saved_mru[saved_mru_count++] = value;
+                p += used;
+            }
+        } else if (strncmp(line, "tab ", 4) == 0 && saved_tabs < MAX_TABS) {
+            int zoom_pct, page, used = 0;
+            float offset, center_x;
+            int idx = saved_tabs++;
+            new_index[idx] = -1;
+            if (sscanf(line + 4, "%d %d %f %f %n", &zoom_pct, &page, &offset, &center_x, &used) != 4 || used == 0) {
+                fprintf(stderr, "warning: bad line in session file: %s\n", line);
+                continue;
+            }
+            const char *doc_path = line + 4 + used;
+
+            Reader *r = &tabs[tab_count];
+            *r = (Reader){};
+            if (!reader_open(r, doc_path)) {
+                fprintf(stderr, "warning: could not reopen '%s': %s\n", doc_path, r->error);
+                reader_close(r);
+                continue;
+            }
+            r->zoom     = zoom_index_for_percent(zoom_pct);
+            page        = SDL_clamp(page, 0, r->page_count - 1);
+            r->scroll_y = r->page_top[page] + offset;
+            r->center_x = center_x;
+            printf("reopened '%s' (%d pages)\n", r->path, r->page_count);
+            new_index[idx] = tab_count++;
+        }
+    }
+    fclose(f);
+    if (tab_count == 0) return;
+
+    // Rebuild the MRU order from the saved one, skipping tabs that didn't
+    // reopen and appending any the file didn't mention.
+    int n = 0;
+    bool listed[MAX_TABS] = {};
+    for (int k = 0; k < saved_mru_count; k++) {
+        int s = saved_mru[k];
+        if (s < 0 || s >= saved_tabs || new_index[s] < 0 || listed[new_index[s]]) continue;
+        listed[new_index[s]] = true;
+        mru[n++] = new_index[s];
+    }
+    for (int i = 0; i < tab_count; i++) {
+        if (!listed[i]) mru[n++] = i;
+    }
+
+    bool active_ok = saved_active >= 0 && saved_active < saved_tabs && new_index[saved_active] >= 0;
+    active_tab = active_ok ? new_index[saved_active] : mru[0];
+    mru_touch(active_tab);
+}

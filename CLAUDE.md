@@ -8,9 +8,13 @@ the Ubuntu repos.
 
 ```sh
 ./build.sh                          # produces build/reader
-./build/reader                      # opens digital-minimalism.pdf
-./build/reader how-to-wake-up.epub
+./build/reader                      # restores the last session (tabs + positions)
+./build/reader how-to-wake-up.epub  # same, plus this file in a new tab
 ```
+
+The session lives in `$XDG_STATE_HOME/document-reader/session` (default
+`~/.local/state/...`). With no session and no file argument, the reader
+starts with a blank tab and the Ctrl+O open dialog.
 
 The two sample documents are local test files only. Never commit them.
 
@@ -56,3 +60,8 @@ in the scratchpad (not the repo) that `#include`s `src/main.c` with
 - `SDL_VIDEODRIVER=offscreen`
 - `SDL_CreateSoftwareRenderer` on an `SDL_Surface`
 - `fz_save_pixmap_as_png` to save screenshots you can inspect.
+
+To test the real event loop (tabs, dialogs, session), run `reader_main`
+on the main thread and push `SDL_KEYDOWN`/`SDL_TEXTINPUT` events with
+`SDL_PushEvent` from a second thread. Always set `XDG_STATE_HOME` to a
+scratch folder so tests never overwrite the user's real session file.
