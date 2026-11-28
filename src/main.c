@@ -1,10 +1,14 @@
 // Document reader: mupdf for decoding/rendering, SDL2 for the window.
 //
-// Pages are laid out top to bottom in one continuous strip, scaled so the
+// Pages are laid out top to bottom in one continuous strip. At 100% zoom the
 // widest page fills the window width.
 //
 // Keys:
 //   Up/Down, mouse wheel      scroll a little
+//   Shift+wheel               scroll sideways (when zoomed in)
+//   Ctrl+= / Ctrl++           zoom in
+//   Ctrl+-                    zoom out
+//   Ctrl+0                    reset zoom to 100% (fit width)
 //   Left/Right                previous/next page (snaps to the top of it)
 //   PageUp/PageDown, Space    scroll by a screenful
 //   Home/End                  start/end of document
@@ -30,6 +34,12 @@ constexpr float PAGE_GAP_PT    = 8.0f;  // space between pages, in document poin
 constexpr int   SCROLL_STEP_PX = 60;    // one Up/Down press, in screen pixels
 constexpr int   PAGE_CACHE_SLOTS = 8;   // rendered pages kept as textures
 
+// Zoom steps, relative to fit-to-width.
+constexpr float ZOOM_LEVELS[] = { 0.25f, 0.33f, 0.5f, 0.67f, 0.75f, 0.8f, 0.9f, 1.0f,
+                                  1.1f, 1.25f, 1.5f, 1.75f, 2.0f, 2.5f, 3.0f, 4.0f };
+constexpr int ZOOM_LEVEL_COUNT = sizeof(ZOOM_LEVELS) / sizeof(ZOOM_LEVELS[0]);
+constexpr int ZOOM_DEFAULT = 7; // 1.0
+
 // A rendered page, uploaded to the GPU.
 typedef struct {
     int page;           // -1 = empty slot
@@ -48,10 +58,14 @@ typedef struct {
     float   *page_top;    // [page_count] y of each page's top edge in the strip
     float    doc_w;       // widest page
     float    doc_h;       // total strip height
+    float    max_page_h;  // tallest page
 
     // View.
+    int   zoom;     // index into ZOOM_LEVELS
     float scale;    // screen pixels per point
     float scroll_y; // strip y at the top of the window, in points
+    float center_x; // strip x at the horizontal center of the window, in points
+    int   max_texture_size; // GPU limit; caps how far we can zoom in
 
     PageTexture cache[PAGE_CACHE_SLOTS];
     uint64_t frame;
@@ -108,10 +122,14 @@ typedef struct {
         r->page_bounds[i] = b;
         r->page_top[i] = y;
         float w = b.x1 - b.x0;
+        float h = b.y1 - b.y0;
         if (w > r->doc_w) r->doc_w = w;
-        y += (b.y1 - b.y0) + PAGE_GAP_PT;
+        if (h > r->max_page_h) r->max_page_h = h;
+        y += h + PAGE_GAP_PT;
     }
     r->doc_h = y - PAGE_GAP_PT;
+    r->center_x = r->doc_w / 2.0f;
+    r->zoom = ZOOM_DEFAULT;
 
     for (int i = 0; i < PAGE_CACHE_SLOTS; i++) r->cache[i].page = -1;
     return true;
@@ -129,11 +147,44 @@ static int reader_current_page(const Reader *r) {
     return current;
 }
 
-static void reader_clamp_scroll(Reader *r, int out_h) {
+static void reader_clamp_scroll(Reader *r, int out_w, int out_h) {
     float max_scroll = r->doc_h - (float)out_h / r->scale;
     if (max_scroll < 0.0f) max_scroll = 0.0f;
     if (r->scroll_y > max_scroll) r->scroll_y = max_scroll;
     if (r->scroll_y < 0.0f) r->scroll_y = 0.0f;
+
+    // Horizontally: keep the strip centered if it fits, otherwise don't let
+    // the view run off either edge.
+    float half_view_w = (float)out_w / r->scale / 2.0f;
+    if (2.0f * half_view_w >= r->doc_w) {
+        r->center_x = r->doc_w / 2.0f;
+    } else {
+        if (r->center_x < half_view_w) r->center_x = half_view_w;
+        if (r->center_x > r->doc_w - half_view_w) r->center_x = r->doc_w - half_view_w;
+    }
+}
+
+// Screen pixels per point for the current zoom and window width, limited so
+// no page is bigger than the GPU's maximum texture size.
+static float reader_compute_scale(const Reader *r, int out_w) {
+    float scale = (float)out_w / r->doc_w * ZOOM_LEVELS[r->zoom];
+    float limit = (float)r->max_texture_size;
+    if (limit > 0.0f) {
+        if (r->doc_w * scale > limit)      scale = limit / r->doc_w;
+        if (r->max_page_h * scale > limit) scale = limit / r->max_page_h;
+    }
+    return scale;
+}
+
+// Change zoom, keeping the document point at the middle of the screen fixed.
+static void reader_set_zoom(Reader *r, int zoom, int out_w, int out_h) {
+    if (zoom < 0) zoom = 0;
+    if (zoom > ZOOM_LEVEL_COUNT - 1) zoom = ZOOM_LEVEL_COUNT - 1;
+    float center_y = r->scroll_y + (float)out_h / r->scale / 2.0f;
+    r->zoom = zoom;
+    r->scale = reader_compute_scale(r, out_w);
+    r->scroll_y = center_y - (float)out_h / r->scale / 2.0f;
+    // center_x is already a center, so it carries over as is.
 }
 
 // Snap to the top of page `index`. Going past the last page means "the end",
@@ -215,8 +266,10 @@ static void reader_draw(Reader *r, SDL_Renderer *renderer, int out_w, int out_h)
         PageTexture *t = reader_get_page_texture(r, renderer, i);
         if (!t) continue;
 
+        // Pages narrower than the widest one are centered in the strip.
+        float page_left = (r->doc_w - (r->page_bounds[i].x1 - r->page_bounds[i].x0)) / 2.0f;
         SDL_Rect dst = {
-            .x = (out_w - t->w) / 2,
+            .x = (int)SDL_floorf((float)out_w / 2.0f + (page_left - r->center_x) * r->scale),
             .y = (int)SDL_floorf((r->page_top[i] - r->scroll_y) * r->scale),
             .w = t->w,
             .h = t->h,
@@ -250,27 +303,38 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    SDL_RendererInfo info = {};
+    if (SDL_GetRendererInfo(renderer, &info) == 0) {
+        reader.max_texture_size = info.max_texture_width < info.max_texture_height
+                                ? info.max_texture_width : info.max_texture_height;
+    }
+
     int title_page = -1;
+    int title_zoom = -1;
+    float texture_scale = 0.0f; // scale the cached textures were rendered at
     bool running = true;
     while (running) {
         // Output size is in real pixels (differs from window size on HiDPI).
         int out_w, out_h;
         SDL_GetRendererOutputSize(renderer, &out_w, &out_h);
 
-        // Fit the widest page to the window width. When the width changes,
-        // scroll_y stays put (it's in points) so we keep our place.
-        float scale = (float)out_w / reader.doc_w;
-        if (scale != reader.scale) {
-            reader.scale = scale;
+        // Scale follows the window width. When it changes, scroll_y stays put
+        // (it's in points) so we keep our place. Zoom keys set reader.scale
+        // themselves, so this also catches those and drops stale textures.
+        reader.scale = reader_compute_scale(&reader, out_w);
+        if (reader.scale != texture_scale) {
+            texture_scale = reader.scale;
             reader_invalidate_cache(&reader);
         }
-        reader_clamp_scroll(&reader, out_h);
+        reader_clamp_scroll(&reader, out_w, out_h);
 
         int current = reader_current_page(&reader);
-        if (current != title_page) {
+        if (current != title_page || reader.zoom != title_zoom) {
             title_page = current;
+            title_zoom = reader.zoom;
             char title[512];
-            snprintf(title, sizeof(title), "%s  [%d / %d]", path, current + 1, reader.page_count);
+            snprintf(title, sizeof(title), "%s  [%d / %d]  %d%%", path, current + 1, reader.page_count,
+                     (int)SDL_roundf(ZOOM_LEVELS[reader.zoom] * 100.0f));
             SDL_SetWindowTitle(window, title);
         }
 
@@ -288,10 +352,28 @@ int main(int argc, char **argv) {
             float screen = 0.9f * (float)out_h / reader.scale;
             switch (e.type) {
             case SDL_QUIT: running = false; break;
-            case SDL_MOUSEWHEEL:
-                reader.scroll_y -= (float)e.wheel.y * step;
-                break;
+            case SDL_MOUSEWHEEL: {
+                float dx = (float)e.wheel.x;
+                float dy = (float)e.wheel.y;
+                if (e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED) { dx = -dx; dy = -dy; }
+                // Shift turns a vertical wheel sideways (some desktops already do this for us).
+                if ((SDL_GetModState() & KMOD_SHIFT) && dy != 0.0f) { dx = -dy; dy = 0.0f; }
+                reader.center_x += dx * step;
+                reader.scroll_y -= dy * step;
+            } break;
             case SDL_KEYDOWN:
+                if (e.key.keysym.mod & KMOD_CTRL) {
+                    switch (e.key.keysym.sym) {
+                    // Ctrl++ is Ctrl+Shift+= on most layouts, which arrives as SDLK_EQUALS.
+                    case SDLK_EQUALS: case SDLK_PLUS: case SDLK_KP_PLUS:
+                        reader_set_zoom(&reader, reader.zoom + 1, out_w, out_h); break;
+                    case SDLK_MINUS: case SDLK_KP_MINUS:
+                        reader_set_zoom(&reader, reader.zoom - 1, out_w, out_h); break;
+                    case SDLK_0: case SDLK_KP_0:
+                        reader_set_zoom(&reader, ZOOM_DEFAULT, out_w, out_h); break;
+                    }
+                    break;
+                }
                 switch (e.key.keysym.sym) {
                 case SDLK_ESCAPE: case SDLK_q: running = false; break;
                 case SDLK_DOWN: reader.scroll_y += step; break;
