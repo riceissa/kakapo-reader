@@ -12,6 +12,7 @@
 //   Ctrl+-                    zoom out
 //   Ctrl+0                    reset zoom to 100%
 //   Left-drag                 select text (can span pages)
+//   Double / triple click     select a word / line (drag to extend by words / lines)
 //   Ctrl+C                    copy selected text
 //   Left/Right                previous/next page (snaps to the top of it)
 //   PageUp/PageDown, Space    scroll by a screenful
@@ -112,6 +113,14 @@ typedef struct {
     bool  open;    // children shown
 } OutlineItem;
 
+// What a selection snaps to: single click + drag selects characters,
+// double click words, triple click lines.
+enum select_mode : int {
+    SELECT_CHARS = FZ_SELECT_CHARS,
+    SELECT_WORDS = FZ_SELECT_WORDS,
+    SELECT_LINES = FZ_SELECT_LINES,
+};
+
 // A position on a page, in that page's coordinate space (points).
 typedef struct {
     int      page;
@@ -148,9 +157,13 @@ typedef struct {
     fz_stext_page **stext;
 
     // Selection, from where the drag started (anchor) to where the mouse
-    // is now (head). Points are in each page's own coordinates.
+    // is now (head). Points are in each page's own coordinates and stay
+    // exactly where the mouse was; snapping to words/lines (double/triple
+    // click) is applied when the selection is used, so dragging after a
+    // double click extends it word by word.
     bool    selecting;     // left button held
     bool    has_selection;
+    enum select_mode sel_mode;
     TextPos sel_anchor;
     TextPos sel_head;
 
@@ -430,11 +443,25 @@ static bool reader_text_at(Reader *r, TextPos pos) {
     return stext && blocks_have_text_at(stext->first_block, pos.p);
 }
 
+// Snap a selection on one page to whole words or lines (mupdf orders the
+// two points itself). No-op for character selections.
+static void reader_snap(Reader *r, int page, fz_point *a, fz_point *b) {
+    if (r->sel_mode == SELECT_CHARS) return;
+    fz_stext_page *stext = reader_get_stext(r, page);
+    if (!stext) return;
+    fz_try(r->ctx) {
+        fz_snap_selection(r->ctx, stext, a, b, r->sel_mode);
+    }
+    fz_catch(r->ctx) {
+        fz_ignore_error(r->ctx); // keep the unsnapped points
+    }
+}
+
 // The part of the selection on page i, as two points for mupdf's selection
 // functions. Pages strictly inside a multi-page selection are selected from
 // their top-left to their bottom-right corner. Returns false if the
 // selection doesn't touch page i.
-static bool reader_selection_on_page(const Reader *r, int i, fz_point *a, fz_point *b) {
+static bool reader_selection_on_page(Reader *r, int i, fz_point *a, fz_point *b) {
     if (!r->has_selection) return false;
     TextPos first = r->sel_anchor, last = r->sel_head;
     if (first.page > last.page) { TextPos t = first; first = last; last = t; }
@@ -443,6 +470,20 @@ static bool reader_selection_on_page(const Reader *r, int i, fz_point *a, fz_poi
     fz_rect bounds = r->page_bounds[i];
     *a = i == first.page ? first.p : (fz_point){ bounds.x0, bounds.y0 };
     *b = i == last.page  ? last.p  : (fz_point){ bounds.x1, bounds.y1 };
+
+    if (first.page == last.page) {
+        reader_snap(r, i, a, b);
+    } else if (i == first.page) {
+        // Start of the word/line the selection starts in.
+        fz_point s = first.p, e = first.p;
+        reader_snap(r, i, &s, &e);
+        *a = s;
+    } else if (i == last.page) {
+        // End of the word/line the selection ends in.
+        fz_point s = last.p, e = last.p;
+        reader_snap(r, i, &s, &e);
+        *b = e;
+    }
     return true;
 }
 
@@ -1069,6 +1110,13 @@ int main(int argc, char **argv) {
                 }
                 if (e.button.button == SDL_BUTTON_LEFT && reader->doc) {
                     TextPos pos = reader_hit_test(reader, bx, by - (float)bar_h, view_w, nullptr);
+                    // Double click: words; triple (or more): lines. Only on
+                    // text, otherwise mupdf would snap to the nearest word
+                    // even from far away in a margin.
+                    enum select_mode mode = e.button.clicks >= 3 ? SELECT_LINES
+                                          : e.button.clicks == 2 ? SELECT_WORDS : SELECT_CHARS;
+                    if (mode != SELECT_CHARS && !reader_text_at(reader, pos)) mode = SELECT_CHARS;
+                    reader->sel_mode = mode;
                     reader->sel_anchor = pos;
                     reader->sel_head = pos;
                     reader->selecting = true;
@@ -1090,8 +1138,10 @@ int main(int argc, char **argv) {
                                                        (float)e.button.y * pixel_ratio - (float)bar_h, view_w, nullptr);
                     reader->selecting = false;
                     SDL_CaptureMouse(SDL_FALSE);
-                    // A click without a drag just clears the selection.
-                    if (reader->sel_anchor.page == reader->sel_head.page &&
+                    // A click without a drag just clears the selection (but a
+                    // double/triple click selects even without one).
+                    if (reader->sel_mode == SELECT_CHARS &&
+                        reader->sel_anchor.page == reader->sel_head.page &&
                         reader->sel_anchor.p.x == reader->sel_head.p.x &&
                         reader->sel_anchor.p.y == reader->sel_head.p.y) {
                         reader->has_selection = false;
