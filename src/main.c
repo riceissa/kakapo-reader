@@ -49,6 +49,11 @@
 
 #include "theme.c" // early: page rendering recolors for the dark theme
 
+// The app's identity on the desktop. APP_ID must match the .desktop file's
+// name (APP_ID.desktop, installed by install.sh).
+constexpr char APP_ID[]   = "document-reader";
+constexpr char APP_NAME[] = "Document Reader";
+
 // Layout size used for reflowable formats (EPUB etc). PDFs ignore this.
 constexpr float REFLOW_PAGE_W = 450.0f;
 constexpr float REFLOW_PAGE_H = 600.0f;
@@ -893,12 +898,48 @@ static const char *tab_title(const Reader *r) {
 
 #include "session.c"
 
+// Open `path` in a new tab and switch to it, or just switch to it if it's
+// already open. Returns false (and says why on stderr) if it can't be opened.
+static bool tabs_open_path(const char *path) {
+    Reader fresh = {};
+    if (!reader_open(&fresh, path)) {
+        fprintf(stderr, "error: could not open '%s': %s\n", path, fresh.error);
+        reader_close(&fresh);
+        return false;
+    }
+    for (int i = 0; i < tab_count; i++) {
+        if (strcmp(tabs[i].path, fresh.path) == 0) {
+            reader_close(&fresh);
+            tabs_activate(i);
+            return true;
+        }
+    }
+    if (tab_count == MAX_TABS) {
+        fprintf(stderr, "error: too many tabs to open '%s'\n", path);
+        reader_close(&fresh);
+        return false;
+    }
+    printf("opened '%s' (%d pages)\n", fresh.path, fresh.page_count);
+    if (tab_count > 0) fresh.max_texture_size = tabs[0].max_texture_size;
+    tabs[tab_count] = fresh;
+    mru[tab_count] = tab_count;
+    tab_count++;
+    tabs_activate(tab_count - 1);
+    return true;
+}
+
 int main(int argc, char **argv) {
     // SDL2 defaults to X11, which on a Wayland desktop means running under
     // XWayland: no fractional scaling and the wrong cursor theme and size.
     // Prefer native Wayland, falling back to X11. An explicit SDL_VIDEODRIVER
     // environment variable still overrides this.
     SDL_SetHint(SDL_HINT_VIDEODRIVER, "wayland,x11");
+
+    // How the desktop recognizes our window: GNOME matches this app ID to
+    // APP_ID.desktop (see install.sh) for the dock icon and name.
+    SDL_SetHint("SDL_VIDEO_WAYLAND_WMCLASS", APP_ID);
+    SDL_SetHint("SDL_VIDEO_X11_WMCLASS", APP_ID);
+    SDL_SetHint("SDL_APP_NAME", APP_NAME);
 
     if (SDL_Init(SDL_INIT_VIDEO) != 0) {
         fprintf(stderr, "error: SDL_Init: %s\n", SDL_GetError());
@@ -949,33 +990,11 @@ int main(int argc, char **argv) {
     bool dialog_for_new_tab = false; // Esc closes the tab too
     int  tab_before_new = 0;         // where to go back to if it does
 
-    // Restore the last session, then open the file given on the command line
-    // (or switch to it, if it's already open).
+    // Restore the last session, then open the files given on the command
+    // line (the file manager's "Open With" can pass several), each in a new
+    // tab, or switch to it if it's already open.
     session_load();
-    if (argc > 1) {
-        Reader fresh = {};
-        if (!reader_open(&fresh, argv[1])) {
-            fprintf(stderr, "error: could not open '%s': %s\n", argv[1], fresh.error);
-            reader_close(&fresh);
-        } else {
-            int existing = -1;
-            for (int i = 0; i < tab_count; i++) {
-                if (strcmp(tabs[i].path, fresh.path) == 0) existing = i;
-            }
-            if (existing >= 0) {
-                reader_close(&fresh);
-                tabs_activate(existing);
-            } else if (tab_count < MAX_TABS) {
-                printf("opened '%s' (%d pages)\n", fresh.path, fresh.page_count);
-                tabs[tab_count] = fresh;
-                mru[tab_count] = tab_count;
-                tab_count++;
-                tabs_activate(tab_count - 1);
-            } else {
-                reader_close(&fresh);
-            }
-        }
-    }
+    for (int i = 1; i < argc; i++) tabs_open_path(argv[i]);
     for (int i = 0; i < tab_count; i++) tabs[i].max_texture_size = max_texture_size;
 
     // Nothing open: start with a blank tab and the open dialog in the

@@ -12,6 +12,10 @@ the Ubuntu repos.
 ./build/reader how-to-wake-up.epub  # same, plus this file in a new tab
 ```
 
+`./install.sh` installs for the current user (symlink in `~/.local/bin`,
+a `.desktop` file, default app for PDF/EPUB); `./install.sh uninstall`
+undoes it. APP_ID in `src/main.c` must match the `.desktop` file name.
+
 The session lives in `$XDG_STATE_HOME/document-reader/session` (default
 `~/.local/state/...`). With no session and no file argument, the reader
 starts with a blank tab and the Ctrl+O open dialog.

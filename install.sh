@@ -1,0 +1,65 @@
+#!/bin/sh
+# Install the reader for the current user (no sudo), so it shows up in the
+# app grid and the file manager's "Open With", and make it the default
+# for PDF and EPUB.
+#
+#   ./install.sh            build, install, set as default for PDF/EPUB
+#   ./install.sh uninstall  remove it again (defaults go back to the system's)
+#
+# The installed binary is a symlink to build/reader, so every ./build.sh
+# updates the installed reader too.
+set -e
+cd "$(dirname "$0")"
+
+APP_ID=document-reader   # must match APP_ID in src/main.c
+APP_NAME="Document Reader"
+BIN_DIR="$HOME/.local/bin"
+APPS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+DESKTOP_FILE="$APPS_DIR/$APP_ID.desktop"
+MIMEAPPS="${XDG_CONFIG_HOME:-$HOME/.config}/mimeapps.list"
+
+# Opened by default:
+DEFAULT_TYPES="application/pdf application/epub+zip"
+# Also offered in "Open With" (other formats mupdf reads):
+OTHER_TYPES="application/vnd.comicbook+zip application/x-cbz application/oxps application/vnd.ms-xpsdocument application/x-fictionbook+xml application/x-mobipocket-ebook"
+
+if [ "$1" = "uninstall" ]; then
+    rm -f "$BIN_DIR/$APP_ID" "$DESKTOP_FILE"
+    # Drop our default-app entries; the system defaults apply again.
+    if [ -f "$MIMEAPPS" ]; then
+        sed -i "/=$APP_ID.desktop;\?\$/d" "$MIMEAPPS"
+    fi
+    update-desktop-database "$APPS_DIR" 2>/dev/null || true
+    echo "uninstalled $APP_NAME"
+    exit 0
+fi
+
+./build.sh
+
+mkdir -p "$BIN_DIR" "$APPS_DIR"
+ln -sf "$PWD/build/reader" "$BIN_DIR/$APP_ID"
+
+mime_list=""
+for t in $DEFAULT_TYPES $OTHER_TYPES; do mime_list="$mime_list$t;"; done
+
+cat > "$DESKTOP_FILE" <<EOF
+[Desktop Entry]
+Type=Application
+Name=$APP_NAME
+Comment=Read PDF and EPUB documents
+Exec=$BIN_DIR/$APP_ID %F
+Icon=x-office-document
+Terminal=false
+Categories=Office;Viewer;
+MimeType=$mime_list
+StartupWMClass=$APP_ID
+EOF
+
+if command -v desktop-file-validate >/dev/null; then desktop-file-validate "$DESKTOP_FILE"; fi
+update-desktop-database "$APPS_DIR" 2>/dev/null || true
+for t in $DEFAULT_TYPES; do xdg-mime default "$APP_ID.desktop" "$t"; done
+
+echo "installed $APP_NAME:"
+echo "  $BIN_DIR/$APP_ID -> $PWD/build/reader"
+echo "  $DESKTOP_FILE"
+for t in $DEFAULT_TYPES; do echo "  default for $t: $(xdg-mime query default "$t")"; done
