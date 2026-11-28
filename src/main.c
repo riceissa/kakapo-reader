@@ -5,7 +5,8 @@
 // size, so resizing the window never rescales the page.
 //
 // Keys:
-//   Up/Down, mouse wheel      scroll a little
+//   Up/Down                   scroll a little
+//   Mouse wheel               scroll (WHEEL_STEP_PX per notch)
 //   Shift+wheel               scroll sideways (when zoomed in)
 //   Ctrl+= / Ctrl++           zoom in
 //   Ctrl+-                    zoom out
@@ -35,6 +36,8 @@ constexpr float REFLOW_EM     = 11.0f;
 
 constexpr float PAGE_GAP_PT    = 8.0f;  // space between pages, in document points
 constexpr int   SCROLL_STEP_PX = 60;    // one Up/Down press, in screen pixels
+constexpr float WHEEL_STEP_PX  = 80.0f;  // one mouse wheel notch, in logical pixels
+                                         // (scaled up on HiDPI so it feels the same)
 constexpr int   PAGE_CACHE_SLOTS = 8;   // rendered pages kept as textures
 
 // Screen pixels per point at 100% zoom (on a normal-density display):
@@ -552,13 +555,15 @@ int main(int argc, char **argv) {
             switch (e.type) {
             case SDL_QUIT: running = false; break;
             case SDL_MOUSEWHEEL: {
-                float dx = (float)e.wheel.x;
-                float dy = (float)e.wheel.y;
+                // precise* carry fractional notches from touchpads and hi-res wheels.
+                float wheel_step = WHEEL_STEP_PX * reader.pixel_ratio / reader.scale;
+                float dx = e.wheel.preciseX;
+                float dy = e.wheel.preciseY;
                 if (e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED) { dx = -dx; dy = -dy; }
                 // Shift turns a vertical wheel sideways (some desktops already do this for us).
                 if ((SDL_GetModState() & KMOD_SHIFT) && dy != 0.0f) { dx = -dy; dy = 0.0f; }
-                reader.center_x += dx * step;
-                reader.scroll_y -= dy * step;
+                reader.center_x += dx * wheel_step;
+                reader.scroll_y -= dy * wheel_step;
             } break;
             case SDL_MOUSEBUTTONDOWN:
                 if (e.button.button == SDL_BUTTON_LEFT) {
