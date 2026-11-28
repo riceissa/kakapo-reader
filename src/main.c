@@ -24,6 +24,7 @@
 //   Ctrl+PageDown/PageUp      next/previous tab in the tab bar
 //   Click / middle-click tab  switch to / close it
 //   Scrollbar                 drag the thumb; click the track to jump there
+//   Ctrl+G, click page box    type a page number in the toolbar, Enter to go
 //   Ctrl+Q                    quit (tabs and positions are saved; see session.c)
 
 #define _DEFAULT_SOURCE // realpath, strcasecmp, dirent: POSIX bits hidden by -std=c23
@@ -515,6 +516,7 @@ static void reader_close(Reader *r) {
 #include "open_dialog.c"
 #include "tab_bar.c"
 #include "scrollbar.c"
+#include "toolbar.c"
 
 // --- Tabs -------------------------------------------------------------------
 //
@@ -709,6 +711,7 @@ int main(int argc, char **argv) {
     SDL_Cursor *cursor_ibeam = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_IBEAM);
     SDL_Cursor *cursor_shown = nullptr;
     TabBar tab_bar = { .dirty = true };
+    Toolbar toolbar = {};
 
     // What the window title currently shows; -1 forces an update.
     int title_tab = -1, title_page = -1, title_zoom = -1;
@@ -734,11 +737,14 @@ int main(int argc, char **argv) {
         float pixel_ratio = window_w > 0 ? (float)out_w / (float)window_w : 1.0f;
         reader->pixel_ratio = pixel_ratio;
 
-        // The document is drawn below the tab bar, left of the scrollbar.
-        int bar_h  = tab_bar_height(pixel_ratio);
+        // Top to bottom: tab bar, toolbar, then the document view (with the
+        // scrollbar on its right). bar_h is where the document view starts.
+        int tab_h  = tab_bar_height(pixel_ratio);
+        int bar_h  = tab_h + toolbar_height(pixel_ratio);
         int sb_w   = scrollbar_width(pixel_ratio);
         int view_w = SDL_max(1, out_w - sb_w);
         int view_h = SDL_max(1, out_h - bar_h);
+        SDL_FRect page_box = toolbar_page_box((float)tab_h, pixel_ratio);
 
         // Scale depends only on zoom and pixel density, not window size. Zoom
         // keys set reader->scale themselves; this catches that (and moving to
@@ -777,7 +783,8 @@ int main(int argc, char **argv) {
             over_text = over_page && my >= 0.0f && !over_scrollbar && !sb_dragging &&
                         !open_dialog.active && reader_text_at(reader, mouse_pos);
         }
-        SDL_Cursor *want = (over_text || reader->selecting) ? cursor_ibeam : cursor_arrow;
+        bool over_page_box = reader->doc && !open_dialog.active && point_in_frect(mx, abs_my, page_box);
+        SDL_Cursor *want = (over_text || over_page_box || reader->selecting) ? cursor_ibeam : cursor_arrow;
         if (want && want != cursor_shown) {
             SDL_SetCursor(want);
             cursor_shown = want;
@@ -812,6 +819,7 @@ int main(int argc, char **argv) {
             for (int i = 0; i < tab_count; i++) titles[i] = tab_title(&tabs[i]);
             tab_bar_draw(&tab_bar, renderer, out_w, pixel_ratio, titles, tab_count, active_tab);
         }
+        toolbar_draw(&toolbar, renderer, out_w, tab_h, pixel_ratio, current + 1, reader->doc ? reader->page_count : 0);
         if (open_dialog.active) open_dialog_draw(&open_dialog, renderer, out_w, out_h, pixel_ratio);
         SDL_RenderPresent(renderer);
 
@@ -833,8 +841,12 @@ int main(int argc, char **argv) {
                 tabs_end_cycle();
             }
 
-            // While the open dialog is up, it gets all keyboard input.
+            // While the open dialog is up, it gets all keyboard input; while
+            // the page box is being edited, it gets everything but Ctrl
+            // shortcuts (which end the edit and then work as usual).
+            bool consumed = false;
             if (open_dialog.active && (e.type == SDL_KEYDOWN || e.type == SDL_TEXTINPUT)) {
+                consumed = true;
                 switch (open_dialog_handle_event(&open_dialog, &e)) {
                 case OPEN_ACTION_NONE: break;
                 case OPEN_ACTION_CLOSE:
@@ -857,7 +869,15 @@ int main(int argc, char **argv) {
                     }
                     break;
                 }
-            } else switch (e.type) {
+            } else if (toolbar.editing && (e.type == SDL_KEYDOWN || e.type == SDL_TEXTINPUT)) {
+                enum toolbar_action action;
+                int page = 0;
+                consumed = toolbar_handle_event(&toolbar, &e, &action, &page);
+                if (action == TOOLBAR_ACTION_GOTO_PAGE && reader->doc) {
+                    reader_goto_page(reader, SDL_clamp(page, 1, reader->page_count) - 1);
+                }
+            }
+            if (!consumed) switch (e.type) {
             case SDL_QUIT: running = false; break;
             case SDL_MOUSEWHEEL: {
                 if (!reader->doc) break;
@@ -875,7 +895,19 @@ int main(int argc, char **argv) {
                 if (open_dialog.active) break;
                 float bx = (float)e.button.x * pixel_ratio;
                 float by = (float)e.button.y * pixel_ratio;
-                if (by < (float)bar_h) {
+
+                // Clicking anywhere but the page box ends editing it.
+                bool on_page_box = point_in_frect(bx, by, page_box);
+                if (!on_page_box) toolbar_end_edit(&toolbar);
+
+                if (by >= (float)tab_h && by < (float)bar_h) {
+                    // Toolbar.
+                    if (on_page_box && e.button.button == SDL_BUTTON_LEFT && reader->doc && !toolbar.editing) {
+                        toolbar_begin_edit(&toolbar, reader_current_page(reader) + 1);
+                    }
+                    break;
+                }
+                if (by < (float)tab_h) {
                     // Tab bar: left click switches, middle click closes.
                     int hit = tab_bar_hit(out_w, pixel_ratio, tab_count, bx);
                     if (hit < 0) break;
@@ -931,6 +963,7 @@ int main(int argc, char **argv) {
                     case SDLK_q: running = false; break;
                     case SDLK_c: reader_copy_selection(reader); break;
                     case SDLK_o: open_dialog_begin(&open_dialog, reader->path); break;
+                    case SDLK_g: if (reader->doc) toolbar_begin_edit(&toolbar, reader_current_page(reader) + 1); break;
                     case SDLK_t: {
                         int t = tabs_add_blank(reader);
                         if (t < 0) { fprintf(stderr, "warning: too many tabs\n"); break; }
@@ -974,6 +1007,7 @@ int main(int argc, char **argv) {
                 texture_scale = 0.0f; // the newly active tab has no textures yet
                 if (tabs[active_tab].selecting) { tabs[active_tab].selecting = false; SDL_CaptureMouse(SDL_FALSE); }
                 if (sb_dragging) { sb_dragging = false; SDL_CaptureMouse(SDL_FALSE); }
+                toolbar_end_edit(&toolbar);
             }
         } while (SDL_PollEvent(&e));
     }
