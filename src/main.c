@@ -1,14 +1,15 @@
 // Document reader: mupdf for decoding/rendering, SDL2 for the window.
 //
-// Pages are laid out top to bottom in one continuous strip. At 100% zoom the
-// widest page fills the window width.
+// Pages are laid out top to bottom in one continuous strip. Zoom is absolute:
+// 100% shows pages at their real size on a 96 DPI screen, whatever the window
+// size, so resizing the window never rescales the page.
 //
 // Keys:
 //   Up/Down, mouse wheel      scroll a little
 //   Shift+wheel               scroll sideways (when zoomed in)
 //   Ctrl+= / Ctrl++           zoom in
 //   Ctrl+-                    zoom out
-//   Ctrl+0                    reset zoom to 100% (fit width)
+//   Ctrl+0                    reset zoom to 100%
 //   Left/Right                previous/next page (snaps to the top of it)
 //   PageUp/PageDown, Space    scroll by a screenful
 //   Home/End                  start/end of document
@@ -34,7 +35,11 @@ constexpr float PAGE_GAP_PT    = 8.0f;  // space between pages, in document poin
 constexpr int   SCROLL_STEP_PX = 60;    // one Up/Down press, in screen pixels
 constexpr int   PAGE_CACHE_SLOTS = 8;   // rendered pages kept as textures
 
-// Zoom steps, relative to fit-to-width.
+// Screen pixels per point at 100% zoom (on a normal-density display):
+// a point is 1/72 inch and desktop "logical" pixels are 1/96 inch.
+constexpr float PIXELS_PER_POINT = 96.0f / 72.0f;
+
+// Zoom steps, relative to PIXELS_PER_POINT.
 constexpr float ZOOM_LEVELS[] = { 0.25f, 0.33f, 0.5f, 0.67f, 0.75f, 0.8f, 0.9f, 1.0f,
                                   1.1f, 1.25f, 1.5f, 1.75f, 2.0f, 2.5f, 3.0f, 4.0f };
 constexpr int ZOOM_LEVEL_COUNT = sizeof(ZOOM_LEVELS) / sizeof(ZOOM_LEVELS[0]);
@@ -63,6 +68,7 @@ typedef struct {
     // View.
     int   zoom;     // index into ZOOM_LEVELS
     float scale;    // screen pixels per point
+    float pixel_ratio; // real pixels per logical pixel (2.0 on a typical HiDPI screen)
     float scroll_y; // strip y at the top of the window, in points
     float center_x; // strip x at the horizontal center of the window, in points
     int   max_texture_size; // GPU limit; caps how far we can zoom in
@@ -164,10 +170,10 @@ static void reader_clamp_scroll(Reader *r, int out_w, int out_h) {
     }
 }
 
-// Screen pixels per point for the current zoom and window width, limited so
-// no page is bigger than the GPU's maximum texture size.
-static float reader_compute_scale(const Reader *r, int out_w) {
-    float scale = (float)out_w / r->doc_w * ZOOM_LEVELS[r->zoom];
+// Screen pixels per point for the current zoom, limited so no page is bigger
+// than the GPU's maximum texture size.
+static float reader_compute_scale(const Reader *r) {
+    float scale = PIXELS_PER_POINT * r->pixel_ratio * ZOOM_LEVELS[r->zoom];
     float limit = (float)r->max_texture_size;
     if (limit > 0.0f) {
         if (r->doc_w * scale > limit)      scale = limit / r->doc_w;
@@ -177,12 +183,12 @@ static float reader_compute_scale(const Reader *r, int out_w) {
 }
 
 // Change zoom, keeping the document point at the middle of the screen fixed.
-static void reader_set_zoom(Reader *r, int zoom, int out_w, int out_h) {
+static void reader_set_zoom(Reader *r, int zoom, int out_h) {
     if (zoom < 0) zoom = 0;
     if (zoom > ZOOM_LEVEL_COUNT - 1) zoom = ZOOM_LEVEL_COUNT - 1;
     float center_y = r->scroll_y + (float)out_h / r->scale / 2.0f;
     r->zoom = zoom;
-    r->scale = reader_compute_scale(r, out_w);
+    r->scale = reader_compute_scale(r);
     r->scroll_y = center_y - (float)out_h / r->scale / 2.0f;
     // center_x is already a center, so it carries over as is.
 }
@@ -315,13 +321,15 @@ int main(int argc, char **argv) {
     bool running = true;
     while (running) {
         // Output size is in real pixels (differs from window size on HiDPI).
-        int out_w, out_h;
+        int out_w, out_h, window_w, window_h;
         SDL_GetRendererOutputSize(renderer, &out_w, &out_h);
+        SDL_GetWindowSize(window, &window_w, &window_h);
+        reader.pixel_ratio = window_w > 0 ? (float)out_w / (float)window_w : 1.0f;
 
-        // Scale follows the window width. When it changes, scroll_y stays put
-        // (it's in points) so we keep our place. Zoom keys set reader.scale
-        // themselves, so this also catches those and drops stale textures.
-        reader.scale = reader_compute_scale(&reader, out_w);
+        // Scale depends only on zoom and pixel density, not window size. Zoom
+        // keys set reader.scale themselves; this catches that (and moving to
+        // a screen with a different density) and drops stale textures.
+        reader.scale = reader_compute_scale(&reader);
         if (reader.scale != texture_scale) {
             texture_scale = reader.scale;
             reader_invalidate_cache(&reader);
@@ -366,11 +374,11 @@ int main(int argc, char **argv) {
                     switch (e.key.keysym.sym) {
                     // Ctrl++ is Ctrl+Shift+= on most layouts, which arrives as SDLK_EQUALS.
                     case SDLK_EQUALS: case SDLK_PLUS: case SDLK_KP_PLUS:
-                        reader_set_zoom(&reader, reader.zoom + 1, out_w, out_h); break;
+                        reader_set_zoom(&reader, reader.zoom + 1, out_h); break;
                     case SDLK_MINUS: case SDLK_KP_MINUS:
-                        reader_set_zoom(&reader, reader.zoom - 1, out_w, out_h); break;
+                        reader_set_zoom(&reader, reader.zoom - 1, out_h); break;
                     case SDLK_0: case SDLK_KP_0:
-                        reader_set_zoom(&reader, ZOOM_DEFAULT, out_w, out_h); break;
+                        reader_set_zoom(&reader, ZOOM_DEFAULT, out_h); break;
                     }
                     break;
                 }
