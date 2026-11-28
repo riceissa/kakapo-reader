@@ -11,11 +11,13 @@
 set -e
 cd "$(dirname "$0")"
 
-APP_ID=document-reader   # must match APP_ID in src/main.c
-APP_NAME="Document Reader"
+APP_ID=kakapo-reader   # must match APP_ID in src/main.c
+APP_NAME="Kakapo Reader"
 BIN_DIR="$HOME/.local/bin"
 APPS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 DESKTOP_FILE="$APPS_DIR/$APP_ID.desktop"
+ICONS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor"
+ICON_FILE="$ICONS_DIR/scalable/apps/$APP_ID.svg"
 MIMEAPPS="${XDG_CONFIG_HOME:-$HOME/.config}/mimeapps.list"
 
 # Opened by default:
@@ -24,7 +26,7 @@ DEFAULT_TYPES="application/pdf application/epub+zip"
 OTHER_TYPES="application/vnd.comicbook+zip application/x-cbz application/oxps application/vnd.ms-xpsdocument application/x-fictionbook+xml application/x-mobipocket-ebook"
 
 if [ "$1" = "uninstall" ]; then
-    rm -f "$BIN_DIR/$APP_ID" "$DESKTOP_FILE"
+    rm -f "$BIN_DIR/$APP_ID" "$DESKTOP_FILE" "$ICON_FILE"
     # Drop our default-app entries; the system defaults apply again.
     if [ -f "$MIMEAPPS" ]; then
         sed -i "/=$APP_ID.desktop;\?\$/d" "$MIMEAPPS"
@@ -36,8 +38,10 @@ fi
 
 ./build.sh
 
-mkdir -p "$BIN_DIR" "$APPS_DIR"
+mkdir -p "$BIN_DIR" "$APPS_DIR" "$(dirname "$ICON_FILE")"
 ln -sf "$PWD/build/reader" "$BIN_DIR/$APP_ID"
+cp assets/$APP_ID.svg "$ICON_FILE"
+touch "$ICONS_DIR" # nudge the icon theme to notice
 
 mime_list=""
 for t in $DEFAULT_TYPES $OTHER_TYPES; do mime_list="$mime_list$t;"; done
@@ -48,7 +52,7 @@ Type=Application
 Name=$APP_NAME
 Comment=Read PDF and EPUB documents
 Exec=$BIN_DIR/$APP_ID %F
-Icon=x-office-document
+Icon=$APP_ID
 Terminal=false
 Categories=Office;Viewer;
 MimeType=$mime_list
@@ -62,4 +66,5 @@ for t in $DEFAULT_TYPES; do xdg-mime default "$APP_ID.desktop" "$t"; done
 echo "installed $APP_NAME:"
 echo "  $BIN_DIR/$APP_ID -> $PWD/build/reader"
 echo "  $DESKTOP_FILE"
+echo "  $ICON_FILE"
 for t in $DEFAULT_TYPES; do echo "  default for $t: $(xdg-mime query default "$t")"; done

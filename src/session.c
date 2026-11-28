@@ -1,8 +1,10 @@
 // Session file: the open tabs and where each one was scrolled to, saved on
 // quit and restored on startup. #included from main.c (after the tab code).
 //
-// Lives at $XDG_STATE_HOME/document-reader/session (default
-// ~/.local/state/document-reader/session). Plain text, one item per line:
+// Lives at $XDG_STATE_HOME/kakapo-reader/session (default
+// ~/.local/state/kakapo-reader/session); a session from before the rename
+// (in .../document-reader/) is read if there's no new one yet. Plain text,
+// one item per line:
 //
 //   window <width> <height> <maximized 0/1>  size in logical pixels; when
 //                                             maximized, the size to restore to
@@ -17,8 +19,12 @@
 
 #include <errno.h>
 
-// Fills `out` with the session file path (and creates its folder if `create`).
-static bool session_path(char *out, size_t size, bool create) {
+constexpr char SESSION_DIR[]        = "kakapo-reader";
+constexpr char SESSION_LEGACY_DIR[] = "document-reader"; // the app's name before
+
+// Fills `out` with the session file path in folder `name` under the state
+// directory (and creates the folder if `create`).
+static bool session_path_in(const char *name, char *out, size_t size, bool create) {
     char dir[PATH_MAX];
     const char *state = getenv("XDG_STATE_HOME");
     const char *home  = getenv("HOME");
@@ -33,7 +39,7 @@ static bool session_path(char *out, size_t size, bool create) {
     if (create) {
         // mkdir -p, one component at a time.
         char partial[PATH_MAX];
-        snprintf(partial, sizeof(partial), "%.*s/document-reader", (int)(PATH_MAX - 64), dir);
+        snprintf(partial, sizeof(partial), "%.*s/%s", (int)(PATH_MAX - 64), dir, name);
         for (char *p = partial + 1; ; p++) {
             if (*p == '/' || *p == 0) {
                 char c = *p;
@@ -44,8 +50,22 @@ static bool session_path(char *out, size_t size, bool create) {
             }
         }
     }
-    int n = snprintf(out, size, "%.*s/document-reader/session", (int)(PATH_MAX - 64), dir);
+    int n = snprintf(out, size, "%.*s/%s/session", (int)(PATH_MAX - 64), dir, name);
     return n > 0 && (size_t)n < size;
+}
+
+static bool session_path(char *out, size_t size, bool create) {
+    return session_path_in(SESSION_DIR, out, size, create);
+}
+
+// The session file to read: the current one, or else one saved under the
+// app's old name.
+static FILE *session_open_for_reading(void) {
+    char path[PATH_MAX];
+    FILE *f = nullptr;
+    if (session_path_in(SESSION_DIR, path, sizeof(path), false)) f = fopen(path, "r");
+    if (!f && session_path_in(SESSION_LEGACY_DIR, path, sizeof(path), false)) f = fopen(path, "r");
+    return f;
 }
 
 static int zoom_index_for_percent(int percent) {
@@ -87,7 +107,7 @@ static void session_save(SessionWindow win) {
     int saved = 0;
     for (int i = 0; i < tab_count; i++) saved_index[i] = tabs[i].doc ? saved++ : -1;
 
-    fprintf(f, "# document-reader session\n");
+    fprintf(f, "# kakapo-reader session\n");
     fprintf(f, "window %d %d %d\n", win.normal_w, win.normal_h, win.maximized ? 1 : 0);
     fprintf(f, "sidebar_width %d\n", (int)SDL_roundf(win.sidebar_w));
     if (saved > 0 && saved_index[active_tab] >= 0) fprintf(f, "active %d\n", saved_index[active_tab]);
@@ -117,9 +137,7 @@ static void session_save(SessionWindow win) {
 // created; the tabs are opened afterwards by session_load). Leaves `win` as
 // is for lines that aren't there.
 static void session_load_window(SessionWindow *win) {
-    char path[PATH_MAX];
-    if (!session_path(path, sizeof(path), false)) return;
-    FILE *f = fopen(path, "r");
+    FILE *f = session_open_for_reading();
     if (!f) return;
     char line[PATH_MAX + 256];
     while (fgets(line, sizeof(line), f)) {
@@ -139,9 +157,7 @@ static void session_load_window(SessionWindow *win) {
 // Open the tabs from the last session. Files that can't be opened anymore
 // are skipped with a warning.
 static void session_load(void) {
-    char path[PATH_MAX];
-    if (!session_path(path, sizeof(path), false)) return;
-    FILE *f = fopen(path, "r");
+    FILE *f = session_open_for_reading();
     if (!f) return; // first run
 
     int saved_active = 0;

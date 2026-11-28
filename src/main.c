@@ -33,6 +33,9 @@
 //   F12, toolbar button       toggle the table of contents sidebar (per tab)
 //   Drag the sidebar's edge   resize it (one width for all tabs)
 //   Ctrl+Q                    quit (tabs and positions are saved; see session.c)
+//
+// Only one reader runs: launching it again (e.g. double-clicking a file)
+// opens the files in the running one instead (see single_instance.c).
 
 #define _DEFAULT_SOURCE // realpath, strcasecmp, dirent: POSIX bits hidden by -std=c23
 #include <limits.h>
@@ -51,8 +54,8 @@
 
 // The app's identity on the desktop. APP_ID must match the .desktop file's
 // name (APP_ID.desktop, installed by install.sh).
-constexpr char APP_ID[]   = "document-reader";
-constexpr char APP_NAME[] = "Document Reader";
+constexpr char APP_ID[]   = "kakapo-reader";
+constexpr char APP_NAME[] = "Kakapo Reader";
 
 // Layout size used for reflowable formats (EPUB etc). PDFs ignore this.
 constexpr float REFLOW_PAGE_W = 450.0f;
@@ -928,7 +931,12 @@ static bool tabs_open_path(const char *path) {
     return true;
 }
 
+#include "single_instance.c"
+
 int main(int argc, char **argv) {
+    // Already running? Hand it our files (and focus) and get out of the way.
+    if (single_instance_forward(argc, argv)) return 0;
+
     // SDL2 defaults to X11, which on a Wayland desktop means running under
     // XWayland: no fractional scaling and the wrong cursor theme and size.
     // Prefer native Wayland, falling back to X11. An explicit SDL_VIDEODRIVER
@@ -936,9 +944,11 @@ int main(int argc, char **argv) {
     SDL_SetHint(SDL_HINT_VIDEODRIVER, "wayland,x11");
 
     // How the desktop recognizes our window: GNOME matches this app ID to
-    // APP_ID.desktop (see install.sh) for the dock icon and name.
-    SDL_SetHint("SDL_VIDEO_WAYLAND_WMCLASS", APP_ID);
-    SDL_SetHint("SDL_VIDEO_X11_WMCLASS", APP_ID);
+    // APP_ID.desktop (see install.sh) for the dock icon and name. SDL2 reads
+    // these from the environment only (SDL_SetHint is ignored for them), and
+    // otherwise uses the executable's name, "reader".
+    setenv("SDL_VIDEO_WAYLAND_WMCLASS", APP_ID, 0);
+    setenv("SDL_VIDEO_X11_WMCLASS", APP_ID, 0);
     SDL_SetHint("SDL_APP_NAME", APP_NAME);
 
     if (SDL_Init(SDL_INIT_VIDEO) != 0) {
@@ -946,6 +956,13 @@ int main(int argc, char **argv) {
         return 1;
     }
     printf("video driver: %s\n", SDL_GetCurrentVideoDriver());
+
+    // Become the reader other launches talk to. If another one started at
+    // the same moment and won, forward to it instead.
+    if (!single_instance_listen()) {
+        SDL_Quit();
+        return single_instance_forward(argc, argv) ? 0 : 1;
+    }
     // Text input stays on (SDL2's default). Text events are simply ignored
     // unless a text box or the open dialog has focus. Don't toggle it per
     // box: SDL_StopTextInput drops queued text events, which loses keys
@@ -1230,6 +1247,20 @@ int main(int argc, char **argv) {
             if (!consumed) switch (e.type) {
             case SDL_QUIT: running = false; break;
             default:
+                if (e.type == SINGLE_INSTANCE_EVENT) {
+                    // Files from another launch. Get any open dialog out of
+                    // the way first (with the blank tab it was opened for).
+                    char *msg = e.user.data1;
+                    if (strstr(msg, "open ") && open_dialog.active) {
+                        open_dialog_end(&open_dialog);
+                        if (dialog_for_new_tab) tabs_close(active_tab);
+                        dialog_for_new_tab = false;
+                    }
+                    single_instance_handle(window, msg);
+                    free(msg);
+                    tab_bar.dirty = true;
+                    title_tab = -1;
+                }
                 if (e.type == THEME_EVENT && theme.dark != (e.user.code == 1)) {
                     // Everything drawn ahead of time is in the old colors.
                     theme_set(e.user.code == 1);
@@ -1451,6 +1482,7 @@ int main(int argc, char **argv) {
         } while (SDL_PollEvent(&e));
     }
 
+    single_instance_stop(); // new launches start their own reader from now on
     session_save(win);
 
     // The OS reclaims everything on exit; only drop the docs/contexts so mupdf

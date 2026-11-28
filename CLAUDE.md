@@ -1,4 +1,4 @@
-# document-reader
+# Kakapo Reader
 
 A PDF/EPUB reader in C23, using mupdf (`libmupdf-dev`) to decode and render
 documents and SDL2 (`libsdl2-dev`) for the window and input. Both come from
@@ -16,7 +16,7 @@ the Ubuntu repos.
 a `.desktop` file, default app for PDF/EPUB); `./install.sh uninstall`
 undoes it. APP_ID in `src/main.c` must match the `.desktop` file name.
 
-The session lives in `$XDG_STATE_HOME/document-reader/session` (default
+The session lives in `$XDG_STATE_HOME/kakapo-reader/session` (default
 `~/.local/state/...`). With no session and no file argument, the reader
 starts with a blank tab and the Ctrl+O open dialog.
 
@@ -68,7 +68,10 @@ in the scratchpad (not the repo) that `#include`s `src/main.c` with
 To test the real event loop (tabs, dialogs, session), run `reader_main`
 on the main thread and push `SDL_KEYDOWN`/`SDL_TEXTINPUT` events with
 `SDL_PushEvent` from a second thread. Always set `XDG_STATE_HOME` to a
-scratch folder so tests never overwrite the user's real session file.
+scratch folder so tests never overwrite the user's real session file, and
+`XDG_RUNTIME_DIR` to a short scratch folder (e.g. `build/test-run`; a
+socket path must fit in 108 bytes) so a test reader never hands its files
+to the user's running reader (single instance, see single_instance.c).
 
 The theme follows GNOME's `color-scheme`. Never change that setting from
 a test (it changes the user's desktop). Use `READER_THEME=dark|light`

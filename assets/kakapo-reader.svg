@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <!-- Kakapo Reader: a kākāpō (a round, moss-green, owl-faced parrot)
+       peeking over an open book. -->
+
+  <!-- body -->
+  <ellipse cx="64" cy="66" rx="42" ry="44" fill="#6f9a3e"/>
+  <!-- darker back of the head -->
+  <path d="M26 52 Q30 22 64 20 Q98 22 102 52 Q84 38 64 38 Q44 38 26 52 Z" fill="#5a8333"/>
+  <!-- mottled feathers -->
+  <g fill="none" stroke="#3f6224" stroke-width="2.6" stroke-linecap="round">
+    <path d="M38 34 q5 -3 10 0"/>
+    <path d="M56 27 q5 -3 10 0"/>
+    <path d="M76 31 q5 -3 10 0"/>
+    <path d="M30 50 q5 -3 10 0"/>
+    <path d="M88 48 q5 -3 10 0"/>
+    <path d="M26 72 q5 -3 10 0"/>
+    <path d="M94 70 q5 -3 10 0"/>
+  </g>
+  <g fill="#b9c96a">
+    <circle cx="46" cy="30" r="1.6"/>
+    <circle cx="66" cy="24" r="1.6"/>
+    <circle cx="84" cy="36" r="1.6"/>
+    <circle cx="35" cy="44" r="1.6"/>
+    <circle cx="96" cy="58" r="1.6"/>
+    <circle cx="31" cy="64" r="1.6"/>
+  </g>
+
+  <!-- owl-like facial disc -->
+  <ellipse cx="64" cy="66" rx="30" ry="24" fill="#cfc77e"/>
+  <g fill="none" stroke="#a9a25c" stroke-width="1.6" stroke-linecap="round">
+    <path d="M40 70 q-4 6 -2 12"/>
+    <path d="M88 70 q4 6 2 12"/>
+    <path d="M46 78 q-3 5 -1 9"/>
+    <path d="M82 78 q3 5 1 9"/>
+  </g>
+
+  <!-- eyes -->
+  <circle cx="51" cy="60" r="7" fill="#2a2116"/>
+  <circle cx="77" cy="60" r="7" fill="#2a2116"/>
+  <circle cx="53.5" cy="57.5" r="2.2" fill="#ffffff"/>
+  <circle cx="79.5" cy="57.5" r="2.2" fill="#ffffff"/>
+
+  <!-- beak -->
+  <path d="M58 64 Q64 60 70 64 Q69 76 64 82 Q59 76 58 64 Z" fill="#ece6d2" stroke="#8d866c" stroke-width="1.5" stroke-linejoin="round"/>
+
+  <!-- open book -->
+  <path d="M10 92 Q38 82 64 92 Q90 82 118 92 L118 120 Q90 110 64 120 Q38 110 10 120 Z"
+        fill="#f7f3e8" stroke="#5b4a32" stroke-width="3" stroke-linejoin="round"/>
+  <path d="M64 92 L64 120" stroke="#5b4a32" stroke-width="3"/>
+  <!-- lines of text -->
+  <g fill="none" stroke="#b5aa94" stroke-width="2" stroke-linecap="round">
+    <path d="M20 98 Q36 92 54 98"/>
+    <path d="M20 104 Q36 98 54 104"/>
+    <path d="M20 110 Q36 104 50 110"/>
+    <path d="M74 98 Q92 92 108 98"/>
+    <path d="M74 104 Q92 98 108 104"/>
+    <path d="M78 110 Q92 104 108 110"/>
+  </g>
+
+  <!-- toes gripping the top of the book -->
+  <g fill="#8f8a78">
+    <ellipse cx="44" cy="89" rx="4" ry="3"/>
+    <ellipse cx="51" cy="90" rx="4" ry="3"/>
+    <ellipse cx="77" cy="90" rx="4" ry="3"/>
+    <ellipse cx="84" cy="89" rx="4" ry="3"/>
+  </g>
+</svg>
