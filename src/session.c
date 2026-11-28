@@ -6,12 +6,13 @@
 //
 //   window <width> <height> <maximized 0/1>  size in logical pixels; when
 //                                             maximized, the size to restore to
-//   sidebar <0/1>                              table of contents sidebar open
+//   sidebar_width <logical pixels>             same for all tabs
 //   active <tab index>
 //   mru <tab index> <tab index> ...        most recently used first
-//   tab <zoom %> <page> <y offset in page, pt> <center x, pt> <path>
+//   tab <zoom %> <page> <y offset in page, pt> <center x, pt> sidebar=<0/1> <path>
 //
-// The path is last so it can contain spaces. Positions are stored as page +
+// The path is last so it can contain spaces. sidebar= is optional (older
+// session files don't have it). Positions are stored as page +
 // offset rather than an absolute scroll so they survive small layout changes.
 
 #include <errno.h>
@@ -63,7 +64,7 @@ static int zoom_index_for_percent(int percent) {
 typedef struct {
     int  normal_w, normal_h;
     bool maximized;
-    bool sidebar_open;
+    float sidebar_w; // logical pixels
 } SessionWindow;
 
 static void session_save(SessionWindow win) {
@@ -88,7 +89,7 @@ static void session_save(SessionWindow win) {
 
     fprintf(f, "# document-reader session\n");
     fprintf(f, "window %d %d %d\n", win.normal_w, win.normal_h, win.maximized ? 1 : 0);
-    fprintf(f, "sidebar %d\n", win.sidebar_open ? 1 : 0);
+    fprintf(f, "sidebar_width %d\n", (int)SDL_roundf(win.sidebar_w));
     if (saved > 0 && saved_index[active_tab] >= 0) fprintf(f, "active %d\n", saved_index[active_tab]);
     fprintf(f, "mru");
     for (int k = 0; k < tab_count; k++) {
@@ -99,9 +100,9 @@ static void session_save(SessionWindow win) {
         const Reader *r = &tabs[i];
         if (!r->doc) continue;
         int page = reader_current_page(r);
-        fprintf(f, "tab %d %d %.2f %.2f %s\n",
+        fprintf(f, "tab %d %d %.2f %.2f sidebar=%d %s\n",
                 (int)SDL_roundf(ZOOM_LEVELS[r->zoom] * 100.0f), page,
-                r->scroll_y - r->page_top[page], r->center_x, r->path);
+                r->scroll_y - r->page_top[page], r->center_x, r->sidebar_open ? 1 : 0, r->path);
     }
 
     bool ok = fflush(f) == 0;
@@ -122,14 +123,14 @@ static void session_load_window(SessionWindow *win) {
     if (!f) return;
     char line[PATH_MAX + 256];
     while (fgets(line, sizeof(line), f)) {
-        int w, h, maximized, sidebar;
+        int w, h, maximized, sidebar_w;
         if (sscanf(line, "window %d %d %d", &w, &h, &maximized) == 3) {
             // Guard against a corrupt or hand-edited file making a useless window.
             win->normal_w  = SDL_clamp(w, 200, 16384);
             win->normal_h  = SDL_clamp(h, 200, 16384);
             win->maximized = maximized != 0;
-        } else if (sscanf(line, "sidebar %d", &sidebar) == 1) {
-            win->sidebar_open = sidebar != 0;
+        } else if (sscanf(line, "sidebar_width %d", &sidebar_w) == 1) {
+            win->sidebar_w = SDL_clamp((float)sidebar_w, SIDEBAR_MIN_W_PX, 4096.0f);
         }
     }
     fclose(f);
@@ -171,6 +172,8 @@ static void session_load(void) {
                 continue;
             }
             const char *doc_path = line + 4 + used;
+            int sidebar_open = 0, used2 = 0;
+            if (sscanf(doc_path, "sidebar=%d %n", &sidebar_open, &used2) == 1 && used2 > 0) doc_path += used2;
 
             Reader *r = &tabs[tab_count];
             *r = (Reader){};
@@ -183,6 +186,7 @@ static void session_load(void) {
             page        = SDL_clamp(page, 0, r->page_count - 1);
             r->scroll_y = r->page_top[page] + offset;
             r->center_x = center_x;
+            r->sidebar_open = sidebar_open != 0;
             printf("reopened '%s' (%d pages)\n", r->path, r->page_count);
             new_index[idx] = tab_count++;
         }

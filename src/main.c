@@ -27,7 +27,8 @@
 //   Click page box            type a page number in the toolbar, Enter to go
 //   Ctrl+F, click search box  search (as you type); Enter/Shift+Enter next/previous
 //   Ctrl+G / Ctrl+Shift+G     next/previous search match (also F3 / Shift+F3)
-//   F12, toolbar button       toggle the table of contents sidebar
+//   F12, toolbar button       toggle the table of contents sidebar (per tab)
+//   Drag the sidebar's edge   resize it (one width for all tabs)
 //   Ctrl+Q                    quit (tabs and positions are saved; see session.c)
 
 #define _DEFAULT_SOURCE // realpath, strcasecmp, dirent: POSIX bits hidden by -std=c23
@@ -161,6 +162,7 @@ typedef struct {
     int         *outline_visible; // indices of rows not hidden by a collapsed parent
     int          outline_visible_count;
     float        outline_scroll;  // first visible row (fractional)
+    bool         sidebar_open;    // per document: some want a sidebar, some don't
 } Reader;
 
 // Open `path` into a zeroed Reader. On failure r->error says why; call
@@ -697,7 +699,7 @@ int main(int argc, char **argv) {
     SDL_StartTextInput();
 
     // Window size and maximized state come back from the last session.
-    SessionWindow win = { .normal_w = 800, .normal_h = 1000 };
+    SessionWindow win = { .normal_w = 800, .normal_h = 1000, .sidebar_w = SIDEBAR_W_PX };
     session_load_window(&win);
     SDL_Rect usable;
     if (SDL_GetDisplayUsableBounds(0, &usable) == 0 && usable.w > 0 && usable.h > 0) {
@@ -772,10 +774,11 @@ int main(int argc, char **argv) {
 
     SDL_Cursor *cursor_arrow = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_ARROW);
     SDL_Cursor *cursor_ibeam = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_IBEAM);
+    SDL_Cursor *cursor_resize = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_SIZEWE);
     SDL_Cursor *cursor_shown = nullptr;
     TabBar tab_bar = { .dirty = true };
     Sidebar sidebar = {};
-    bool sidebar_open = win.sidebar_open;
+    bool side_dragging = false; // dragging the sidebar's edge to resize it
     Toolbar toolbar = {};
 
     // What the window title currently shows; -1 forces an update.
@@ -808,11 +811,10 @@ int main(int argc, char **argv) {
         int tab_h  = tab_bar_height(pixel_ratio);
         int bar_h  = tab_h + toolbar_height(pixel_ratio);
         int sb_w   = scrollbar_width(pixel_ratio);
-        int side_w = sidebar_open ? sidebar_width(out_w, pixel_ratio) : 0;
+        int side_w = reader->sidebar_open ? sidebar_width(win.sidebar_w, out_w, pixel_ratio) : 0;
         int view_x = side_w;
         int view_w = SDL_max(1, out_w - sb_w - side_w);
         int view_h = SDL_max(1, out_h - bar_h);
-        win.sidebar_open = sidebar_open;
         ToolbarLayout tl = toolbar_layout(out_w, (float)tab_h, pixel_ratio);
 
         // Scale depends only on zoom and pixel density, not window size. Zoom
@@ -842,7 +844,14 @@ int main(int argc, char **argv) {
         float mx = abs_mx - (float)view_x;
         float my = (float)mouse_y * pixel_ratio - (float)bar_h;
         bool over_scrollbar = mx >= (float)view_w && my >= 0.0f && !open_dialog.active;
-        bool over_sidebar   = abs_mx < (float)side_w && my >= 0.0f;
+        // Resizing the sidebar: its right edge follows the mouse.
+        if (side_dragging) {
+            win.sidebar_w = sidebar_clamp_width((float)mouse_x, window_w);
+        }
+        float edge_grab = SDL_roundf(SIDEBAR_EDGE_GRAB_PX * pixel_ratio);
+        bool over_side_edge = side_w > 0 && my >= 0.0f && SDL_fabsf(abs_mx - (float)side_w) <= edge_grab &&
+                              !open_dialog.active;
+        bool over_sidebar   = abs_mx < (float)side_w && my >= 0.0f && !over_side_edge;
 
         // Scrollbar drag: the thumb follows the mouse, like the selection does.
         ScrollbarGeometry sb = scrollbar_geometry(reader, (float)bar_h, (float)view_h, pixel_ratio);
@@ -864,7 +873,8 @@ int main(int argc, char **argv) {
         }
         bool over_field = reader->doc && !open_dialog.active &&
                           (point_in_frect(abs_mx, abs_my, tl.page_box) || point_in_frect(abs_mx, abs_my, tl.search_box));
-        SDL_Cursor *want = (over_text || over_field || reader->selecting) ? cursor_ibeam : cursor_arrow;
+        SDL_Cursor *want = (over_side_edge || side_dragging) ? cursor_resize
+                         : (over_text || over_field || reader->selecting) ? cursor_ibeam : cursor_arrow;
         if (want && want != cursor_shown) {
             SDL_SetCursor(want);
             cursor_shown = want;
@@ -899,8 +909,8 @@ int main(int argc, char **argv) {
             for (int i = 0; i < tab_count; i++) titles[i] = tab_title(&tabs[i]);
             tab_bar_draw(&tab_bar, renderer, out_w, pixel_ratio, titles, tab_count, active_tab);
         }
-        toolbar_draw(&toolbar, renderer, out_w, tab_h, pixel_ratio, reader, sidebar_open);
-        if (sidebar_open) sidebar_draw(&sidebar, renderer, reader, bar_h, side_w, view_h, pixel_ratio);
+        toolbar_draw(&toolbar, renderer, out_w, tab_h, pixel_ratio, reader, reader->sidebar_open);
+        if (side_w > 0) sidebar_draw(&sidebar, renderer, reader, bar_h, side_w, view_h, pixel_ratio, side_dragging);
         if (open_dialog.active) open_dialog_draw(&open_dialog, renderer, out_w, out_h, pixel_ratio);
         SDL_RenderPresent(renderer);
 
@@ -990,7 +1000,7 @@ int main(int argc, char **argv) {
                 if (by >= (float)tab_h && by < (float)bar_h) {
                     // Toolbar.
                     if (e.button.button != SDL_BUTTON_LEFT) break;
-                    if (point_in_frect(bx, by, tl.sidebar_button)) { sidebar_open = !sidebar_open; break; }
+                    if (point_in_frect(bx, by, tl.sidebar_button)) { reader->sidebar_open = !reader->sidebar_open; break; }
                     if (!reader->doc) break;
                     if (on_page_box && toolbar.focus != TOOLBAR_FIELD_PAGE) {
                         toolbar_begin_page_edit(&toolbar, reader_current_page(reader) + 1);
@@ -1006,6 +1016,11 @@ int main(int argc, char **argv) {
                     if (hit < 0) break;
                     if (e.button.button == SDL_BUTTON_LEFT) tabs_activate(hit);
                     if (e.button.button == SDL_BUTTON_MIDDLE) tabs_close(hit);
+                    break;
+                }
+                if (over_side_edge && e.button.button == SDL_BUTTON_LEFT) {
+                    side_dragging = true;
+                    SDL_CaptureMouse(SDL_TRUE); // keep resizing if the mouse leaves the window
                     break;
                 }
                 if (bx < (float)side_w) {
@@ -1040,6 +1055,10 @@ int main(int argc, char **argv) {
                 }
             } break;
             case SDL_MOUSEBUTTONUP:
+                if (e.button.button == SDL_BUTTON_LEFT && side_dragging) {
+                    side_dragging = false;
+                    SDL_CaptureMouse(SDL_FALSE);
+                }
                 if (e.button.button == SDL_BUTTON_LEFT && sb_dragging) {
                     sb_dragging = false;
                     SDL_CaptureMouse(SDL_FALSE);
@@ -1093,7 +1112,7 @@ int main(int argc, char **argv) {
                 }
                 switch (key) {
                 case SDLK_F3: search_move(reader, (e.key.keysym.mod & KMOD_SHIFT) ? -1 : 1); break;
-                case SDLK_F12: sidebar_open = !sidebar_open; break;
+                case SDLK_F12: reader->sidebar_open = !reader->sidebar_open; break;
                 case SDLK_DOWN: reader->scroll_y += step; break;
                 case SDLK_UP:   reader->scroll_y -= step; break;
                 case SDLK_PAGEDOWN: case SDLK_SPACE: reader->scroll_y += screen; break;
@@ -1111,6 +1130,7 @@ int main(int argc, char **argv) {
                 texture_scale = 0.0f; // the newly active tab has no textures yet
                 if (tabs[active_tab].selecting) { tabs[active_tab].selecting = false; SDL_CaptureMouse(SDL_FALSE); }
                 if (sb_dragging) { sb_dragging = false; SDL_CaptureMouse(SDL_FALSE); }
+                if (side_dragging) { side_dragging = false; SDL_CaptureMouse(SDL_FALSE); }
                 toolbar_end_edit(&toolbar);
             }
         } while (SDL_PollEvent(&e));

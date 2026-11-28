@@ -1,5 +1,9 @@
 // Table of contents sidebar. #included from main.c.
 //
+// Whether it's open is per document (Reader.sidebar_open); its width is
+// one setting for all of them (SessionWindow.sidebar_w, logical pixels),
+// changed by dragging its right edge.
+//
 // The document's outline is flattened into an array in document order
 // (each entry knows its depth, parent and where its subtree ends), which
 // makes the tree easy to walk, show and hit-test. Click a title to jump
@@ -9,7 +13,10 @@
 
 #include <math.h>
 
-constexpr float SIDEBAR_W_PX     = 260.0f; // logical pixels
+constexpr float SIDEBAR_W_PX     = 260.0f; // default width, logical pixels
+constexpr float SIDEBAR_MIN_W_PX = 120.0f;
+constexpr float SIDEBAR_MIN_VIEW_PX = 200.0f; // always leave this much for the document
+constexpr float SIDEBAR_EDGE_GRAB_PX = 4.0f;  // how close to the edge counts as grabbing it
 constexpr float SIDEBAR_ROW_PX   = 24.0f;
 constexpr float SIDEBAR_INDENT   = 14.0f;
 constexpr float SIDEBAR_FONT_PX  = 13.0f;
@@ -21,9 +28,16 @@ typedef struct {
     char drawn[256];
 } Sidebar;
 
-static int sidebar_width(int out_w, float pr) {
-    // Never more than half the window.
-    return (int)SDL_min(SDL_roundf(SIDEBAR_W_PX * pr), (float)out_w / 2.0f);
+// Limit a width (logical pixels) to what fits next to the document in a
+// window `window_w` logical pixels wide.
+static float sidebar_clamp_width(float w, int window_w) {
+    float max_w = SDL_max(SIDEBAR_MIN_W_PX, (float)window_w - SIDEBAR_MIN_VIEW_PX);
+    return SDL_clamp(w, SIDEBAR_MIN_W_PX, max_w);
+}
+
+// The sidebar's width in output pixels, for a saved width in logical pixels.
+static int sidebar_width(float width, int out_w, float pr) {
+    return (int)SDL_roundf(sidebar_clamp_width(width, (int)((float)out_w / pr)) * pr);
 }
 
 static void outline_append(Reader *r, fz_outline *o, int depth, int parent, int *cap) {
@@ -162,7 +176,7 @@ static void pixmap_fill_triangle(fz_pixmap *pix, float cx, float cy, float size,
     }
 }
 
-static void sidebar_render(Sidebar *sb, SDL_Renderer *renderer, Reader *r, int w, int h, float pr, int current) {
+static void sidebar_render(Sidebar *sb, SDL_Renderer *renderer, Reader *r, int w, int h, float pr, int current, bool dragging) {
     fz_context *ctx = ui.ctx;
     float size   = SIDEBAR_FONT_PX * pr;
     float row_h  = SDL_roundf(SIDEBAR_ROW_PX * pr);
@@ -177,7 +191,9 @@ static void sidebar_render(Sidebar *sb, SDL_Renderer *renderer, Reader *r, int w
     fz_try(ctx) {
         pix = fz_new_pixmap(ctx, fz_device_rgb(ctx), w, h, nullptr, 0);
         pixmap_fill_rect(pix, 0, 0, w, h, UI_COLOR_BG);
-        pixmap_fill_rect(pix, w - line, 0, line, h, UI_COLOR_BORDER); // divider
+        // Divider; highlighted while being dragged.
+        pixmap_fill_rect(pix, w - (dragging ? 2 * line : line), 0, dragging ? 2 * line : line, h,
+                         dragging ? UI_COLOR_DIR : UI_COLOR_BORDER);
 
         int first = (int)SDL_floorf(r->outline_scroll);
         float y0 = -(r->outline_scroll - (float)first) * row_h;
@@ -223,7 +239,7 @@ static void sidebar_render(Sidebar *sb, SDL_Renderer *renderer, Reader *r, int w
 }
 
 // Draw the sidebar for reader r at (0, y), w x h output pixels.
-static void sidebar_draw(Sidebar *sb, SDL_Renderer *renderer, Reader *r, int y, int w, int h, float pr) {
+static void sidebar_draw(Sidebar *sb, SDL_Renderer *renderer, Reader *r, int y, int w, int h, float pr, bool dragging) {
     if (w < 1 || h < 1) return;
     outline_load(r);
     sidebar_clamp_scroll(r, (float)h, pr);
@@ -234,10 +250,10 @@ static void sidebar_draw(Sidebar *sb, SDL_Renderer *renderer, Reader *r, int y, 
     unsigned sig = 2166136261u;
     for (int k = 0; k < r->outline_visible_count; k++) sig = (sig ^ (unsigned)r->outline_visible[k]) * 16777619u;
     char key[sizeof(sb->drawn)];
-    snprintf(key, sizeof(key), "%p %d %d %.3f %.3f %d %d %u", (void *)r->doc, w, h, pr, r->outline_scroll,
-             current, r->outline_visible_count, sig);
+    snprintf(key, sizeof(key), "%p %d %d %.3f %.3f %d %d %u %d", (void *)r->doc, w, h, pr, r->outline_scroll,
+             current, r->outline_visible_count, sig, dragging);
     if (strcmp(key, sb->drawn) != 0 || !sb->texture) {
-        sidebar_render(sb, renderer, r, w, h, pr, current);
+        sidebar_render(sb, renderer, r, w, h, pr, current, dragging);
         memcpy(sb->drawn, key, sizeof(key));
     }
     if (!sb->texture) return;
