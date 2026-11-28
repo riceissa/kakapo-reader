@@ -1,0 +1,51 @@
+# document-reader
+
+A PDF/EPUB reader in C23, using mupdf (`libmupdf-dev`) to decode and render
+documents and SDL2 (`libsdl2-dev`) for the window and input. Both come from
+the Ubuntu repos.
+
+## Build and run
+
+```sh
+./build.sh                          # produces build/reader
+./build/reader                      # opens digital-minimalism.pdf
+./build/reader how-to-wake-up.epub
+```
+
+The two sample documents are local test files only. Never commit them.
+
+## Style: "handmade"
+
+In the spirit of Casey Muratori / Jonathan Blow / Tsoding:
+
+- Plain C, one translation unit (`src/main.c`; extra files get `#include`d,
+  not compiled separately). No build system beyond `build.sh` calling `cc`.
+- Few dependencies: mupdf, SDL2, libc. Don't add libraries without asking.
+- Plain structs and functions. No object-oriented layering, no abstraction
+  without a second user for it. Write straightforward code first and
+  restructure once the shape is clear.
+- Don't bother freeing memory at exit; the OS reclaims it.
+
+## C23 conventions
+
+From https://abner.page/post/c23-conventions-1/ (part 1 of 3; parts 2 and
+3 may add more):
+
+- `bool`/`true`/`false`/`nullptr` are keywords: no `<stdbool.h>`, no `NULL`.
+- `constexpr` instead of `#define` for constants.
+- Zero-init with `= {}`, never `{0}`. Only `{}` clears a whole union.
+  In unions you control, put the largest member first.
+- `[[nodiscard]]` on functions whose result must be checked. To
+  deliberately ignore one, write `[[maybe_unused]] auto _ = f();` (no
+  `UNUSED()` macro, no `#define _`).
+- Enums get an explicit underlying type: `enum foo : int { ... }`.
+
+## Testing
+
+Changes need checking without a visible window. Write a throwaway harness
+in the scratchpad (not the repo) that `#include`s `src/main.c` with
+`#define main reader_main` and drives it with:
+
+- `SDL_VIDEODRIVER=offscreen`
+- `SDL_CreateSoftwareRenderer` on an `SDL_Surface`
+- `fz_save_pixmap_as_png` to save screenshots you can inspect.

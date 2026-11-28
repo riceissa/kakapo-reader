@@ -17,12 +17,7 @@
 #include <SDL2/SDL.h>
 #include <mupdf/fitz.h>
 
-// C23 conventions (see https://abner.page/post/c23-conventions-1/):
-//   - bool/true/false/nullptr are keywords; no <stdbool.h>, no NULL.
-//   - constexpr instead of #define for constants.
-//   - `= {}` for zero-init (clears unions fully, unlike `{0}`).
-//   - [[nodiscard]] on anything whose result must be checked.
-//   - enums get an explicit underlying type: `enum foo : int { ... }`.
+// Coding conventions (C23, handmade style) live in CLAUDE.md.
 
 constexpr char DEFAULT_DOC_PATH[] = "digital-minimalism.pdf";
 
