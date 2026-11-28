@@ -322,10 +322,10 @@ static void open_dialog_render(OpenDialog *d, SDL_Renderer *renderer, int w, int
 
         // Frame, background, input box.
         int border = SDL_max(1, (int)pr);
-        pixmap_fill_rect(pix, 0, 0, w, h, UI_COLOR_BORDER);
-        pixmap_fill_rect(pix, border, border, w - 2 * border, h - 2 * border, UI_COLOR_BG);
+        pixmap_fill_rect(pix, 0, 0, w, h, theme.border);
+        pixmap_fill_rect(pix, border, border, w - 2 * border, h - 2 * border, theme.panel);
         float input_x = pad, input_y = pad, input_w = (float)w - 2 * pad;
-        pixmap_fill_rect(pix, (int)input_x, (int)input_y, (int)input_w, (int)row_h, UI_COLOR_BG_DARK);
+        pixmap_fill_rect(pix, (int)input_x, (int)input_y, (int)input_w, (int)row_h, theme.field);
 
         // Scroll the input sideways if the caret would be past the right edge.
         float text_x0 = input_x + pad * 0.6f;
@@ -333,42 +333,42 @@ static void open_dialog_render(OpenDialog *d, SDL_Renderer *renderer, int w, int
         float caret_w = ui_text_width(d->input, d->caret, size);
         float shift   = caret_w > avail ? caret_w - avail : 0.0f;
         float caret_x = text_x0 + caret_w - shift;
-        pixmap_fill_rect(pix, (int)caret_x, (int)(input_y + row_h * 0.2f), SDL_max(1, (int)pr), (int)(row_h * 0.6f), UI_COLOR_TEXT);
+        pixmap_fill_rect(pix, (int)caret_x, (int)(input_y + row_h * 0.2f), SDL_max(1, (int)pr), (int)(row_h * 0.6f), theme.text);
 
         // Selected-row highlight.
         float list_y = input_y + row_h + pad * 0.5f;
         int sel_row = d->selected - d->list_scroll;
         if (d->match_count > 0 && sel_row >= 0 && sel_row < OPEN_VISIBLE_ROWS) {
-            pixmap_fill_rect(pix, (int)pad, (int)(list_y + sel_row * row_h), (int)input_w, (int)row_h, UI_COLOR_SELECTED);
+            pixmap_fill_rect(pix, (int)pad, (int)(list_y + sel_row * row_h), (int)input_w, (int)row_h, theme.selected);
         }
 
         dev = fz_new_draw_device(ctx, fz_identity, pix);
 
         // Input: valid part normal, the rest red.
-        float x = ui_draw_text(dev, d->input, d->valid_len, text_x0 - shift, input_y + text_dy, size, UI_COLOR_TEXT);
-        ui_draw_text(dev, d->input + d->valid_len, d->input_len - d->valid_len, x, input_y + text_dy, size, UI_COLOR_INVALID);
+        float x = ui_draw_text(dev, d->input, d->valid_len, text_x0 - shift, input_y + text_dy, size, theme.text);
+        ui_draw_text(dev, d->input + d->valid_len, d->input_len - d->valid_len, x, input_y + text_dy, size, theme.invalid);
 
         // Matches.
         float y = list_y;
         for (int row = 0; row < OPEN_VISIBLE_ROWS && d->list_scroll + row < d->match_count; row++) {
             const DirEntry *e = &d->entries[d->matches[d->list_scroll + row]];
-            float nx = ui_draw_text(dev, e->name, -1, pad * 1.6f, y + text_dy, size, e->is_dir ? UI_COLOR_DIR : UI_COLOR_TEXT);
-            if (e->is_dir) ui_draw_text(dev, "/", 1, nx, y + text_dy, size, UI_COLOR_DIR);
+            float nx = ui_draw_text(dev, e->name, -1, pad * 1.6f, y + text_dy, size, e->is_dir ? theme.accent : theme.text);
+            if (e->is_dir) ui_draw_text(dev, "/", 1, nx, y + text_dy, size, theme.accent);
             y += row_h;
         }
         if (d->match_count == 0 && d->valid_len == d->input_len) {
-            ui_draw_text(dev, "no documents here", -1, pad * 1.6f, y + text_dy, size, UI_COLOR_DIM);
+            ui_draw_text(dev, "no documents here", -1, pad * 1.6f, y + text_dy, size, theme.dim);
             y += row_h;
         }
 
         // Footer: position in the list, or an error.
         y = (float)h - pad - row_h;
         if (d->error[0]) {
-            ui_draw_text(dev, d->error, -1, pad * 1.6f, y + text_dy, size, UI_COLOR_INVALID);
+            ui_draw_text(dev, d->error, -1, pad * 1.6f, y + text_dy, size, theme.invalid);
         } else if (d->match_count > OPEN_VISIBLE_ROWS) {
             char info[64];
             snprintf(info, sizeof(info), "%d of %d", d->selected + 1, d->match_count);
-            ui_draw_text(dev, info, -1, pad * 1.6f, y + text_dy, size, UI_COLOR_DIM);
+            ui_draw_text(dev, info, -1, pad * 1.6f, y + text_dy, size, theme.dim);
         }
 
         fz_close_device(ctx, dev);
@@ -388,7 +388,7 @@ static void open_dialog_render(OpenDialog *d, SDL_Renderer *renderer, int w, int
 static void open_dialog_draw(OpenDialog *d, SDL_Renderer *renderer, int out_w, int out_h, float pr) {
     // Dim the document behind the panel.
     SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
-    SDL_SetRenderDrawColor(renderer, 0, 0, 0, 120);
+    SDL_SetRenderDrawColor(renderer, 0, 0, 0, theme.dark ? 120 : 70);
     SDL_RenderFillRect(renderer, nullptr);
     SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_NONE);
 

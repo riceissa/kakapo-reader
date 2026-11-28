@@ -46,13 +46,12 @@ static void scrollbar_drag_to(Reader *r, ScrollbarGeometry g, float thumb_y) {
 static void scrollbar_draw(SDL_Renderer *renderer, ScrollbarGeometry g, float x, float w, float pr,
                            bool hover, bool dragging) {
     SDL_FRect track = { x, g.track_y, w, g.track_h };
-    SDL_SetRenderDrawColor(renderer, 30, 30, 30, 255);
+    set_draw_color(renderer, theme.scroll_track);
     SDL_RenderFillRectF(renderer, &track);
     if (!g.scrollable) return;
 
     float inset = SDL_roundf(SCROLLBAR_INSET_PX * pr);
     SDL_FRect thumb = { x + inset, g.thumb_y + inset, w - 2.0f * inset, g.thumb_h - 2.0f * inset };
-    Uint8 shade = dragging ? 170 : hover ? 135 : 95;
-    SDL_SetRenderDrawColor(renderer, shade, shade, shade, 255);
+    set_draw_color(renderer, dragging ? theme.scroll_drag : hover ? theme.scroll_hover : theme.scroll_thumb);
     SDL_RenderFillRectF(renderer, &thumb);
 }

@@ -40,16 +40,16 @@ static void tab_bar_render(TabBar *bar, SDL_Renderer *renderer, int w, int h, fl
     fz_var(dev);
     fz_try(ctx) {
         pix = fz_new_pixmap(ctx, fz_device_rgb(ctx), w, h, nullptr, 0);
-        pixmap_fill_rect(pix, 0, 0, w, h, UI_COLOR_BG_DARK);
-        pixmap_fill_rect(pix, 0, h - line, w, line, UI_COLOR_BORDER); // bottom edge
+        pixmap_fill_rect(pix, 0, 0, w, h, theme.panel_dark);
+        pixmap_fill_rect(pix, 0, h - line, w, line, theme.border); // bottom edge
         for (int i = 0; i < count; i++) {
             int x = (int)(i * tab_w);
             if (i == active) {
                 // The active tab sits "on top of" the bottom edge.
-                pixmap_fill_rect(pix, x, 0, (int)tab_w, h, UI_COLOR_BG);
-                pixmap_fill_rect(pix, x, 0, (int)tab_w, 2 * line, UI_COLOR_DIR);
+                pixmap_fill_rect(pix, x, 0, (int)tab_w, h, theme.panel);
+                pixmap_fill_rect(pix, x, 0, (int)tab_w, 2 * line, theme.accent);
             }
-            pixmap_fill_rect(pix, x + (int)tab_w - line, (int)(h * 0.2f), line, (int)(h * 0.6f), UI_COLOR_BORDER);
+            pixmap_fill_rect(pix, x + (int)tab_w - line, (int)(h * 0.2f), line, (int)(h * 0.6f), theme.border);
         }
 
         dev = fz_new_draw_device(ctx, fz_identity, pix);
@@ -57,7 +57,7 @@ static void tab_bar_render(TabBar *bar, SDL_Renderer *renderer, int w, int h, fl
             char label[PATH_MAX];
             ui_ellipsize(label, sizeof(label), titles[i], tab_w - 2.0f * pad, size);
             ui_draw_text(dev, label, -1, i * tab_w + pad, (float)h * 0.5f + size * 0.35f, size,
-                         i == active ? UI_COLOR_TEXT : UI_COLOR_DIM);
+                         i == active ? theme.text : theme.dim);
         }
         fz_close_device(ctx, dev);
         ui_upload(renderer, pix, &bar->texture, &bar->tex_w, &bar->tex_h);

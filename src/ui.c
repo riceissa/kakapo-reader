@@ -12,14 +12,11 @@ typedef struct {
 
 static Ui ui;
 
-constexpr uint32_t UI_COLOR_BG        = 0x2B2B2B;
-constexpr uint32_t UI_COLOR_BG_DARK   = 0x1E1E1E;
-constexpr uint32_t UI_COLOR_BORDER    = 0x5A5A5A;
-constexpr uint32_t UI_COLOR_TEXT      = 0xE6E6E6;
-constexpr uint32_t UI_COLOR_INVALID   = 0xFF5555;
-constexpr uint32_t UI_COLOR_DIR       = 0x8AB4F8;
-constexpr uint32_t UI_COLOR_DIM       = 0x8A8A8A;
-constexpr uint32_t UI_COLOR_SELECTED  = 0x2F4F7F;
+// Colors come from the current theme (theme.c).
+
+static void set_draw_color(SDL_Renderer *renderer, uint32_t rgb) {
+    SDL_SetRenderDrawColor(renderer, (rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF, 255);
+}
 
 static void ui_init(void) {
     if (ui.ctx) return;

@@ -65,3 +65,7 @@ To test the real event loop (tabs, dialogs, session), run `reader_main`
 on the main thread and push `SDL_KEYDOWN`/`SDL_TEXTINPUT` events with
 `SDL_PushEvent` from a second thread. Always set `XDG_STATE_HOME` to a
 scratch folder so tests never overwrite the user's real session file.
+
+The theme follows GNOME's `color-scheme`. Never change that setting from
+a test (it changes the user's desktop). Use `READER_THEME=dark|light`
+to force a theme, or push a `THEME_EVENT` to test live switching.

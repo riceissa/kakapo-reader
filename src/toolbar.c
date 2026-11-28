@@ -201,17 +201,17 @@ static bool toolbar_handle_event(Toolbar *t, Reader *r, const SDL_Event *e) {
 
 // A text field: border (blue when focused), dark inside.
 static void draw_field_frame(fz_pixmap *pix, SDL_FRect box, bool focused, int line) {
-    pixmap_fill_rect(pix, (int)box.x, (int)box.y, (int)box.w, (int)box.h, focused ? UI_COLOR_DIR : UI_COLOR_BORDER);
-    pixmap_fill_rect(pix, (int)box.x + line, (int)box.y + line, (int)box.w - 2 * line, (int)box.h - 2 * line, UI_COLOR_BG_DARK);
+    pixmap_fill_rect(pix, (int)box.x, (int)box.y, (int)box.w, (int)box.h, focused ? theme.accent : theme.border);
+    pixmap_fill_rect(pix, (int)box.x + line, (int)box.y + line, (int)box.w - 2 * line, (int)box.h - 2 * line, theme.field);
 }
 
 // Sidebar icon: a page outline with a left pane, filled in when open.
 static void draw_sidebar_icon(fz_pixmap *pix, SDL_FRect b, bool open, float pr, int line) {
-    if (open) pixmap_fill_rect(pix, (int)b.x, (int)b.y, (int)b.w, (int)b.h, UI_COLOR_SELECTED);
+    if (open) pixmap_fill_rect(pix, (int)b.x, (int)b.y, (int)b.w, (int)b.h, theme.selected);
     float iw = SDL_roundf(16.0f * pr), ih = SDL_roundf(12.0f * pr);
     int x = (int)(b.x + (b.w - iw) / 2.0f), y = (int)(b.y + (b.h - ih) / 2.0f);
     int w = (int)iw, h = (int)ih, pane = (int)SDL_roundf(iw * 0.35f);
-    uint32_t c = UI_COLOR_TEXT;
+    uint32_t c = theme.text;
     pixmap_fill_rect(pix, x, y, w, line, c);
     pixmap_fill_rect(pix, x, y + h - line, w, line, c);
     pixmap_fill_rect(pix, x, y, line, h, c);
@@ -250,7 +250,7 @@ static void toolbar_render(Toolbar *t, SDL_Renderer *renderer, int w, int h, flo
 
     // Match count, right-aligned against the left of the search box.
     char status[64] = "";
-    uint32_t status_color = UI_COLOR_DIM;
+    uint32_t status_color = theme.dim;
     if (has_doc && s->query[0] && s->visible) {
         bool scanning = s->scanned < r->page_count;
         bool have_current = s->current >= 0 && s->current < s->hit_count;
@@ -258,7 +258,7 @@ static void toolbar_render(Toolbar *t, SDL_Renderer *renderer, int w, int h, flo
             snprintf(status, sizeof(status), "Searching… %d%%", s->scanned * 100 / r->page_count);
         } else if (s->hit_count == 0) {
             snprintf(status, sizeof(status), "No matches");
-            status_color = UI_COLOR_INVALID;
+            status_color = theme.invalid;
         } else if (have_current) {
             snprintf(status, sizeof(status), "%d of %d%s", s->current + 1, s->hit_count, scanning ? "+…" : "");
         } else {
@@ -272,41 +272,41 @@ static void toolbar_render(Toolbar *t, SDL_Renderer *renderer, int w, int h, flo
     fz_var(dev);
     fz_try(ctx) {
         pix = fz_new_pixmap(ctx, fz_device_rgb(ctx), w, h, nullptr, 0);
-        pixmap_fill_rect(pix, 0, 0, w, h, UI_COLOR_BG);
-        pixmap_fill_rect(pix, 0, h - line, w, line, UI_COLOR_BORDER);
+        pixmap_fill_rect(pix, 0, 0, w, h, theme.panel);
+        pixmap_fill_rect(pix, 0, h - line, w, line, theme.border);
         draw_sidebar_icon(pix, l.sidebar_button, sidebar_open, pr, line);
 
         if (has_doc) {
             bool page_focus = t->focus == TOOLBAR_FIELD_PAGE;
             draw_field_frame(pix, l.page_box, page_focus, line);
             if (page_focus && t->replace_on_type && number[0]) {
-                pixmap_fill_rect(pix, (int)number_x - line, (int)sel_y, (int)number_w + 2 * line, (int)sel_h, UI_COLOR_SELECTED);
+                pixmap_fill_rect(pix, (int)number_x - line, (int)sel_y, (int)number_w + 2 * line, (int)sel_h, theme.selected);
             }
             if (page_focus && !t->replace_on_type) {
-                pixmap_fill_rect(pix, (int)(number_x + number_w) + line, (int)sel_y, line, (int)sel_h, UI_COLOR_TEXT);
+                pixmap_fill_rect(pix, (int)(number_x + number_w) + line, (int)sel_y, line, (int)sel_h, theme.text);
             }
 
             bool search_focus = t->focus == TOOLBAR_FIELD_SEARCH;
             draw_field_frame(pix, l.search_box, search_focus, line);
             if (search_focus && t->replace_on_type && query[0]) {
-                pixmap_fill_rect(pix, (int)query_x - line, (int)sel_y, (int)query_w + 2 * line, (int)sel_h, UI_COLOR_SELECTED);
+                pixmap_fill_rect(pix, (int)query_x - line, (int)sel_y, (int)query_w + 2 * line, (int)sel_h, theme.selected);
             }
             if (search_focus && !t->replace_on_type) {
-                pixmap_fill_rect(pix, (int)(query_x + query_w) + line, (int)sel_y, line, (int)sel_h, UI_COLOR_TEXT);
+                pixmap_fill_rect(pix, (int)(query_x + query_w) + line, (int)sel_y, line, (int)sel_h, theme.text);
             }
         }
 
         dev = fz_new_draw_device(ctx, fz_identity, pix);
         if (has_doc) {
-            ui_draw_text(dev, number, -1, number_x, baseline, size, UI_COLOR_TEXT);
+            ui_draw_text(dev, number, -1, number_x, baseline, size, theme.text);
             char of[32];
             snprintf(of, sizeof(of), "/ %d", r->page_count);
-            ui_draw_text(dev, of, -1, l.page_box.x + l.page_box.w + SDL_roundf(8.0f * pr), baseline, size, UI_COLOR_DIM);
+            ui_draw_text(dev, of, -1, l.page_box.x + l.page_box.w + SDL_roundf(8.0f * pr), baseline, size, theme.dim);
 
             if (query[0]) {
-                ui_draw_text(dev, query, -1, query_x, baseline, size, UI_COLOR_TEXT);
+                ui_draw_text(dev, query, -1, query_x, baseline, size, theme.text);
             } else if (t->focus != TOOLBAR_FIELD_SEARCH) {
-                ui_draw_text(dev, "Search", -1, query_x, baseline, size, UI_COLOR_DIM);
+                ui_draw_text(dev, "Search", -1, query_x, baseline, size, theme.dim);
             }
             if (status[0]) {
                 float status_w = ui_text_width(status, -1, size);

@@ -190,10 +190,10 @@ static void sidebar_render(Sidebar *sb, SDL_Renderer *renderer, Reader *r, int w
     fz_var(dev);
     fz_try(ctx) {
         pix = fz_new_pixmap(ctx, fz_device_rgb(ctx), w, h, nullptr, 0);
-        pixmap_fill_rect(pix, 0, 0, w, h, UI_COLOR_BG);
+        pixmap_fill_rect(pix, 0, 0, w, h, theme.panel);
         // Divider; highlighted while being dragged.
         pixmap_fill_rect(pix, w - (dragging ? 2 * line : line), 0, dragging ? 2 * line : line, h,
-                         dragging ? UI_COLOR_DIR : UI_COLOR_BORDER);
+                         dragging ? theme.accent : theme.border);
 
         int first = (int)SDL_floorf(r->outline_scroll);
         float y0 = -(r->outline_scroll - (float)first) * row_h;
@@ -203,10 +203,10 @@ static void sidebar_render(Sidebar *sb, SDL_Renderer *renderer, Reader *r, int w
             int i = r->outline_visible[first + k];
             const OutlineItem *it = &r->outline[i];
             float y = y0 + k * row_h;
-            if (i == current) pixmap_fill_rect(pix, 0, (int)y, w - line, (int)row_h, UI_COLOR_SELECTED);
+            if (i == current) pixmap_fill_rect(pix, 0, (int)y, w - line, (int)row_h, theme.selected);
             if (it->end > i + 1) {
                 float tri = SDL_roundf(7.0f * pr);
-                pixmap_fill_triangle(pix, pad + it->depth * indent + indent / 2.0f, y + row_h / 2.0f, tri, it->open, UI_COLOR_DIM);
+                pixmap_fill_triangle(pix, pad + it->depth * indent + indent / 2.0f, y + row_h / 2.0f, tri, it->open, theme.dim);
             }
         }
 
@@ -214,7 +214,7 @@ static void sidebar_render(Sidebar *sb, SDL_Renderer *renderer, Reader *r, int w
         if (!r->doc) {
             // Blank tab: nothing to show.
         } else if (r->outline_count == 0) {
-            ui_draw_text(dev, "No table of contents", -1, pad * 2.0f, row_h * 0.5f + size * 0.35f + pad, size, UI_COLOR_DIM);
+            ui_draw_text(dev, "No table of contents", -1, pad * 2.0f, row_h * 0.5f + size * 0.35f + pad, size, theme.dim);
         }
         for (int k = 0; k < rows && first + k < r->outline_visible_count; k++) {
             int i = r->outline_visible[first + k];
@@ -222,7 +222,7 @@ static void sidebar_render(Sidebar *sb, SDL_Renderer *renderer, Reader *r, int w
             float x = pad + (it->depth + 1) * indent + SDL_roundf(2.0f * pr);
             char label[512];
             ui_ellipsize(label, sizeof(label), it->title, (float)w - x - pad, size);
-            uint32_t color = it->page < 0 ? UI_COLOR_DIM : UI_COLOR_TEXT;
+            uint32_t color = it->page < 0 ? theme.dim : theme.text;
             ui_draw_text(dev, label, -1, x, y0 + k * row_h + row_h * 0.5f + size * 0.35f, size, color);
         }
         fz_close_device(ctx, dev);

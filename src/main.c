@@ -44,6 +44,8 @@
 
 // Coding conventions (C23, handmade style) live in CLAUDE.md.
 
+#include "theme.c" // early: page rendering recolors for the dark theme
+
 // Layout size used for reflowable formats (EPUB etc). PDFs ignore this.
 constexpr float REFLOW_PAGE_W = 450.0f;
 constexpr float REFLOW_PAGE_H = 600.0f;
@@ -339,6 +341,7 @@ static PageTexture *reader_get_page_texture(Reader *r, SDL_Renderer *renderer, i
         page = fz_load_page(ctx, r->doc, index);
         fz_matrix ctm = fz_scale(r->scale, r->scale);
         pix = fz_new_pixmap_from_page(ctx, page, ctm, fz_device_rgb(ctx), 0);
+        theme_recolor_pixmap(pix);
 
         int w = fz_pixmap_width(ctx, pix);
         int h = fz_pixmap_height(ctx, pix);
@@ -697,6 +700,7 @@ int main(int argc, char **argv) {
     // box: SDL_StopTextInput drops queued text events, which loses keys
     // typed quickly after e.g. Ctrl+G.
     SDL_StartTextInput();
+    theme_init(); // light/dark from GNOME, and follow changes
 
     // Window size and maximized state come back from the last session.
     SessionWindow win = { .normal_w = 800, .normal_h = 1000, .sidebar_w = SIDEBAR_W_PX };
@@ -895,7 +899,7 @@ int main(int argc, char **argv) {
             SDL_SetWindowTitle(window, title);
         }
 
-        SDL_SetRenderDrawColor(renderer, 40, 40, 40, 255);
+        set_draw_color(renderer, theme.window_bg);
         SDL_RenderClear(renderer);
         if (reader->doc) {
             SDL_Rect view = { view_x, bar_h, view_w, view_h };
@@ -966,6 +970,17 @@ int main(int argc, char **argv) {
             }
             if (!consumed) switch (e.type) {
             case SDL_QUIT: running = false; break;
+            default:
+                if (e.type == THEME_EVENT && theme.dark != (e.user.code == 1)) {
+                    // Everything drawn ahead of time is in the old colors.
+                    theme_set(e.user.code == 1);
+                    for (int i = 0; i < tab_count; i++) reader_invalidate_cache(&tabs[i]);
+                    tab_bar.dirty = true;
+                    toolbar.drawn[0] = 0;
+                    sidebar.drawn[0] = 0;
+                    open_dialog.dirty = true;
+                }
+                break;
             case SDL_MOUSEWHEEL: {
                 if (!reader->doc) break;
                 if (over_sidebar) {
