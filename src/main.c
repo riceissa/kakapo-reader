@@ -16,11 +16,15 @@
 //   Left/Right                previous/next page (snaps to the top of it)
 //   PageUp/PageDown, Space    scroll by a screenful
 //   Home/End                  start/end of document
+//   Ctrl+O                    open another file (see open_dialog.c)
 //   Esc, q                    quit
 
+#define _DEFAULT_SOURCE // realpath, strcasecmp, dirent: POSIX bits hidden by -std=c23
+#include <limits.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include <SDL2/SDL.h>
 #include <mupdf/fitz.h>
@@ -70,6 +74,8 @@ typedef struct {
     fz_context  *ctx;
     fz_document *doc;
     int page_count;
+    char path[PATH_MAX];
+    char error[512]; // why reader_open failed
 
     // Layout, in document points (1/72 inch), computed once on open.
     fz_rect *page_bounds; // [page_count]
@@ -101,10 +107,13 @@ typedef struct {
     TextPos sel_head;
 } Reader;
 
+// Open `path` into a zeroed Reader. On failure r->error says why; call
+// reader_close to free whatever was allocated.
 [[nodiscard]] static bool reader_open(Reader *r, const char *path) {
+    snprintf(r->path, sizeof(r->path), "%s", path);
     r->ctx = fz_new_context(nullptr, nullptr, FZ_STORE_DEFAULT);
     if (!r->ctx) {
-        fprintf(stderr, "error: could not create mupdf context\n");
+        snprintf(r->error, sizeof(r->error), "could not create mupdf context");
         return false;
     }
     fz_context *ctx = r->ctx;
@@ -119,12 +128,13 @@ typedef struct {
         r->page_count = fz_count_pages(ctx, r->doc);
     }
     fz_catch(ctx) {
-        fprintf(stderr, "error: could not open '%s': %s\n", path, fz_caught_message(ctx));
+        snprintf(r->error, sizeof(r->error), "%s", fz_caught_message(ctx));
         ok = false;
+        fz_ignore_error(ctx); // reported above; tells mupdf it's handled
     }
     if (!ok) return false;
     if (r->page_count <= 0) {
-        fprintf(stderr, "error: '%s' has no pages\n", path);
+        snprintf(r->error, sizeof(r->error), "document has no pages");
         return false;
     }
 
@@ -148,6 +158,7 @@ typedef struct {
         }
         fz_catch(ctx) {
             fprintf(stderr, "warning: could not measure page %d: %s\n", i + 1, fz_caught_message(ctx));
+            fz_ignore_error(ctx); // reported above; tells mupdf it's handled
         }
 
         r->page_bounds[i] = b;
@@ -281,6 +292,7 @@ static PageTexture *reader_get_page_texture(Reader *r, SDL_Renderer *renderer, i
     fz_catch(ctx) {
         fprintf(stderr, "error: could not render page %d: %s\n", index + 1, fz_caught_message(ctx));
         ok = false;
+        fz_ignore_error(ctx); // reported above; tells mupdf it's handled
     }
     return ok ? slot : nullptr;
 }
@@ -326,6 +338,7 @@ static fz_stext_page *reader_get_stext(Reader *r, int i) {
     }
     fz_catch(ctx) {
         fprintf(stderr, "error: could not extract text from page %d: %s\n", i + 1, fz_caught_message(ctx));
+        fz_ignore_error(ctx); // reported above; tells mupdf it's handled
     }
     return r->stext[i];
 }
@@ -424,6 +437,7 @@ static void reader_copy_selection(Reader *r) {
     }
     fz_catch(ctx) {
         fprintf(stderr, "error: could not copy selection: %s\n", fz_caught_message(ctx));
+        fz_ignore_error(ctx); // reported above; tells mupdf it's handled
     }
 }
 
@@ -450,12 +464,51 @@ static void reader_draw(Reader *r, SDL_Renderer *renderer, int out_w, int out_h)
     }
 }
 
+// Free everything reader_open allocated (also after a failed open).
+static void reader_close(Reader *r) {
+    reader_invalidate_cache(r);
+    if (r->ctx) {
+        if (r->stext) {
+            for (int i = 0; i < r->page_count; i++) fz_drop_stext_page(r->ctx, r->stext[i]);
+        }
+        fz_drop_document(r->ctx, r->doc);
+        fz_drop_context(r->ctx);
+    }
+    free(r->page_bounds);
+    free(r->page_top);
+    free(r->stext);
+    *r = (Reader){};
+}
+
+// Replace the open document with `path`, keeping the view settings. If the
+// new file can't be opened, the current one stays and `err` says why.
+[[nodiscard]] static bool reader_replace(Reader *r, const char *path, char *err, size_t err_size) {
+    Reader fresh = {};
+    if (!reader_open(&fresh, path)) {
+        snprintf(err, err_size, "could not open: %s", fresh.error);
+        reader_close(&fresh);
+        return false;
+    }
+    fresh.zoom             = r->zoom;
+    fresh.scale            = r->scale;
+    fresh.pixel_ratio      = r->pixel_ratio;
+    fresh.max_texture_size = r->max_texture_size;
+    reader_close(r);
+    *r = fresh;
+    return true;
+}
+
+#include "open_dialog.c"
+
 int main(int argc, char **argv) {
     const char *path = argc > 1 ? argv[1] : DEFAULT_DOC_PATH;
 
     Reader reader = {};
-    if (!reader_open(&reader, path)) return 1;
-    printf("opened '%s' (%d pages)\n", path, reader.page_count);
+    if (!reader_open(&reader, path)) {
+        fprintf(stderr, "error: could not open '%s': %s\n", path, reader.error);
+        return 1;
+    }
+    printf("opened '%s' (%d pages)\n", reader.path, reader.page_count);
 
     // SDL2 defaults to X11, which on a Wayland desktop means running under
     // XWayland: no fractional scaling and the wrong cursor theme and size.
@@ -468,6 +521,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     printf("video driver: %s\n", SDL_GetCurrentVideoDriver());
+    SDL_StopTextInput(); // SDL2 starts with text input on; we only want it in the open dialog
 
     SDL_Window *window = SDL_CreateWindow("reader", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
                                           800, 1000, SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
@@ -491,6 +545,8 @@ int main(int argc, char **argv) {
     SDL_Cursor *cursor_arrow = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_ARROW);
     SDL_Cursor *cursor_ibeam = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_IBEAM);
     SDL_Cursor *cursor_shown = nullptr;
+
+    OpenDialog open_dialog = {};
 
     int title_page = -1;
     int title_zoom = -1;
@@ -523,7 +579,7 @@ int main(int argc, char **argv) {
         TextPos mouse_pos = reader_hit_test(&reader, mx, my, out_w, &over_page);
         if (reader.selecting) reader.sel_head = mouse_pos;
 
-        bool over_text = over_page && reader_text_at(&reader, mouse_pos);
+        bool over_text = over_page && !open_dialog.active && reader_text_at(&reader, mouse_pos);
         SDL_Cursor *want = (over_text || reader.selecting) ? cursor_ibeam : cursor_arrow;
         if (want && want != cursor_shown) {
             SDL_SetCursor(want);
@@ -534,8 +590,10 @@ int main(int argc, char **argv) {
         if (current != title_page || reader.zoom != title_zoom) {
             title_page = current;
             title_zoom = reader.zoom;
-            char title[512];
-            snprintf(title, sizeof(title), "%s  [%d / %d]  %d%%", path, current + 1, reader.page_count,
+            const char *slash = strrchr(reader.path, '/');
+            const char *name = slash ? slash + 1 : reader.path;
+            char title[PATH_MAX + 64];
+            snprintf(title, sizeof(title), "%s  [%d / %d]  %d%%", name, current + 1, reader.page_count,
                      (int)SDL_roundf(ZOOM_LEVELS[reader.zoom] * 100.0f));
             SDL_SetWindowTitle(window, title);
         }
@@ -543,6 +601,7 @@ int main(int argc, char **argv) {
         SDL_SetRenderDrawColor(renderer, 40, 40, 40, 255);
         SDL_RenderClear(renderer);
         reader_draw(&reader, renderer, out_w, out_h);
+        if (open_dialog.active) open_dialog_draw(&open_dialog, renderer, out_w, out_h, reader.pixel_ratio);
         SDL_RenderPresent(renderer);
 
         // Block until something happens; a document viewer has no reason to spin.
@@ -552,6 +611,25 @@ int main(int argc, char **argv) {
         do {
             float step   = (float)SCROLL_STEP_PX / reader.scale;
             float screen = 0.9f * (float)out_h / reader.scale;
+
+            // While the open dialog is up, it gets all keyboard input.
+            if (open_dialog.active && (e.type == SDL_KEYDOWN || e.type == SDL_TEXTINPUT)) {
+                switch (open_dialog_handle_event(&open_dialog, &e)) {
+                case OPEN_ACTION_NONE: break;
+                case OPEN_ACTION_CLOSE: open_dialog_end(&open_dialog); break;
+                case OPEN_ACTION_OPEN_FILE:
+                    if (reader_replace(&reader, open_dialog.result, open_dialog.error, sizeof(open_dialog.error))) {
+                        printf("opened '%s' (%d pages)\n", reader.path, reader.page_count);
+                        open_dialog_end(&open_dialog);
+                        title_page = -1; // force a title update
+                    } else {
+                        open_dialog.dirty = true; // show the error
+                    }
+                    break;
+                }
+                continue;
+            }
+
             switch (e.type) {
             case SDL_QUIT: running = false; break;
             case SDL_MOUSEWHEEL: {
@@ -566,7 +644,7 @@ int main(int argc, char **argv) {
                 reader.scroll_y -= dy * wheel_step;
             } break;
             case SDL_MOUSEBUTTONDOWN:
-                if (e.button.button == SDL_BUTTON_LEFT) {
+                if (e.button.button == SDL_BUTTON_LEFT && !open_dialog.active) {
                     TextPos pos = reader_hit_test(&reader, (float)e.button.x * reader.pixel_ratio,
                                                   (float)e.button.y * reader.pixel_ratio, out_w, nullptr);
                     reader.sel_anchor = pos;
@@ -594,6 +672,7 @@ int main(int argc, char **argv) {
                 if (e.key.keysym.mod & KMOD_CTRL) {
                     switch (e.key.keysym.sym) {
                     case SDLK_c: reader_copy_selection(&reader); break;
+                    case SDLK_o: open_dialog_begin(&open_dialog, reader.path); break;
                     // Ctrl++ is Ctrl+Shift+= on most layouts, which arrives as SDLK_EQUALS.
                     case SDLK_EQUALS: case SDLK_PLUS: case SDLK_KP_PLUS:
                         reader_set_zoom(&reader, reader.zoom + 1, out_h); break;
