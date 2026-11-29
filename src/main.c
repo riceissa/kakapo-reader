@@ -34,6 +34,7 @@
 //   Ctrl+Tab                  previous tab in recently-used order (hold Ctrl,
 //                             press Tab again to go further back)
 //   Ctrl+PageDown/PageUp      next/previous tab in the tab bar
+//   Alt+1 ... Alt+8           go to tab 1 ... 8; Alt+9 goes to the last tab (as in Firefox)
 //   Click / middle-click tab  switch to / close it (or click its X)
 //   Drag a tab                move it along the tab bar
 //   Scrollbar                 drag the thumb; click the track to jump there
@@ -2267,6 +2268,13 @@ int main(int argc, char **argv) {
                     break;
                 }
                 if (e.key.mod & SDL_KMOD_ALT) {
+                    // Alt+1..8: that tab; Alt+9: the last tab, as in Firefox. By
+                    // scancode, so the digit row works where digits need Shift (AZERTY).
+                    SDL_Scancode sc = e.key.scancode;
+                    if (sc >= SDL_SCANCODE_1 && sc <= SDL_SCANCODE_9) {
+                        int t = sc == SDL_SCANCODE_9 ? tab_count - 1 : (int)(sc - SDL_SCANCODE_1);
+                        if (t < tab_count) tabs_activate(t);
+                    }
                     // Back / forward through jumps, like a browser.
                     if (reader->doc && key == SDLK_LEFT)  reader_history_go(reader, -1);
                     if (reader->doc && key == SDLK_RIGHT) reader_history_go(reader, +1);
