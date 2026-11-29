@@ -309,6 +309,7 @@ static void toolbar_render(Toolbar *t, SDL_Renderer *renderer, int w, int h, flo
     fz_context *ctx = ui.ctx;
     float size = TOOLBAR_FONT_PX * pr;
     int   line = SDL_max(1, (int)pr);
+    fz_var(line);
     float tpad = SDL_roundf(6.0f * pr); // text padding inside a box
     ToolbarLayout l = toolbar_layout(w, 0.0f, pr, r->page_count, r->is_pdf);
     float baseline = l.page_box.y + l.page_box.h * 0.5f + size * 0.35f;

@@ -51,6 +51,7 @@ static fz_link *reader_link_at(Reader *r, TextPos pos) {
 static float reader_link_target(Reader *r, const fz_link *l, int *page_out) {
     float x = 0.0f, y = 0.0f;
     int page = -1;
+    fz_var(page);
     fz_try(r->ctx) {
         fz_location loc = fz_resolve_link(r->ctx, r->doc, l->uri, &x, &y);
         page = fz_page_number_from_location(r->ctx, r->doc, loc);

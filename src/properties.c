@@ -66,7 +66,7 @@ static void props_format_date(char *out, size_t size, const char *d) {
             if (n >= 14) { len = strlen(out); snprintf(out + len, size - len, ":%.2s", d + 12); }
         }
     } else {
-        snprintf(out, size, "%s", d);
+        snprintf(out, size, "%.60s", d); // not a date we know: as it is, within reason
     }
 }
 
@@ -401,6 +401,7 @@ static void props_scroll(Properties *p, float lines, int rows) {
 static void props_render(Properties *p, SDL_Renderer *renderer, PropsLayout l, float pr) {
     fz_context *ctx = ui.ctx;
     int line = SDL_max(1, (int)pr);
+    fz_var(line);
     float key_w = SDL_roundf(110.0f * pr); // key column
 
     fz_pixmap *pix = nullptr;

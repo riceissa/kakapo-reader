@@ -7,7 +7,8 @@ the Ubuntu repos.
 ## Build and run
 
 ```sh
-./build.sh                                 # produces build/kakapo-reader
+./build.sh                                 # optimized (-O2 -g): build/kakapo-reader
+./build.sh debug                           # unoptimized (-O0 -g): build/kakapo-reader-debug
 ./build/kakapo-reader                      # restores the last session (tabs + positions)
 ./build/kakapo-reader how-to-wake-up.epub  # same, plus this file in a new tab
 ```

@@ -237,6 +237,28 @@ typedef struct {
     int     forward_count;
 } Reader;
 
+// Page i's size. A page that fails to load gets the size of a US Letter
+// page. (On its own, out of reader_open's loop: variables changed inside
+// a fz_try must be fz_var'd, or an optimized build may lose the change.)
+static fz_rect measure_page(fz_context *ctx, fz_document *doc, int i) {
+    fz_rect b = { 0, 0, 612, 792 };
+    fz_page *page = nullptr;
+    fz_var(b);
+    fz_var(page);
+    fz_try(ctx) {
+        page = fz_load_page(ctx, doc, i);
+        b = fz_bound_page(ctx, page);
+    }
+    fz_always(ctx) {
+        fz_drop_page(ctx, page);
+    }
+    fz_catch(ctx) {
+        fprintf(stderr, "warning: could not measure page %d: %s\n", i + 1, fz_caught_message(ctx));
+        fz_ignore_error(ctx); // reported above; tells mupdf it's handled
+    }
+    return b;
+}
+
 // Open `path` into a zeroed Reader. On failure r->error says why; call
 // reader_close to free whatever was allocated.
 [[nodiscard]] static bool reader_open(Reader *r, const char *path) {
@@ -282,24 +304,9 @@ typedef struct {
     r->links_loaded = calloc(r->page_count, sizeof(*r->links_loaded));
 
     // Measure every page so we know where each one sits in the strip.
-    // A page that fails to load gets the size of a US Letter page.
     float y = 0.0f;
     for (int i = 0; i < r->page_count; i++) {
-        fz_rect b = { 0, 0, 612, 792 };
-        fz_page *page = nullptr;
-        fz_var(page);
-        fz_try(ctx) {
-            page = fz_load_page(ctx, r->doc, i);
-            b = fz_bound_page(ctx, page);
-        }
-        fz_always(ctx) {
-            fz_drop_page(ctx, page);
-        }
-        fz_catch(ctx) {
-            fprintf(stderr, "warning: could not measure page %d: %s\n", i + 1, fz_caught_message(ctx));
-            fz_ignore_error(ctx); // reported above; tells mupdf it's handled
-        }
-
+        fz_rect b = measure_page(ctx, r->doc, i);
         r->page_bounds[i] = b;
         r->page_top[i] = y;
         float w = b.x1 - b.x0;
@@ -429,6 +436,7 @@ static void reader_invalidate_cache(Reader *r) {
 // into the least recently used cache slot if needed. nullptr on failure.
 static PageTexture *reader_get_page_texture(Reader *r, SDL_Renderer *renderer, int index) {
     PageTexture *slot = &r->cache[0];
+    fz_var(slot);
     for (int i = 0; i < PAGE_CACHE_SLOTS; i++) {
         PageTexture *t = &r->cache[i];
         if (t->page == index) {
@@ -895,7 +903,7 @@ static void reader_close(Reader *r) {
 [[nodiscard]] static bool reader_replace(Reader *r, const char *path, char *err, size_t err_size) {
     Reader fresh = {};
     if (!reader_open(&fresh, path)) {
-        snprintf(err, err_size, "could not open: %s", fresh.error);
+        snprintf(err, err_size, "could not open: %.480s", fresh.error);
         reader_close(&fresh);
         return false;
     }

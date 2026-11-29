@@ -106,7 +106,7 @@ static void open_dialog_list_dir(OpenDialog *d, const char *dir) {
         if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
         if (strlen(de->d_name) >= sizeof(d->entries[0].name)) continue;
 
-        char full[PATH_MAX];
+        char full[PATH_MAX + sizeof(de->d_name)];
         snprintf(full, sizeof(full), "%s%s", dir, de->d_name);
         bool is_dir = path_is_dir(full); // follows symlinks, unlike d_type
         if (!is_dir && !fz_recognize_document(ui.ctx, de->d_name)) continue;
