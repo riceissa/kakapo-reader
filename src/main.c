@@ -16,7 +16,8 @@
 //   Double / triple click     select a word / line (drag to extend by words / lines)
 //   Click a link              follow it (web links open in the browser)
 //   Alt+Left / Alt+Right      back / forward through jumps (also mouse back/forward buttons)
-//   Ctrl+C                    copy selected text
+//   Ctrl+C                    copy selected text, lines joined into paragraphs (see copy_text.c)
+//   Ctrl+Shift+C              copy selected text line for line, as on the page
 //   Left/Right                previous/next page (snaps to the top of it)
 //   PageUp/PageDown, Space    scroll by a screenful
 //   Home/End                  start/end of document
@@ -799,8 +800,12 @@ static void reader_draw_selection(Reader *r, SDL_Renderer *renderer, int i, floa
     SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_NONE);
 }
 
-// Put the selected text on the clipboard. Pages are joined with a newline.
-static void reader_copy_selection(Reader *r) {
+#include "copy_text.c"
+
+// Put the selected text on the clipboard: with lines joined into
+// paragraphs (see copy_text.c), or with raw set, line for line as on the
+// page. Pages are joined with a newline.
+static void reader_copy_selection(Reader *r, bool raw) {
     if (!r->has_selection) return;
     int first = SDL_min(r->sel_anchor.page, r->sel_head.page);
     int last  = SDL_max(r->sel_anchor.page, r->sel_head.page);
@@ -816,6 +821,10 @@ static void reader_copy_selection(Reader *r) {
             fz_point a, b;
             fz_stext_page *stext = reader_get_stext(r, i);
             if (!stext || !reader_selection_on_page(r, i, &a, &b)) continue;
+            if (!raw) {
+                copy_page_joined(ctx, stext, a, b, buf);
+                continue;
+            }
             text = fz_copy_selection(ctx, stext, a, b, 0);
             if (buf->len > 0 && buf->data[buf->len - 1] != '\n' && text[0]) fz_append_byte(ctx, buf, '\n');
             fz_append_string(ctx, buf, text);
@@ -2148,7 +2157,7 @@ int main(int argc, char **argv) {
                 if (e.key.keysym.mod & KMOD_CTRL) {
                     switch (key) {
                     case SDLK_q: running = false; break;
-                    case SDLK_c: reader_copy_selection(reader); break;
+                    case SDLK_c: reader_copy_selection(reader, e.key.keysym.mod & KMOD_SHIFT); break;
                     case SDLK_o: open_dialog_begin(&open_dialog, reader->path); break;
                     case SDLK_r: {
                         static const char *recent[HISTORY_MAX_FILES];
