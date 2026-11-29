@@ -33,6 +33,7 @@
 //                             press Tab again to go further back)
 //   Ctrl+PageDown/PageUp      next/previous tab in the tab bar
 //   Click / middle-click tab  switch to / close it (or click its X)
+//   Drag a tab                move it along the tab bar
 //   Scrollbar                 drag the thumb; click the track to jump there
 //   Click page box            type a page number in the toolbar, Enter to go
 //   Ctrl+F, click search box  search (as you type); Enter/Shift+Enter next/previous
@@ -1180,6 +1181,26 @@ static void tabs_close(int i) {
 }
 
 // Ctrl+Tab: one step further back in recently-used order.
+// Move tab `from` to position `to`, shifting the tabs in between over.
+static void tabs_move(int from, int to) {
+    if (from == to) return;
+    Tab moving = tabs[from];
+    if (from < to) memmove(&tabs[from], &tabs[from + 1], (to - from) * sizeof(tabs[0]));
+    else           memmove(&tabs[to + 1], &tabs[to], (from - to) * sizeof(tabs[0]));
+    tabs[to] = moving;
+
+    // Renumber everything that refers to tabs by index.
+    for (int k = 0; k < tab_count; k++) {
+        int i = mru[k];
+        if (i == from)                         mru[k] = to;
+        else if (from < to && i > from && i <= to) mru[k] = i - 1;
+        else if (to < from && i >= to && i < from) mru[k] = i + 1;
+    }
+    if (active_tab == from)                                      active_tab = to;
+    else if (from < to && active_tab > from && active_tab <= to) active_tab--;
+    else if (to < from && active_tab >= to && active_tab < from) active_tab++;
+}
+
 static void tabs_cycle(void) {
     if (tab_count < 2) return;
     if (!tab_cycling) {
@@ -1341,6 +1362,7 @@ int main(int argc, char **argv) {
     TabBar tab_bar = { .dirty = true, .hover_close = -1 };
     bool side_dragging = false;       // dragging the focused pane's sidebar edge to resize it
     Pane *divider_dragging = nullptr; // split whose divider is being dragged
+    int   tab_drag = -1;              // tab being dragged along the tab bar (pressed on), or -1
     Toolbar toolbar = {};
 
     char shown_title[PATH_MAX + 64] = ""; // what the window title shows
@@ -1386,6 +1408,18 @@ int main(int argc, char **argv) {
         if (divider_dragging) {
             pane_drag_divider(divider_dragging, abs_mx, abs_my, divider, pane_min);
             pane_layout(tab->root, panes_area, divider);
+        }
+        // Dragging a tab: once the mouse is over another tab's place, the
+        // dragged tab moves there (and the ones in between shift over).
+        if (tab_drag >= 0) {
+            float tab_w = tab_width(out_w, pixel_ratio, tab_count);
+            int to = SDL_clamp((int)SDL_floorf(abs_mx / tab_w), 0, tab_count - 1);
+            if (to != tab_drag) {
+                tabs_move(tab_drag, to);
+                tab_drag = to;
+                tab_bar.dirty = true;
+                tab = &tabs[active_tab];
+            }
         }
 
         bool scanning = false; // a search is running in some pane: keep frames coming
@@ -1444,7 +1478,7 @@ int main(int argc, char **argv) {
 
         // What the mouse is over, unless a drag owns it: a divider, or a
         // pane and the part of it (sidebar, its edge, view, scrollbar).
-        bool dragging = reader->selecting || sb_dragging || side_dragging || divider_dragging;
+        bool dragging = reader->selecting || sb_dragging || side_dragging || divider_dragging || tab_drag >= 0;
         bool mouse_free = !dragging && !open_dialog.active;
         Pane *hover_divider = mouse_free ? pane_divider_at(tab->root, abs_mx, abs_my, divider_grab) : nullptr;
         Pane *hover = mouse_free && !hover_divider ? pane_at(tab->root, abs_mx, abs_my) : nullptr;
@@ -1744,7 +1778,11 @@ int main(int argc, char **argv) {
                     bool on_x = false;
                     int hit = tab_bar_hit(out_w, pixel_ratio, tab_count, bx, by, &on_x);
                     if (hit < 0) break;
-                    if (e.button.button == SDL_BUTTON_LEFT && !on_x) tabs_activate(hit);
+                    if (e.button.button == SDL_BUTTON_LEFT && !on_x) {
+                        tabs_activate(hit);
+                        tab_drag = hit; // and maybe drag it somewhere else
+                        SDL_CaptureMouse(SDL_TRUE);
+                    }
                     if (e.button.button == SDL_BUTTON_MIDDLE || (e.button.button == SDL_BUTTON_LEFT && on_x)) {
                         tabs_close(hit);
                         if (tab_count == 0) running = false; // closing the last tab quits
@@ -1820,6 +1858,10 @@ int main(int argc, char **argv) {
                 }
             } break;
             case SDL_MOUSEBUTTONUP:
+                if (e.button.button == SDL_BUTTON_LEFT && tab_drag >= 0) {
+                    tab_drag = -1;
+                    SDL_CaptureMouse(SDL_FALSE);
+                }
                 if (e.button.button == SDL_BUTTON_LEFT && divider_dragging) {
                     divider_dragging = nullptr;
                     SDL_CaptureMouse(SDL_FALSE);
@@ -1929,7 +1971,8 @@ int main(int argc, char **argv) {
                 for (int i = 0; i < tab_count; i++) {
                     for (Pane *p = pane_first_leaf(tabs[i].root); p; p = pane_next_leaf(p)) p->reader->selecting = false;
                 }
-                SDL_CaptureMouse(SDL_FALSE);
+                if (tab_count != tabs_before) tab_drag = -1; // the dragged tab may be gone
+                if (tab_drag < 0) SDL_CaptureMouse(SDL_FALSE); // (pressing a tab to drag switches to it)
                 sb_dragging = false;
                 side_dragging = false;
                 divider_dragging = nullptr;
