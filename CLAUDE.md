@@ -14,13 +14,13 @@ the Ubuntu repos.
 
 `./install.sh` installs for the current user (symlink in `~/.local/bin`,
 a `.desktop` file, default app for PDF/EPUB); `./install.sh uninstall`
-undoes it. APP_ID in `src/main.c` must match the `.desktop` file name.
+undoes it. `APP_ID` in `src/main.c` must match the `.desktop` file name.
 
 The session lives in `$XDG_STATE_HOME/kakapo-reader/session` (default
 `~/.local/state/...`). With no session and no file argument, the reader
 starts with a blank tab and the Ctrl+O open dialog.
 
-The two sample documents are local test files only. Never commit them.
+The sample documents are local test files only. Never commit them.
 
 ## Design decisions
 
