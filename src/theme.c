@@ -20,6 +20,15 @@
 // (the same thing Emacs 31's pure GTK build does), reaching the GTK the
 // plugin already loaded with dlopen(RTLD_NOLOAD). No GTK, no effect.
 //
+// In a Flatpak that wasn't enough. Ubuntu's dark style also switches the
+// GTK theme to Yaru-dark (or Yaru-<accent>-dark), which GTK in the
+// sandbox reads from the portal. But a sandbox only has the GTK themes
+// installed as Flatpak extensions (org.gtk.Gtk3theme.*), usually just the
+// light one, and for a missing theme GTK falls back to plain Adwaita,
+// dropping the dark preference: a light title bar. So there we pick the
+// nearest installed theme ourselves (theme_gtk_pick): Yaru-dark becomes
+// Yaru, which with the dark preference is dark too.
+//
 // The plugin also draws the cursor over the title bar, in the desktop's
 // cursor theme, which Ubuntu's libdecor reads from the Settings portal.
 // The Flatpak runtime's is built without D-Bus and only reads
@@ -283,6 +292,53 @@ static void theme_cursor_for_title_bar(void) {
     d->conn_unref(conn);
 }
 
+// Whether GTK 3 can load the theme called name: built in, or a
+// <dir>/name/gtk-3.0/gtk.css in a folder GTK searches (the user's, then
+// each of XDG_DATA_DIRS; Flatpak theme extensions are under one of those).
+static bool theme_gtk_exists(const char *name) {
+    if (strcmp(name, "Adwaita") == 0 || strcmp(name, "HighContrast") == 0 ||
+        strcmp(name, "HighContrastInverse") == 0) return true;
+    char path[PATH_MAX];
+    const char *home = getenv("HOME");
+    const char *data_home = getenv("XDG_DATA_HOME");
+    if (data_home && data_home[0]) {
+        snprintf(path, sizeof path, "%s/themes/%s/gtk-3.0/gtk.css", data_home, name);
+        if (access(path, R_OK) == 0) return true;
+    }
+    if (home) {
+        snprintf(path, sizeof path, "%s/.themes/%s/gtk-3.0/gtk.css", home, name);
+        if (access(path, R_OK) == 0) return true;
+    }
+    const char *dirs = getenv("XDG_DATA_DIRS");
+    if (!dirs || !dirs[0]) dirs = "/usr/local/share:/usr/share";
+    for (const char *d = dirs; *d; ) {
+        size_t n = strcspn(d, ":");
+        snprintf(path, sizeof path, "%.*s/themes/%s/gtk-3.0/gtk.css", (int)n, d, name);
+        if (n && access(path, R_OK) == 0) return true;
+        d += n + (d[n] == ':');
+    }
+    return false;
+}
+
+// The installed GTK theme nearest to name, into out: name itself, else
+// without a "-dark" ending (Yaru-blue-dark: Yaru-blue), else up to the
+// first '-' (Yaru), else Adwaita. The dark preference supplies the dark.
+static void theme_gtk_pick(const char *name, char *out, size_t size) {
+    snprintf(out, size, "%s", name);
+    if (theme_gtk_exists(out)) return;
+    size_t len = strlen(out);
+    if (len > 5 && strcmp(out + len - 5, "-dark") == 0) {
+        out[len - 5] = 0;
+        if (theme_gtk_exists(out)) return;
+    }
+    char *dash = strchr(out, '-');
+    if (dash) {
+        *dash = 0;
+        if (theme_gtk_exists(out)) return;
+    }
+    snprintf(out, size, "Adwaita");
+}
+
 // Tell the GTK that draws our title bar (if it's loaded) which variant to
 // use. Must run on the main thread, where libdecor runs GTK.
 static void theme_sync_title_bar(bool dark) {
@@ -291,9 +347,25 @@ static void theme_sync_title_bar(bool dark) {
     // dlsym on a library handle also searches its dependencies (GObject).
     void *(*settings_get_default)(void) = (void *(*)(void))dlsym(gtk, "gtk_settings_get_default");
     void (*object_set)(void *, const char *, ...) = (void (*)(void *, const char *, ...))dlsym(gtk, "g_object_set");
+    void (*object_get)(void *, const char *, ...) = (void (*)(void *, const char *, ...))dlsym(gtk, "g_object_get");
+    void (*reset_property)(void *, const char *) = (void (*)(void *, const char *))dlsym(gtk, "gtk_settings_reset_property");
+    void (*g_free)(void *) = (void (*)(void *))dlsym(gtk, "g_free");
     void *settings = settings_get_default ? settings_get_default() : nullptr;
     if (settings && object_set) {
         object_set(settings, "gtk-application-prefer-dark-theme", dark ? 1 : 0, (char *)nullptr);
+    }
+    // In a Flatpak, replace a missing theme (see the top of the file).
+    // Every time, and set by us (which outranks the desktop's value), so
+    // a theme change GTK hears of after this can't undo it. First drop
+    // our last choice to see the desktop's current theme again.
+    if (settings && object_set && object_get && reset_property && g_free && in_flatpak()) {
+        reset_property(settings, "gtk-theme-name");
+        char *name = nullptr;
+        object_get(settings, "gtk-theme-name", &name, (char *)nullptr);
+        char pick[256];
+        theme_gtk_pick(name ? name : "Adwaita", pick, sizeof pick);
+        object_set(settings, "gtk-theme-name", pick, (char *)nullptr);
+        g_free(name);
     }
     dlclose(gtk); // only drops the reference RTLD_NOLOAD took
 }
