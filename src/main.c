@@ -31,11 +31,12 @@
 //   Ctrl+Tab                  previous tab in recently-used order (hold Ctrl,
 //                             press Tab again to go further back)
 //   Ctrl+PageDown/PageUp      next/previous tab in the tab bar
-//   Click / middle-click tab  switch to / close it
+//   Click / middle-click tab  switch to / close it (or click its X)
 //   Scrollbar                 drag the thumb; click the track to jump there
 //   Click page box            type a page number in the toolbar, Enter to go
 //   Ctrl+F, click search box  search (as you type); Enter/Shift+Enter next/previous
-//   Ctrl+G / Ctrl+Shift+G     next/previous search match (also F3 / Shift+F3)
+//   Ctrl+G / Ctrl+Shift+G     next/previous search match (also F3 / Shift+F3, and
+//                             the arrow buttons right of the search box)
 //   F12, toolbar button       toggle the table of contents sidebar (per pane)
 //   Drag the sidebar's edge   resize it (one width for all panes)
 //   Ctrl+Q                    quit (tabs, panes and positions are saved; see session.c)
@@ -1311,7 +1312,7 @@ int main(int argc, char **argv) {
     char link_text[1024] = "";
     fz_link *pressed_link = nullptr;   // link under a left button press, followed on release
     SDL_Cursor *cursor_shown = nullptr;
-    TabBar tab_bar = { .dirty = true };
+    TabBar tab_bar = { .dirty = true, .hover_close = -1 };
     bool side_dragging = false;       // dragging the focused pane's sidebar edge to resize it
     Pane *divider_dragging = nullptr; // split whose divider is being dragged
     Toolbar toolbar = {};
@@ -1445,6 +1446,22 @@ int main(int argc, char **argv) {
             described_link = hover_link;
             if (hover_link) link_description(hover->reader, hover_link, link_text, sizeof(link_text));
         }
+        // Buttons that light up under the mouse: tab close buttons, and
+        // previous / next match.
+        bool buttons_live = mouse_free && SDL_GetMouseFocus() == window;
+        bool on_close = false;
+        int over_tab = buttons_live && abs_my < (float)tab_h
+                     ? tab_bar_hit(out_w, pixel_ratio, tab_count, abs_mx, abs_my, &on_close) : -1;
+        int hover_close = on_close ? over_tab : -1;
+        if (hover_close != tab_bar.hover_close) {
+            tab_bar.hover_close = hover_close;
+            tab_bar.dirty = true;
+        }
+        toolbar.hover = !buttons_live || !reader->doc          ? TOOLBAR_BUTTON_NONE
+                      : point_in_frect(abs_mx, abs_my, tl.search_prev) ? TOOLBAR_BUTTON_PREV
+                      : point_in_frect(abs_mx, abs_my, tl.search_next) ? TOOLBAR_BUTTON_NEXT
+                      : TOOLBAR_BUTTON_NONE;
+
         bool over_field = reader->doc && !open_dialog.active &&
                           (point_in_frect(abs_mx, abs_my, tl.page_box) || point_in_frect(abs_mx, abs_my, tl.search_box));
         const Pane *divider_shown = divider_dragging ? divider_dragging : hover_divider;
@@ -1651,11 +1668,14 @@ int main(int argc, char **argv) {
                 }
 
                 // Clicking a toolbar box focuses it; clicking anywhere else
-                // leaves whichever box had focus.
+                // leaves whichever box had focus (except the search box's
+                // own buttons, which keep it, like Ctrl+G does).
                 bool on_page_box   = point_in_frect(bx, by, tl.page_box);
                 bool on_search_box = point_in_frect(bx, by, tl.search_box);
+                bool on_prev       = point_in_frect(bx, by, tl.search_prev);
+                bool on_next       = point_in_frect(bx, by, tl.search_next);
                 if ((!on_page_box && toolbar.focus == TOOLBAR_FIELD_PAGE) ||
-                    (!on_search_box && toolbar.focus == TOOLBAR_FIELD_SEARCH)) {
+                    (!on_search_box && !on_prev && !on_next && toolbar.focus == TOOLBAR_FIELD_SEARCH)) {
                     toolbar_end_edit(&toolbar);
                 }
 
@@ -1664,6 +1684,11 @@ int main(int argc, char **argv) {
                     if (e.button.button != SDL_BUTTON_LEFT) break;
                     if (point_in_frect(bx, by, tl.sidebar_button)) { reader->sidebar_open = !reader->sidebar_open; break; }
                     if (!reader->doc) break;
+                    if (on_prev || on_next) {
+                        search_move(reader, on_prev ? -1 : 1);
+                        toolbar.replace_on_type = false;
+                        break;
+                    }
                     if (on_page_box && toolbar.focus != TOOLBAR_FIELD_PAGE) {
                         toolbar_begin_page_edit(&toolbar, reader_current_page(reader) + 1);
                     }
@@ -1673,11 +1698,16 @@ int main(int argc, char **argv) {
                     break;
                 }
                 if (by < (float)tab_h) {
-                    // Tab bar: left click switches, middle click closes.
-                    int hit = tab_bar_hit(out_w, pixel_ratio, tab_count, bx);
+                    // Tab bar: left click switches; middle click, or a left
+                    // click on its X, closes.
+                    bool on_x = false;
+                    int hit = tab_bar_hit(out_w, pixel_ratio, tab_count, bx, by, &on_x);
                     if (hit < 0) break;
-                    if (e.button.button == SDL_BUTTON_LEFT) tabs_activate(hit);
-                    if (e.button.button == SDL_BUTTON_MIDDLE) tabs_close(hit);
+                    if (e.button.button == SDL_BUTTON_LEFT && !on_x) tabs_activate(hit);
+                    if (e.button.button == SDL_BUTTON_MIDDLE || (e.button.button == SDL_BUTTON_LEFT && on_x)) {
+                        tabs_close(hit);
+                        if (tab_count == 0) running = false; // closing the last tab quits
+                    }
                     break;
                 }
 

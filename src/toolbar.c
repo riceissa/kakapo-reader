@@ -7,8 +7,9 @@
 //
 // Right: search box. Click it or press Ctrl+F and type; matches are found
 // as you type. Enter / Shift+Enter in the box, or Ctrl+G / Ctrl+Shift+G
-// and F3 / Shift+F3 anywhere, go to the next / previous match. Esc leaves
-// the box and hides the highlights.
+// and F3 / Shift+F3 anywhere, or the up / down buttons right of the box,
+// go to the previous / next match. Esc leaves the box and hides the
+// highlights.
 //
 // When a box gets focus its text is "selected", so typing replaces it.
 // Esc or a click elsewhere leaves a box; Ctrl shortcuts other than the
@@ -17,6 +18,13 @@
 constexpr float TOOLBAR_H_PX       = 34.0f;  // logical pixels
 constexpr float TOOLBAR_FONT_PX    = 13.0f;  // logical pixels
 constexpr float TOOLBAR_SEARCH_W_PX = 240.0f; // logical pixels
+
+// Toolbar buttons that light up under the mouse.
+enum toolbar_button : int {
+    TOOLBAR_BUTTON_NONE,
+    TOOLBAR_BUTTON_PREV, // previous match
+    TOOLBAR_BUTTON_NEXT, // next match
+};
 
 enum toolbar_field : int {
     TOOLBAR_FIELD_NONE,
@@ -28,6 +36,7 @@ typedef struct {
     enum toolbar_field focus;
     bool replace_on_type; // the field's text is "selected": typing replaces it
     char page_text[12];   // the search text lives in the active Reader's Search
+    enum toolbar_button hover; // set by main from the mouse position
 
     SDL_Texture *texture;
     int tex_w, tex_h;
@@ -38,6 +47,7 @@ typedef struct {
     SDL_FRect sidebar_button;
     SDL_FRect page_box;
     SDL_FRect search_box;
+    SDL_FRect search_prev, search_next; // buttons right of the search box
 } ToolbarLayout;
 
 static int toolbar_height(float pr) {
@@ -53,9 +63,12 @@ static ToolbarLayout toolbar_layout(int out_w, float y, float pr) {
     l.sidebar_button = (SDL_FRect){ pad, y + inset, h + SDL_roundf(4.0f * pr), h };
     float x = l.sidebar_button.x + l.sidebar_button.w + SDL_roundf(10.0f * pr);
     l.page_box = (SDL_FRect){ x, y + inset, SDL_roundf(56.0f * pr), h };
-    // Search box on the right; it gives way on narrow windows.
+    // Search box and its buttons on the right; the box gives way on narrow windows.
+    float gap = SDL_roundf(2.0f * pr);
+    l.search_next = (SDL_FRect){ (float)out_w - pad - h, y + inset, h, h };
+    l.search_prev = (SDL_FRect){ l.search_next.x - gap - h, y + inset, h, h };
     float search_w = SDL_min(TOOLBAR_SEARCH_W_PX * pr, (float)out_w * 0.45f);
-    l.search_box = (SDL_FRect){ (float)out_w - pad - search_w, y + inset, search_w, h };
+    l.search_box = (SDL_FRect){ l.search_prev.x - SDL_roundf(4.0f * pr) - search_w, y + inset, search_w, h };
     return l;
 }
 
@@ -295,6 +308,10 @@ static void toolbar_render(Toolbar *t, SDL_Renderer *renderer, int w, int h, flo
             if (search_focus && !t->replace_on_type) {
                 pixmap_fill_rect(pix, (int)(query_x + query_w) + line, (int)sel_y, line, (int)sel_h, theme.text);
             }
+            if (t->hover == TOOLBAR_BUTTON_PREV || t->hover == TOOLBAR_BUTTON_NEXT) {
+                SDL_FRect b = t->hover == TOOLBAR_BUTTON_PREV ? l.search_prev : l.search_next;
+                pixmap_fill_rect(pix, (int)b.x, (int)b.y, (int)b.w, (int)b.h, theme.selected);
+            }
         }
 
         dev = fz_new_draw_device(ctx, fz_identity, pix);
@@ -312,6 +329,17 @@ static void toolbar_render(Toolbar *t, SDL_Renderer *renderer, int w, int h, flo
             if (status[0]) {
                 float status_w = ui_text_width(status, -1, size);
                 ui_draw_text(dev, status, -1, l.search_box.x - SDL_roundf(10.0f * pr) - status_w, baseline, size, status_color);
+            }
+
+            // Previous / next match: chevrons pointing up / down, dim
+            // while there's nothing to search for.
+            uint32_t color = s->query[0] ? theme.text : theme.dim;
+            float arm = SDL_roundf(4.0f * pr), rise = SDL_roundf(2.0f * pr), stroke = 1.5f * pr;
+            for (int k = 0; k < 2; k++) {
+                SDL_FRect b = k == 0 ? l.search_prev : l.search_next;
+                float cx = b.x + b.w / 2.0f, cy = b.y + b.h / 2.0f;
+                float dy = k == 0 ? -rise : rise; // the tip's side
+                ui_stroke(dev, (fz_point[]){ { cx - arm, cy - dy }, { cx, cy + dy }, { cx + arm, cy - dy } }, 3, stroke, color);
             }
         }
         fz_close_device(ctx, dev);
@@ -335,7 +363,7 @@ static void toolbar_draw(Toolbar *t, SDL_Renderer *renderer, int out_w, int y, f
     // Redraw only when something shown changed.
     const Search *s = &r->search;
     char key[sizeof(t->drawn)];
-    snprintf(key, sizeof(key), "%d %d %d %.3f %d %d %d %d %s|%d %d %d %d %d %d %s", sidebar_open, out_w, h, pr,
+    snprintf(key, sizeof(key), "%d %d %d %d %.3f %d %d %d %d %s|%d %d %d %d %d %d %s", (int)t->hover, sidebar_open, out_w, h, pr,
              r->doc ? reader_current_page(r) : -1, r->page_count, (int)t->focus, t->replace_on_type, t->page_text,
              s->visible, s->scanned, s->hit_count, s->current, r->page_count ? s->scanned * 100 / r->page_count : 0,
              (int)strlen(s->query), s->query);

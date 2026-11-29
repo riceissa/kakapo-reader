@@ -67,6 +67,21 @@ static float ui_draw_text(fz_device *dev, const char *s, int len, float x, float
     return end.e;
 }
 
+// Stroke a line through n points (an open path), `width` pixels wide.
+static void ui_stroke(fz_device *dev, const fz_point *pts, int n, float width, uint32_t rgb) {
+    fz_context *ctx = ui.ctx;
+    float color[3] = { ((rgb >> 16) & 0xFF) / 255.0f, ((rgb >> 8) & 0xFF) / 255.0f, (rgb & 0xFF) / 255.0f };
+    fz_path *path = fz_new_path(ctx);
+    fz_moveto(ctx, path, pts[0].x, pts[0].y);
+    for (int i = 1; i < n; i++) fz_lineto(ctx, path, pts[i].x, pts[i].y);
+    fz_stroke_state stroke = fz_default_stroke_state;
+    stroke.linewidth = width;
+    stroke.start_cap = stroke.end_cap = FZ_LINECAP_ROUND;
+    stroke.linejoin = FZ_LINEJOIN_ROUND;
+    fz_stroke_path(ctx, dev, path, &stroke, fz_identity, fz_device_rgb(ctx), color, 1.0f, fz_default_color_params);
+    fz_drop_path(ctx, path);
+}
+
 // Write `s` into `out`, cut short with "…" if it's wider than max_w.
 static void ui_ellipsize(char *out, size_t out_size, const char *s, float max_w, float size) {
     ui_copy_text(out, out_size, s, -1);

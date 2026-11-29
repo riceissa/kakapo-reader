@@ -1,14 +1,17 @@
 // Tab bar across the top of the window. #included from main.c.
-// Only shown when more than one tab is open.
+//
+// Click a tab to switch to it; click its X (or middle-click it) to close it.
 
 constexpr float TAB_BAR_H_PX = 30.0f;  // logical pixels
 constexpr float TAB_MAX_W_PX = 220.0f; // logical pixels
 constexpr float TAB_FONT_PX  = 13.0f;  // logical pixels
+constexpr float TAB_CLOSE_PX = 18.0f;  // close button (a square), logical pixels
 
 typedef struct {
     SDL_Texture *texture;
     int  tex_w, tex_h;
-    bool dirty; // set by main whenever tabs open, close, switch or change document
+    bool dirty;      // set by main whenever tabs open, close, switch or change document
+    int  hover_close; // tab whose close button is under the mouse, or -1
 } TabBar;
 
 static int tab_bar_height(float pr) {
@@ -19,11 +22,25 @@ static float tab_width(int out_w, float pr, int count) {
     return SDL_min(TAB_MAX_W_PX * pr, (float)out_w / (float)count);
 }
 
-// Which tab is at x (output pixels), or -1.
-static int tab_bar_hit(int out_w, float pr, int count, float x) {
+// Tab i's close button, in output pixels: a square at its right end.
+static SDL_FRect tab_close_rect(int out_w, float pr, int count, int i) {
+    float tab_w = tab_width(out_w, pr, count);
+    float size  = SDL_roundf(TAB_CLOSE_PX * pr);
+    float h     = (float)tab_bar_height(pr);
+    return (SDL_FRect){ SDL_floorf((float)(i + 1) * tab_w) - SDL_roundf(6.0f * pr) - size,
+                        SDL_roundf((h - size) / 2.0f), size, size };
+}
+
+// Which tab is at (x, y) (output pixels), or -1. *on_close says whether
+// that's on its close button.
+static int tab_bar_hit(int out_w, float pr, int count, float x, float y, bool *on_close) {
+    *on_close = false;
     if (count <= 0 || x < 0.0f) return -1;
     int i = (int)(x / tab_width(out_w, pr, count));
-    return i < count ? i : -1;
+    if (i >= count) return -1;
+    SDL_FRect c = tab_close_rect(out_w, pr, count, i);
+    *on_close = x >= c.x && x < c.x + c.w && y >= c.y && y < c.y + c.h;
+    return i;
 }
 
 static void tab_bar_render(TabBar *bar, SDL_Renderer *renderer, int w, int h, float pr,
@@ -50,14 +67,25 @@ static void tab_bar_render(TabBar *bar, SDL_Renderer *renderer, int w, int h, fl
                 pixmap_fill_rect(pix, x, 0, (int)tab_w, 2 * line, theme.accent);
             }
             pixmap_fill_rect(pix, x + (int)tab_w - line, (int)(h * 0.2f), line, (int)(h * 0.6f), theme.border);
+            if (i == bar->hover_close) {
+                SDL_FRect c = tab_close_rect(w, pr, count, i);
+                pixmap_fill_rect(pix, (int)c.x, (int)c.y, (int)c.w, (int)c.h, i == active ? theme.panel_dark : theme.border);
+            }
         }
 
         dev = fz_new_draw_device(ctx, fz_identity, pix);
         for (int i = 0; i < count; i++) {
+            SDL_FRect c = tab_close_rect(w, pr, count, i);
             char label[PATH_MAX];
-            ui_ellipsize(label, sizeof(label), titles[i], tab_w - 2.0f * pad, size);
-            ui_draw_text(dev, label, -1, i * tab_w + pad, (float)h * 0.5f + size * 0.35f, size,
-                         i == active ? theme.text : theme.dim);
+            ui_ellipsize(label, sizeof(label), titles[i], c.x - i * tab_w - pad - SDL_roundf(4.0f * pr), size);
+            uint32_t color = i == active ? theme.text : theme.dim;
+            ui_draw_text(dev, label, -1, i * tab_w + pad, (float)h * 0.5f + size * 0.35f, size, color);
+
+            // The X: two strokes across the middle of the button.
+            float cx = c.x + c.w / 2.0f, cy = c.y + c.h / 2.0f, arm = SDL_roundf(3.5f * pr);
+            float stroke = 1.3f * pr;
+            ui_stroke(dev, (fz_point[]){ { cx - arm, cy - arm }, { cx + arm, cy + arm } }, 2, stroke, color);
+            ui_stroke(dev, (fz_point[]){ { cx - arm, cy + arm }, { cx + arm, cy - arm } }, 2, stroke, color);
         }
         fz_close_device(ctx, dev);
         ui_upload(renderer, pix, &bar->texture, &bar->tex_w, &bar->tex_h);
