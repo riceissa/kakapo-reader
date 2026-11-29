@@ -84,6 +84,11 @@ static SDL_Keycode event_key(const SDL_Event *e) {
     return SDL_GetKeyFromScancode(e->key.scancode, SDL_KMOD_NONE, true);
 }
 
+// Inside a Flatpak sandbox (this file is in every one).
+static bool in_flatpak(void) {
+    return access("/.flatpak-info", F_OK) == 0;
+}
+
 #include "theme.c" // early: page rendering recolors for the dark theme
 
 // The app's identity on the desktop. APP_ID must match the .desktop file's
@@ -1445,6 +1450,10 @@ int main(int argc, char **argv) {
     // How the desktop recognizes our window: GNOME matches the app ID to
     // APP_ID.desktop (see install.sh, flatpak/) for the dock icon and name.
     SDL_SetAppMetadata(APP_NAME, nullptr, APP_ID);
+
+    // Before SDL_Init, which starts libdecor (the title bar), and before
+    // any threads (it calls setenv).
+    theme_cursor_for_title_bar();
 
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         fprintf(stderr, "error: SDL_Init: %s\n", SDL_GetError());

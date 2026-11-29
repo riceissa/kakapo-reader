@@ -26,7 +26,7 @@ static bool file_picker_wanted(void) {
     const char *forced = getenv("READER_FILE_PICKER");
     if (forced && strcmp(forced, "system") == 0) return true;
     if (forced && strcmp(forced, "overlay") == 0) return false;
-    return access("/.flatpak-info", F_OK) == 0; // in every Flatpak sandbox
+    return in_flatpak();
 }
 
 // Called by SDL when the dialog closes, maybe on another thread.

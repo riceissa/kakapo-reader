@@ -10,15 +10,22 @@
 // Changes: SDL sends SDL_EVENT_SYSTEM_THEME_CHANGED, but while we sleep in
 // SDL_WaitEvent it only looks at D-Bus every 3 seconds. So a thread of
 // ours listens for the portal's SettingChanged signal itself and sends
-// that event right away, with the new value. It uses the libdbus SDL
-// already loaded (dlopen RTLD_NOLOAD, like GTK below): no new build
-// dependency. Without it, SDL's own (slower) event still comes.
+// that event right away, with the new value. It uses libdbus through
+// dlopen (SDL uses it too): no new build dependency. Without it, SDL's
+// own (slower) event still comes.
 //
 // The window's title bar on Wayland is drawn by libdecor's GTK plugin,
 // which only reads the preference when the window is created. On every
 // theme change we set GTK's gtk-application-prefer-dark-theme ourselves
 // (the same thing Emacs 31's pure GTK build does), reaching the GTK the
 // plugin already loaded with dlopen(RTLD_NOLOAD). No GTK, no effect.
+//
+// The plugin also draws the cursor over the title bar, in the desktop's
+// cursor theme, which Ubuntu's libdecor reads from the Settings portal.
+// The Flatpak runtime's is built without D-Bus and only reads
+// XCURSOR_THEME/XCURSOR_SIZE: with neither set, it fell back to a tiny
+// built-in cursor. So in a Flatpak we read them from the portal and set
+// those before SDL_Init, which starts libdecor (theme_cursor_for_title_bar).
 //
 // In the dark theme pages are recolored after rendering: white paper
 // becomes a soft near-black and black ink a soft off-white (not a plain
@@ -110,12 +117,17 @@ static bool theme_want_dark(void) {
     return SDL_GetSystemTheme() == SDL_SYSTEM_THEME_DARK;
 }
 
-// The few libdbus functions the listener needs. Its types are opaque
-// pointers here, except an argument iterator, which is never more than 16
-// pointers (dbus-message.h).
+// The few libdbus functions we need. Its types are opaque pointers here,
+// except an argument iterator, which is never more than 16 pointers
+// (dbus-message.h).
 typedef struct { void *opaque[16]; } ThemeDBusIter;
 typedef struct {
     void    *(*bus_get_private)(int type, void *error);
+    void     (*close)(void *conn);
+    void     (*conn_unref)(void *conn);
+    void    *(*new_method_call)(const char *dest, const char *path, const char *iface, const char *method);
+    uint32_t (*append_args)(void *msg, int first_type, ...);
+    void    *(*send_with_reply_and_block)(void *conn, void *msg, int timeout_ms, void *error);
     void     (*set_exit_on_disconnect)(void *conn, uint32_t exit);
     void     (*add_match)(void *conn, const char *rule, void *error);
     uint32_t (*read_write)(void *conn, int timeout_ms);
@@ -172,15 +184,21 @@ static void *theme_listen_thread(void *arg) {
     return nullptr;
 }
 
-// Start listening for theme changes (see the top of the file). Call after
-// SDL_Init, which loads libdbus. Not when READER_THEME overrides.
-static void theme_listen(void) {
-    const char *forced = getenv("READER_THEME");
-    if (forced && forced[0]) return;
-    void *lib = dlopen("libdbus-1.so.3", RTLD_LAZY | RTLD_NOLOAD);
-    if (!lib) return; // kept open: the thread uses it for good
+// Find the libdbus functions. False if there's no libdbus (or it's
+// missing some).
+static bool theme_dbus_load(void) {
+    static int loaded; // 0 not tried, 1 ok, -1 failed
+    if (loaded) return loaded > 0;
+    loaded = -1;
+    void *lib = dlopen("libdbus-1.so.3", RTLD_LAZY);
+    if (!lib) return false; // kept open: the listener uses it for good
     theme_dbus = (ThemeDBus){
         .bus_get_private        = (void *(*)(int, void *))dlsym(lib, "dbus_bus_get_private"),
+        .close                  = (void (*)(void *))dlsym(lib, "dbus_connection_close"),
+        .conn_unref             = (void (*)(void *))dlsym(lib, "dbus_connection_unref"),
+        .new_method_call        = (void *(*)(const char *, const char *, const char *, const char *))dlsym(lib, "dbus_message_new_method_call"),
+        .append_args            = (uint32_t (*)(void *, int, ...))dlsym(lib, "dbus_message_append_args"),
+        .send_with_reply_and_block = (void *(*)(void *, void *, int, void *))dlsym(lib, "dbus_connection_send_with_reply_and_block"),
         .set_exit_on_disconnect = (void (*)(void *, uint32_t))dlsym(lib, "dbus_connection_set_exit_on_disconnect"),
         .add_match              = (void (*)(void *, const char *, void *))dlsym(lib, "dbus_bus_add_match"),
         .read_write             = (uint32_t (*)(void *, int))dlsym(lib, "dbus_connection_read_write"),
@@ -194,12 +212,75 @@ static void theme_listen(void) {
         .iter_get               = (void (*)(ThemeDBusIter *, void *))dlsym(lib, "dbus_message_iter_get_basic"),
     };
     ThemeDBus *d = &theme_dbus;
-    if (!d->bus_get_private || !d->set_exit_on_disconnect || !d->add_match || !d->read_write || !d->pop_message ||
-        !d->is_signal || !d->unref || !d->iter_init || !d->iter_type || !d->iter_next || !d->iter_recurse || !d->iter_get) {
-        return;
+    if (!d->bus_get_private || !d->close || !d->conn_unref || !d->new_method_call || !d->append_args ||
+        !d->send_with_reply_and_block || !d->set_exit_on_disconnect || !d->add_match || !d->read_write ||
+        !d->pop_message || !d->is_signal || !d->unref || !d->iter_init || !d->iter_type || !d->iter_next ||
+        !d->iter_recurse || !d->iter_get) {
+        return false;
     }
+    loaded = 1;
+    return true;
+}
+
+// Start listening for theme changes (see the top of the file). Call after
+// SDL_Init (the thread pushes SDL events). Not when READER_THEME overrides.
+static void theme_listen(void) {
+    const char *forced = getenv("READER_THEME");
+    if (forced && forced[0]) return;
+    if (!theme_dbus_load()) return;
     pthread_t thread;
     if (pthread_create(&thread, nullptr, theme_listen_thread, nullptr) == 0) pthread_detach(thread);
+}
+
+// Settings.ReadOne(ns, key) on conn: the reply (unref it), with `value`
+// on the setting's value, or nullptr.
+static void *theme_portal_read(void *conn, const char *ns, const char *key, ThemeDBusIter *value) {
+    ThemeDBus *d = &theme_dbus;
+    void *msg = d->new_method_call("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
+                                   "org.freedesktop.portal.Settings", "ReadOne");
+    if (!msg) return nullptr;
+    void *reply = nullptr;
+    if (d->append_args(msg, 's', &ns, 's', &key, 0 /* DBUS_TYPE_INVALID */)) {
+        reply = d->send_with_reply_and_block(conn, msg, 1000, nullptr); // don't hold up startup for long
+    }
+    d->unref(msg);
+    ThemeDBusIter it;
+    if (reply && d->iter_init(reply, &it) && d->iter_type(&it) == 'v') {
+        d->iter_recurse(&it, value);
+        return reply;
+    }
+    if (reply) d->unref(reply);
+    return nullptr;
+}
+
+// In a Flatpak, pass the desktop's cursor theme and size to the libdecor
+// that draws the title bar (see the top of the file). Call before SDL_Init:
+// libdecor reads them when SDL starts it. Leaves XCURSOR_THEME alone if set.
+static void theme_cursor_for_title_bar(void) {
+    if (!in_flatpak() || getenv("XCURSOR_THEME") || !theme_dbus_load()) return;
+    ThemeDBus *d = &theme_dbus;
+    void *conn = d->bus_get_private(0 /* DBUS_BUS_SESSION */, nullptr);
+    if (!conn) return;
+    d->set_exit_on_disconnect(conn, 0);
+    ThemeDBusIter v;
+    void *reply = theme_portal_read(conn, "org.gnome.desktop.interface", "cursor-theme", &v);
+    if (reply) {
+        const char *name = nullptr;
+        if (d->iter_type(&v) == 's') d->iter_get(&v, &name);
+        if (name && name[0]) setenv("XCURSOR_THEME", name, 1);
+        d->unref(reply);
+    }
+    reply = theme_portal_read(conn, "org.gnome.desktop.interface", "cursor-size", &v);
+    if (reply) {
+        int32_t size = 0;
+        if (d->iter_type(&v) == 'i') d->iter_get(&v, &size);
+        char text[16];
+        snprintf(text, sizeof(text), "%d", (int)size);
+        if (size > 0 && !getenv("XCURSOR_SIZE")) setenv("XCURSOR_SIZE", text, 1);
+        d->unref(reply);
+    }
+    d->close(conn);
+    d->conn_unref(conn);
 }
 
 // Tell the GTK that draws our title bar (if it's loaded) which variant to
