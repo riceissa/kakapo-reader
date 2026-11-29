@@ -36,6 +36,8 @@
 //   Drag a tab                move it along the tab bar
 //   Scrollbar                 drag the thumb; click the track to jump there
 //   Click page box            type a page number in the toolbar, Enter to go
+//   Click book page box       (PDFs) the same with the book's own page numbers;
+//                             first tell it which book page this is (see toolbar.c)
 //   Ctrl+F, click search box  search (as you type); Enter/Shift+Enter next/previous
 //   Ctrl+G / Ctrl+Shift+G     next/previous search match (also F3 / Shift+F3, and
 //                             the arrow buttons right of the search box)
@@ -56,6 +58,7 @@
 
 #include <SDL2/SDL.h>
 #include <mupdf/fitz.h>
+#include <mupdf/pdf.h> // page labels
 
 // Coding conventions (C23, handmade style) live in CLAUDE.md.
 
@@ -76,6 +79,7 @@ constexpr int   SCROLL_STEP_PX = 60;    // one Up/Down press, in screen pixels
 constexpr float WHEEL_STEP_PX  = 80.0f;  // one mouse wheel notch, in logical pixels
                                          // (scaled up on HiDPI so it feels the same)
 constexpr int   PAGE_CACHE_SLOTS = 8;   // rendered pages kept as textures
+constexpr int   TOOLTIP_DELAY_MS = 500; // how long the mouse rests on something before its tooltip shows
 
 // Screen pixels per point at 100% zoom (on a normal-density display):
 // a point is 1/72 inch and desktop "logical" pixels are 1/96 inch.
@@ -216,6 +220,15 @@ typedef struct {
     fz_link **links;        // [page_count]
     bool     *links_loaded; // [page_count]
 
+    // Book page numbers (PDFs only; see toolbar.c). A PDF may label its
+    // own pages ("xii", "1", ...); otherwise the user can say which book
+    // page a page is, which sets book_offset: book page = page index + 1 +
+    // book_offset. Kept per file in the file history.
+    bool   is_pdf;
+    char **page_labels;     // [page_count], or nullptr if the PDF has none
+    bool   has_book_offset;
+    int    book_offset;
+
     // Back/forward history of jumps (links, table of contents, page box).
     ViewPos back[HISTORY_MAX];
     int     back_count;
@@ -295,6 +308,24 @@ typedef struct {
         y += h + PAGE_GAP_PT;
     }
     r->doc_h = y - PAGE_GAP_PT;
+
+    // The PDF's own page labels, if it has any.
+    pdf_document *pdf = pdf_specifics(ctx, r->doc);
+    r->is_pdf = pdf != nullptr;
+    fz_try(ctx) {
+        if (pdf && pdf_dict_getp(ctx, pdf_trailer(ctx, pdf), "Root/PageLabels")) {
+            r->page_labels = calloc(r->page_count, sizeof(*r->page_labels));
+            for (int i = 0; i < r->page_count; i++) {
+                char label[64] = "";
+                pdf_page_label(ctx, pdf, i, label, sizeof(label));
+                r->page_labels[i] = strdup(label);
+            }
+        }
+    }
+    fz_catch(ctx) {
+        fprintf(stderr, "warning: could not read page labels: %s\n", fz_caught_message(ctx));
+        fz_ignore_error(ctx); // reported above; tells mupdf it's handled
+    }
     r->center_x = r->doc_w / 2.0f;
     r->zoom = ZOOM_DEFAULT;
 
@@ -851,6 +882,10 @@ static void reader_close(Reader *r) {
     for (int i = 0; i < r->outline_count; i++) free(r->outline[i].title);
     free(r->outline);
     free(r->outline_visible);
+    if (r->page_labels) {
+        for (int i = 0; i < r->page_count; i++) free(r->page_labels[i]);
+        free(r->page_labels);
+    }
     *r = (Reader){};
 }
 
@@ -883,12 +918,40 @@ static void reader_close(Reader *r) {
     copy->scroll_y         = r->scroll_y;
     copy->center_x         = r->center_x;
     copy->sidebar_open     = r->sidebar_open;
+    copy->has_book_offset  = r->has_book_offset;
+    copy->book_offset      = r->book_offset;
     memcpy(copy->back, r->back, sizeof(r->back));
     memcpy(copy->forward, r->forward, sizeof(r->forward));
     copy->back_count    = r->back_count;
     copy->forward_count = r->forward_count;
     return true;
 }
+
+// What the book page box shows for page i: the PDF's label for it, the
+// book page number from the user's offset, or "" (not known, or before
+// book page 1).
+static void reader_book_page(const Reader *r, int i, char *out, size_t size) {
+    out[0] = 0;
+    if (r->page_labels) {
+        if (r->page_labels[i]) snprintf(out, size, "%s", r->page_labels[i]);
+    } else if (r->has_book_offset && i + 1 + r->book_offset >= 1) {
+        snprintf(out, size, "%d", i + 1 + r->book_offset);
+    }
+}
+
+// The page that is book page `text`, or -1 if there's none.
+static int reader_find_book_page(const Reader *r, const char *text) {
+    if (r->page_labels) {
+        for (int i = 0; i < r->page_count; i++) {
+            if (r->page_labels[i] && strcasecmp(r->page_labels[i], text) == 0) return i;
+        }
+        return -1;
+    }
+    if (!r->has_book_offset || !text[0]) return -1;
+    return SDL_clamp(atoi(text) - 1 - r->book_offset, 0, r->page_count - 1);
+}
+
+static void book_offset_changed(const Reader *r); // after the tabs
 
 #include "ui.c"
 #include "open_dialog.c"
@@ -1295,6 +1358,21 @@ static bool tabs_open_path(const char *path) {
     return true;
 }
 
+// The user set or cleared r's book page numbering: the same document in
+// other panes follows, and the file history keeps it.
+static void book_offset_changed(const Reader *r) {
+    for (int i = 0; i < tab_count; i++) {
+        for (Pane *p = pane_first_leaf(tabs[i].root); p; p = pane_next_leaf(p)) {
+            Reader *other = p->reader;
+            if (other == r || !other->doc || strcmp(other->path, r->path) != 0) continue;
+            other->has_book_offset = r->has_book_offset;
+            other->book_offset     = r->book_offset;
+        }
+    }
+    history_remember(r);
+    history_save();
+}
+
 #include "single_instance.c"
 
 int main(int argc, char **argv) {
@@ -1377,7 +1455,10 @@ int main(int argc, char **argv) {
     session_load();
     for (int i = 1; i < argc; i++) tabs_open_path(argv[i]);
     for (int i = 0; i < tab_count; i++) {
-        for (Pane *p = pane_first_leaf(tabs[i].root); p; p = pane_next_leaf(p)) p->reader->max_texture_size = max_texture_size;
+        for (Pane *p = pane_first_leaf(tabs[i].root); p; p = pane_next_leaf(p)) {
+            p->reader->max_texture_size = max_texture_size;
+            history_restore_book_offset(p->reader); // the session has positions, not this
+        }
     }
 
     // Nothing open: start with a blank tab and the open dialog in the
@@ -1396,6 +1477,9 @@ int main(int argc, char **argv) {
     SDL_Cursor *cursor_resize_ns = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_SIZENS);
     SDL_Cursor *cursor_hand = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_HAND);
     StatusLabel status_label = {};
+    StatusLabel tooltip = {};      // under a toolbar box the mouse rests on
+    int    tip_box = -1;           // which box (enum toolbar_field) the mouse is on, or -1
+    Uint64 tip_since = 0;          // since when; the tooltip shows TOOLTIP_DELAY_MS later
     fz_link *described_link = nullptr; // link whose description is in link_text
     char link_text[1024] = "";
     fz_link *pressed_link = nullptr;   // link under a left button press, followed on release
@@ -1436,7 +1520,8 @@ int main(int argc, char **argv) {
         int divider = pane_divider_width(pixel_ratio);
         SDL_Rect panes_area = { 0, bar_h, out_w, SDL_max(1, out_h - bar_h) };
         pane_layout(tab->root, panes_area, divider);
-        ToolbarLayout tl = toolbar_layout(out_w, (float)tab_h, pixel_ratio, tab->focus->reader->page_count);
+        ToolbarLayout tl = toolbar_layout(out_w, (float)tab_h, pixel_ratio, tab->focus->reader->page_count,
+                                          tab->focus->reader->is_pdf);
         float edge_grab    = SDL_roundf(SIDEBAR_EDGE_GRAB_PX * pixel_ratio);
         float divider_grab = SDL_roundf(PANE_GRAB_PX * pixel_ratio);
         float pane_min     = PANE_MIN_PX * pixel_ratio;
@@ -1558,6 +1643,30 @@ int main(int argc, char **argv) {
             tab_bar.hover_close = hover_close;
             tab_bar.dirty = true;
         }
+        // Tooltips for the page boxes, saying which is which.
+        const char *tip_text = nullptr;
+        SDL_FRect tip_under = {};
+        int box = -1;
+        if (buttons_live && reader->doc) {
+            if (point_in_frect(abs_mx, abs_my, tl.book_box) && toolbar.focus != TOOLBAR_FIELD_BOOK) {
+                tip_under = tl.book_box;
+                box = TOOLBAR_FIELD_BOOK;
+                tip_text = reader->page_labels    ? "Book page (the PDF's page labels)"
+                         : reader->has_book_offset ? "Book page (Enter on an empty box forgets the numbering)"
+                         : "Book page: type the page number printed on this page";
+            } else if (point_in_frect(abs_mx, abs_my, tl.page_box) && toolbar.focus != TOOLBAR_FIELD_PAGE) {
+                tip_under = tl.page_box;
+                box = TOOLBAR_FIELD_PAGE;
+                tip_text = reader->is_pdf ? "PDF page" : "Page";
+            }
+        }
+        if (box != tip_box) {
+            tip_box = box;
+            tip_since = SDL_GetTicks64();
+        }
+        Uint64 tip_age = SDL_GetTicks64() - tip_since;
+        bool show_tip = tip_text && tip_age >= TOOLTIP_DELAY_MS;
+
         toolbar.hover = !buttons_live || !reader->doc          ? TOOLBAR_BUTTON_NONE
                       : point_in_frect(abs_mx, abs_my, tl.search_prev) ? TOOLBAR_BUTTON_PREV
                       : point_in_frect(abs_mx, abs_my, tl.search_next) ? TOOLBAR_BUTTON_NEXT
@@ -1566,7 +1675,8 @@ int main(int argc, char **argv) {
                       : TOOLBAR_BUTTON_NONE;
 
         bool over_field = reader->doc && !open_dialog.active &&
-                          (point_in_frect(abs_mx, abs_my, tl.page_box) || point_in_frect(abs_mx, abs_my, tl.zoom_box) ||
+                          (point_in_frect(abs_mx, abs_my, tl.book_box) || point_in_frect(abs_mx, abs_my, tl.page_box) ||
+                           point_in_frect(abs_mx, abs_my, tl.zoom_box) ||
                            point_in_frect(abs_mx, abs_my, tl.search_box));
         const Pane *divider_shown = divider_dragging ? divider_dragging : hover_divider;
         SDL_Cursor *want = (over_side_edge || side_dragging) ? cursor_resize
@@ -1628,6 +1738,12 @@ int main(int argc, char **argv) {
             status_label_draw(&status_label, renderer, link_text, hg.view.x + pad, hg.view.y + hg.view.h - pad,
                               hg.view.w - 2 * pad, pixel_ratio);
         }
+        if (show_tip) {
+            int pad = (int)SDL_roundf(8.0f * pixel_ratio);
+            int bottom = (int)(tip_under.y + tip_under.h) + (int)SDL_roundf(26.0f * pixel_ratio);
+            status_label_draw(&tooltip, renderer, tip_text, (int)tip_under.x, bottom,
+                              out_w - (int)tip_under.x - pad, pixel_ratio);
+        }
         if (open_dialog.active) open_dialog_draw(&open_dialog, renderer, out_w, out_h, pixel_ratio);
         SDL_RenderPresent(renderer);
 
@@ -1635,7 +1751,10 @@ int main(int argc, char **argv) {
         // spin. Holding a key scrolls continuously via the OS key repeat.
         // The exception is a running search, which needs frames to progress.
         SDL_Event e;
-        bool have_event = scanning ? SDL_PollEvent(&e) : SDL_WaitEvent(&e);
+        // And a tooltip about to show needs a frame when its time comes.
+        bool have_event = scanning ? SDL_PollEvent(&e)
+                        : tip_text && !show_tip ? SDL_WaitEventTimeout(&e, (int)(TOOLTIP_DELAY_MS - tip_age) + 1)
+                        : SDL_WaitEvent(&e);
         if (have_event) do {
             if (tab_count == 0) break;
             // An earlier event may have switched tabs, focus or split a pane.
@@ -1644,7 +1763,7 @@ int main(int argc, char **argv) {
             focus  = tab->focus;
             reader = focus->reader;
             fg = pane_geometry(focus, win.sidebar_w, pixel_ratio);
-            tl = toolbar_layout(out_w, (float)tab_h, pixel_ratio, reader->page_count);
+            tl = toolbar_layout(out_w, (float)tab_h, pixel_ratio, reader->page_count, reader->is_pdf);
             int tabs_before = tab_count, active_before = active_tab;
             int panes_before = pane_count(tab->root);
             float step   = (float)SCROLL_STEP_PX / reader->scale;
@@ -1775,6 +1894,7 @@ int main(int argc, char **argv) {
                 // Clicking a toolbar box focuses it; clicking anywhere else
                 // leaves whichever box had focus (except the search box's
                 // own buttons, which keep it, like Ctrl+G does).
+                bool on_book_box   = point_in_frect(bx, by, tl.book_box);
                 bool on_page_box   = point_in_frect(bx, by, tl.page_box);
                 bool on_zoom_box   = point_in_frect(bx, by, tl.zoom_box);
                 bool on_search_box = point_in_frect(bx, by, tl.search_box);
@@ -1782,7 +1902,8 @@ int main(int argc, char **argv) {
                 bool on_next       = point_in_frect(bx, by, tl.search_next);
                 bool on_zoom_out   = point_in_frect(bx, by, tl.zoom_out);
                 bool on_zoom_in    = point_in_frect(bx, by, tl.zoom_in);
-                if ((!on_page_box && toolbar.focus == TOOLBAR_FIELD_PAGE) ||
+                if ((!on_book_box && toolbar.focus == TOOLBAR_FIELD_BOOK) ||
+                    (!on_page_box && toolbar.focus == TOOLBAR_FIELD_PAGE) ||
                     (!on_zoom_box && toolbar.focus == TOOLBAR_FIELD_ZOOM) ||
                     (!on_search_box && !on_prev && !on_next && toolbar.focus == TOOLBAR_FIELD_SEARCH)) {
                     toolbar_end_edit(&toolbar);
@@ -1802,11 +1923,18 @@ int main(int argc, char **argv) {
                         reader_set_zoom(reader, zoom_step(reader->zoom, on_zoom_in ? +1 : -1), fg.view.h);
                         break;
                     }
+                    char text[64];
+                    if (on_book_box && toolbar.focus != TOOLBAR_FIELD_BOOK) {
+                        reader_book_page(reader, reader_current_page(reader), text, sizeof(text));
+                        toolbar_begin_number_edit(&toolbar, TOOLBAR_FIELD_BOOK, text);
+                    }
                     if (on_page_box && toolbar.focus != TOOLBAR_FIELD_PAGE) {
-                        toolbar_begin_number_edit(&toolbar, TOOLBAR_FIELD_PAGE, reader_current_page(reader) + 1);
+                        snprintf(text, sizeof(text), "%d", reader_current_page(reader) + 1);
+                        toolbar_begin_number_edit(&toolbar, TOOLBAR_FIELD_PAGE, text);
                     }
                     if (on_zoom_box && toolbar.focus != TOOLBAR_FIELD_ZOOM) {
-                        toolbar_begin_number_edit(&toolbar, TOOLBAR_FIELD_ZOOM, zoom_percent(reader->zoom));
+                        snprintf(text, sizeof(text), "%d", zoom_percent(reader->zoom));
+                        toolbar_begin_number_edit(&toolbar, TOOLBAR_FIELD_ZOOM, text);
                     }
                     if (on_search_box && toolbar.focus != TOOLBAR_FIELD_SEARCH) {
                         toolbar_begin_search_edit(&toolbar, reader);

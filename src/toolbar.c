@@ -5,6 +5,15 @@
 // Left: page number box ("[ 12 ] / 207"). Click it, type a page number,
 // Enter to jump there.
 //
+// PDFs also get a book page box before it, for the page numbers printed
+// in the book, which often don't match the PDF's (front matter, a scan
+// starting at the cover). If the PDF labels its pages itself, the box
+// shows the current page's label ("xii"), and typing a label jumps there.
+// Otherwise it starts out blank ("Book"): type the book page number of
+// the current page, and from then on it shows book page numbers and
+// typing one jumps to that book page. Enter on an empty box forgets
+// the numbering again. (That offset is kept per file in the history.)
+//
 // After it: zoom out / in buttons around a zoom box ("[-] [ 100% ] [+]").
 // The buttons step through ZOOM_LEVELS like Ctrl+- / Ctrl++; click the box,
 // type a percentage (ZOOM_MIN to ZOOM_MAX) and press Enter to zoom to it.
@@ -34,6 +43,7 @@ enum toolbar_button : int {
 
 enum toolbar_field : int {
     TOOLBAR_FIELD_NONE,
+    TOOLBAR_FIELD_BOOK,
     TOOLBAR_FIELD_PAGE,
     TOOLBAR_FIELD_ZOOM,
     TOOLBAR_FIELD_SEARCH,
@@ -42,8 +52,8 @@ enum toolbar_field : int {
 typedef struct {
     enum toolbar_field focus;
     bool replace_on_type; // the field's text is "selected": typing replaces it
-    char number_text[12]; // page or zoom box being typed in; the search text
-                          // lives in the active Reader's Search
+    char number_text[32]; // book page, page or zoom box being typed in; the
+                          // search text lives in the active Reader's Search
     enum toolbar_button hover; // set by main from the mouse position
 
     SDL_Texture *texture;
@@ -53,6 +63,7 @@ typedef struct {
 
 typedef struct {
     SDL_FRect sidebar_button;
+    SDL_FRect book_box; // zero size when there's none
     SDL_FRect page_box;
     SDL_FRect zoom_out, zoom_box, zoom_in;
     SDL_FRect search_box;
@@ -68,14 +79,19 @@ static void page_count_label(char *out, size_t size, int page_count) {
 }
 
 // Where the boxes are, in window output pixels, for a toolbar whose top is
-// at y (page_count: the zoom controls go after the "/ 207" label).
-static ToolbarLayout toolbar_layout(int out_w, float y, float pr, int page_count) {
+// at y (page_count: the zoom controls go after the "/ 207" label;
+// book_box: whether there's a book page box, i.e. it's a PDF).
+static ToolbarLayout toolbar_layout(int out_w, float y, float pr, int page_count, bool book_box) {
     float pad   = SDL_roundf(8.0f * pr);
     float inset = SDL_roundf(6.0f * pr);
     float h     = SDL_roundf(TOOLBAR_H_PX * pr) - 2.0f * inset;
-    ToolbarLayout l;
+    ToolbarLayout l = {};
     l.sidebar_button = (SDL_FRect){ pad, y + inset, h + SDL_roundf(4.0f * pr), h };
     float x = l.sidebar_button.x + l.sidebar_button.w + SDL_roundf(10.0f * pr);
+    if (book_box) {
+        l.book_box = (SDL_FRect){ x, y + inset, SDL_roundf(56.0f * pr), h };
+        x += l.book_box.w + SDL_roundf(6.0f * pr);
+    }
     l.page_box = (SDL_FRect){ x, y + inset, SDL_roundf(56.0f * pr), h };
     char of[32];
     page_count_label(of, sizeof(of), page_count);
@@ -102,10 +118,11 @@ static void toolbar_end_edit(Toolbar *t) {
     t->focus = TOOLBAR_FIELD_NONE;
 }
 
-// Start typing in the page or zoom box, which shows `value` until then.
-static void toolbar_begin_number_edit(Toolbar *t, enum toolbar_field field, int value) {
+// Start typing in the book page, page or zoom box, which shows `text`
+// until then.
+static void toolbar_begin_number_edit(Toolbar *t, enum toolbar_field field, const char *text) {
     toolbar_end_edit(t);
-    snprintf(t->number_text, sizeof(t->number_text), "%d", value);
+    snprintf(t->number_text, sizeof(t->number_text), "%s", text);
     t->focus = field;
     t->replace_on_type = true;
 }
@@ -150,11 +167,14 @@ static bool toolbar_handle_event(Toolbar *t, Reader *r, const SDL_Event *e, int 
         if (search) {
             toolbar_search_insert(t, r, e->text.text);
         } else {
-            int max_digits = t->focus == TOOLBAR_FIELD_ZOOM ? 3 : 6;
+            // Numbers only, except page labels, which can be anything ("xii", "A-3").
+            bool any = t->focus == TOOLBAR_FIELD_BOOK && r->page_labels;
+            int max_len = any ? 20 : t->focus == TOOLBAR_FIELD_ZOOM ? 3 : 6;
             int len = t->replace_on_type ? 0 : (int)strlen(t->number_text);
             t->replace_on_type = false;
-            for (const char *c = e->text.text; *c; c++) {
-                if (*c >= '0' && *c <= '9' && len < max_digits) t->number_text[len++] = *c;
+            for (const unsigned char *c = (const unsigned char *)e->text.text; *c; c++) {
+                bool ok = any ? *c >= 0x20 : (*c >= '0' && *c <= '9');
+                if (ok && len < max_len) t->number_text[len++] = (char)*c;
             }
             t->number_text[len] = 0;
         }
@@ -192,7 +212,7 @@ static bool toolbar_handle_event(Toolbar *t, Reader *r, const SDL_Event *e, int 
             q[len] = 0;
             t->replace_on_type = false;
             if (search) toolbar_search_changed(r, q);
-            else        snprintf(t->number_text, sizeof(t->number_text), "%.11s", q);
+            else        snprintf(t->number_text, sizeof(t->number_text), "%.31s", q);
             return true;
         }
         toolbar_end_edit(t);
@@ -210,6 +230,24 @@ static bool toolbar_handle_event(Toolbar *t, Reader *r, const SDL_Event *e, int 
         if (search) {
             search_move(r, shift ? -1 : 1);
             t->replace_on_type = false;
+        } else if (t->focus == TOOLBAR_FIELD_BOOK) {
+            const char *text = t->number_text;
+            if (!r->page_labels && !text[0]) {
+                // Empty: forget the book's numbering.
+                if (r->has_book_offset) {
+                    r->has_book_offset = false;
+                    book_offset_changed(r);
+                }
+            } else if (!r->page_labels && !r->has_book_offset) {
+                // First number given: that's the book page of the current page.
+                r->has_book_offset = true;
+                r->book_offset = atoi(text) - (reader_current_page(r) + 1);
+                book_offset_changed(r);
+            } else {
+                int i = reader_find_book_page(r, text);
+                if (i >= 0) reader_jump(r, r->page_top[i]);
+            }
+            toolbar_end_edit(t);
         } else if (t->focus == TOOLBAR_FIELD_ZOOM) {
             if (t->number_text[0]) reader_set_zoom(r, zoom_from_percent(atoi(t->number_text)), view_h);
             toolbar_end_edit(t);
@@ -229,7 +267,7 @@ static bool toolbar_handle_event(Toolbar *t, Reader *r, const SDL_Event *e, int 
         q[len] = 0;
         t->replace_on_type = false;
         if (search) toolbar_search_changed(r, q);
-        else        snprintf(t->number_text, sizeof(t->number_text), "%.11s", q);
+        else        snprintf(t->number_text, sizeof(t->number_text), "%.31s", q);
     } break;
     case SDLK_LEFT: case SDLK_RIGHT: case SDLK_HOME: case SDLK_END:
         t->replace_on_type = false; // "deselect"; the caret always sits at the end
@@ -266,7 +304,7 @@ static void toolbar_render(Toolbar *t, SDL_Renderer *renderer, int w, int h, flo
     float size = TOOLBAR_FONT_PX * pr;
     int   line = SDL_max(1, (int)pr);
     float tpad = SDL_roundf(6.0f * pr); // text padding inside a box
-    ToolbarLayout l = toolbar_layout(w, 0.0f, pr, r->page_count);
+    ToolbarLayout l = toolbar_layout(w, 0.0f, pr, r->page_count, r->is_pdf);
     float baseline = l.page_box.y + l.page_box.h * 0.5f + size * 0.35f;
     float sel_y = l.page_box.y + l.page_box.h * 0.2f, sel_h = l.page_box.h * 0.6f;
     bool has_doc = r->doc != nullptr;
@@ -274,13 +312,24 @@ static void toolbar_render(Toolbar *t, SDL_Renderer *renderer, int w, int h, flo
 
     // Page and zoom box text, right-aligned like number fields; the zoom
     // box's number is followed by a "%" that isn't part of what's typed.
-    char number[16] = "";
+    char number[40] = "";
     if (t->focus == TOOLBAR_FIELD_PAGE) snprintf(number, sizeof(number), "%s", t->number_text);
     else if (has_doc)                   snprintf(number, sizeof(number), "%d", reader_current_page(r) + 1);
     float number_w = ui_text_width(number, -1, size);
     float number_x = l.page_box.x + l.page_box.w - tpad - number_w;
 
-    char zoom[16] = "";
+    char book[64] = "";
+    if (t->focus == TOOLBAR_FIELD_BOOK) snprintf(book, sizeof(book), "%s", t->number_text);
+    else if (has_doc)                   reader_book_page(r, reader_current_page(r), book, sizeof(book));
+    // Unknown book page: a hint instead, unless it's that the current
+    // page comes before book page 1.
+    bool book_hint = !book[0] && t->focus != TOOLBAR_FIELD_BOOK && !r->page_labels && !r->has_book_offset;
+    float book_avail = l.book_box.w - 2.0f * tpad - line;
+    while (book[0] && ui_text_width(book, -1, size) > book_avail) memmove(book, book + 1, strlen(book)); // keep the end
+    float book_w = ui_text_width(book, -1, size);
+    float book_x = l.book_box.x + l.book_box.w - tpad - book_w;
+
+    char zoom[40] = "";
     if (t->focus == TOOLBAR_FIELD_ZOOM) snprintf(zoom, sizeof(zoom), "%s", t->number_text);
     else if (has_doc)                   snprintf(zoom, sizeof(zoom), "%d", zoom_percent(r->zoom));
     float percent_w = ui_text_width("%", -1, size);
@@ -326,6 +375,17 @@ static void toolbar_render(Toolbar *t, SDL_Renderer *renderer, int w, int h, flo
         draw_sidebar_icon(pix, l.sidebar_button, sidebar_open, pr, line);
 
         if (has_doc) {
+            if (r->is_pdf) {
+                bool book_focus = t->focus == TOOLBAR_FIELD_BOOK;
+                draw_field_frame(pix, l.book_box, book_focus, line);
+                if (book_focus && t->replace_on_type && book[0]) {
+                    pixmap_fill_rect(pix, (int)book_x - line, (int)sel_y, (int)book_w + 2 * line, (int)sel_h, theme.selected);
+                }
+                if (book_focus && !t->replace_on_type) {
+                    pixmap_fill_rect(pix, (int)(book_x + book_w) + line, (int)sel_y, line, (int)sel_h, theme.text);
+                }
+            }
+
             bool page_focus = t->focus == TOOLBAR_FIELD_PAGE;
             draw_field_frame(pix, l.page_box, page_focus, line);
             if (page_focus && t->replace_on_type && number[0]) {
@@ -362,6 +422,10 @@ static void toolbar_render(Toolbar *t, SDL_Renderer *renderer, int w, int h, flo
 
         dev = fz_new_draw_device(ctx, fz_identity, pix);
         if (has_doc) {
+            if (r->is_pdf) {
+                if (book_hint) ui_draw_text(dev, "Book", -1, l.book_box.x + tpad, baseline, size, theme.dim);
+                else           ui_draw_text(dev, book, -1, book_x, baseline, size, theme.text);
+            }
             ui_draw_text(dev, number, -1, number_x, baseline, size, theme.text);
             char of[32];
             page_count_label(of, sizeof(of), r->page_count);
@@ -422,9 +486,9 @@ static void toolbar_draw(Toolbar *t, SDL_Renderer *renderer, int out_w, int y, f
     // Redraw only when something shown changed.
     const Search *s = &r->search;
     char key[sizeof(t->drawn)];
-    snprintf(key, sizeof(key), "%d %d %d %d %.3f %d %d %d %d %d %s|%d %d %d %d %d %d %s", (int)t->hover, sidebar_open, out_w, h, pr,
+    snprintf(key, sizeof(key), "%p %d %d %d %d %.3f %d %d %d %d %d %s %d %d|%d %d %d %d %d %d %s", (void *)r->doc, (int)t->hover, sidebar_open, out_w, h, pr,
              r->doc ? reader_current_page(r) : -1, r->page_count, zoom_percent(r->zoom), (int)t->focus,
-             t->replace_on_type, t->number_text,
+             t->replace_on_type, t->number_text, r->has_book_offset, r->book_offset,
              s->visible, s->scanned, s->hit_count, s->current, r->page_count ? s->scanned * 100 / r->page_count : 0,
              (int)strlen(s->query), s->query);
     if (strcmp(key, t->drawn) != 0 || !t->texture) {

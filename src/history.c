@@ -6,7 +6,10 @@
 // Lives next to the session, at $XDG_STATE_HOME/kakapo-reader/history.
 // Plain text, one line per file, most recent first:
 //
-//   file <last opened, unix time in ms> <zoom %> <page> <y offset in page, pt> <center x, pt> sidebar=<0/1> <path>
+//   file <last opened, unix time in ms> <zoom %> <page> <y offset in page, pt> <center x, pt> sidebar=<0/1> [book=<n>] <path>
+//
+// book=<n> is there if the user numbered the book's pages (see toolbar.c):
+// book page = PDF page + n.
 //
 // Updated when a document is closed (tab closed, replaced by Ctrl+O, quit)
 // and when one is opened. Tabs restored from the session use the session's
@@ -23,6 +26,8 @@ typedef struct {
     int     page;
     float   offset, center_x;
     bool    sidebar_open;
+    bool    has_book_offset;
+    int     book_offset;
 } HistoryEntry;
 
 static HistoryEntry *history;
@@ -65,7 +70,10 @@ static void history_load(void) {
             continue; // comment, blank or damaged line
         }
         const char *file = line + used;
-        if (history_find(file)) continue; // keep the first (most recent)
+        int book = 0, used2 = 0;
+        bool has_book = sscanf(file, "book=%d %n", &book, &used2) == 1 && used2 > 0;
+        if (has_book) file += used2;
+        if (!file[0] || history_find(file)) continue; // keep the first (most recent)
         if (history_count == history_cap) {
             history_cap = history_cap ? history_cap * 2 : 256;
             history = realloc(history, history_cap * sizeof(*history));
@@ -73,6 +81,7 @@ static void history_load(void) {
         history[history_count++] = (HistoryEntry){
             .path = strdup(file), .last_opened = last, .zoom_pct = zoom_pct, .page = page,
             .offset = offset, .center_x = center_x, .sidebar_open = sidebar != 0,
+            .has_book_offset = has_book, .book_offset = book,
         };
     }
     fclose(f);
@@ -103,8 +112,10 @@ static void history_save(void) {
     fprintf(f, "# kakapo-reader file history, most recent first\n");
     for (int i = 0; i < history_count; i++) {
         const HistoryEntry *h = &history[i];
-        fprintf(f, "file %lld %d %d %.2f %.2f sidebar=%d %s\n", (long long)h->last_opened, h->zoom_pct, h->page,
-                h->offset, h->center_x, h->sidebar_open ? 1 : 0, h->path);
+        char book[32] = "";
+        if (h->has_book_offset) snprintf(book, sizeof(book), "book=%d ", h->book_offset);
+        fprintf(f, "file %lld %d %d %.2f %.2f sidebar=%d %s%s\n", (long long)h->last_opened, h->zoom_pct, h->page,
+                h->offset, h->center_x, h->sidebar_open ? 1 : 0, book, h->path);
     }
     bool ok = fflush(f) == 0;
     ok = fclose(f) == 0 && ok;
@@ -136,6 +147,19 @@ static void history_remember(const Reader *r) {
     h->offset       = r->scroll_y - r->page_top[page];
     h->center_x     = r->center_x;
     h->sidebar_open = r->sidebar_open;
+    h->has_book_offset = r->has_book_offset;
+    h->book_offset     = r->book_offset;
+}
+
+// Just the book page numbering, for documents reopened from the session
+// (which has their positions).
+static void history_restore_book_offset(Reader *r) {
+    if (!r->doc) return;
+    history_load();
+    const HistoryEntry *h = history_find(r->path);
+    if (!h) return;
+    r->has_book_offset = h->has_book_offset;
+    r->book_offset     = h->book_offset;
 }
 
 // A document was just opened: put it back where it was last time, if it's
@@ -150,6 +174,8 @@ static void history_restore(Reader *r) {
         r->scroll_y     = r->page_top[page] + h->offset;
         r->center_x     = h->center_x;
         r->sidebar_open = h->sidebar_open;
+        r->has_book_offset = h->has_book_offset;
+        r->book_offset     = h->book_offset;
     }
     history_remember(r);
 }
