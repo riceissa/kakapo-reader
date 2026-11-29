@@ -1442,7 +1442,8 @@ int main(int argc, char **argv) {
         SDL_Quit();
         return single_instance_forward(argc, argv) ? 0 : 1;
     }
-    theme_init(); // light/dark from GNOME, and follow changes
+    theme_set(theme_want_dark()); // and follow changes: SDL_EVENT_SYSTEM_THEME_CHANGED
+    theme_listen();
 
     // Window size and maximized state come back from the last session.
     SessionWindow win = { .normal_w = 800, .normal_h = 1000, .sidebar_w = SIDEBAR_W_PX };
@@ -1914,9 +1915,11 @@ int main(int argc, char **argv) {
                     free(msg);
                     tab_bar.dirty = true;
                 }
-                if (e.type == THEME_EVENT && theme.dark != (e.user.code == 1)) {
+                break;
+            case SDL_EVENT_SYSTEM_THEME_CHANGED:
+                if (theme.dark != theme_want_dark()) {
                     // Everything drawn ahead of time is in the old colors.
-                    theme_set(e.user.code == 1);
+                    theme_set(!theme.dark);
                     theme_sync_title_bar(theme.dark);
                     // libdecor repaints the title bar when the title changes,
                     // so change it; the real title is set again this frame.

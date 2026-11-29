@@ -15,6 +15,9 @@
 // libwayland-client SDL already loaded (dlopen RTLD_NOLOAD, as with GTK in
 // theme.c): no new build dependency. Elsewhere (X11) SDL_RaiseWindow it is.
 
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <pthread.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 

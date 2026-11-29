@@ -1,10 +1,18 @@
 // Light/dark theme. #included from main.c (before ui.c).
 //
-// Follows GNOME's color-scheme setting: 'prefer-dark' is dark, 'default'
-// and 'prefer-light' are light. It's read with `gsettings get` at startup
-// and watched with a `gsettings monitor` child process, whose output a
-// thread turns into a THEME_EVENT, so the reader switches live. Set
-// READER_THEME=dark or READER_THEME=light to override.
+// Follows the desktop's light/dark preference, which SDL reads from the
+// Settings portal (GNOME's color-scheme: 'prefer-dark' is dark, 'default'
+// and 'prefer-light' are light). The portal works the same inside a
+// Flatpak sandbox. Set READER_THEME=dark or READER_THEME=light to
+// override; it's read each time the theme is, so a test can change it and
+// push SDL_EVENT_SYSTEM_THEME_CHANGED to switch live.
+//
+// Changes: SDL sends SDL_EVENT_SYSTEM_THEME_CHANGED, but while we sleep in
+// SDL_WaitEvent it only looks at D-Bus every 3 seconds. So a thread of
+// ours listens for the portal's SettingChanged signal itself and sends
+// that event right away, with the new value. It uses the libdbus SDL
+// already loaded (dlopen RTLD_NOLOAD, like GTK below): no new build
+// dependency. Without it, SDL's own (slower) event still comes.
 //
 // The window's title bar on Wayland is drawn by libdecor's GTK plugin,
 // which only reads the preference when the window is created. On every
@@ -18,10 +26,8 @@
 // content.
 
 #include <dlfcn.h>
-#include <fcntl.h>
 #include <pthread.h>
-#include <signal.h>
-#include <sys/prctl.h>
+#include <stdatomic.h>
 
 typedef struct {
     bool     dark;
@@ -85,83 +91,115 @@ static const Theme THEME_DARK = {
 };
 
 static Theme theme = THEME_LIGHT;
-static Uint32 THEME_EVENT; // SDL user event; event.user.code = 1 for dark
 
 static void theme_set(bool dark) {
     theme = dark ? THEME_DARK : THEME_LIGHT;
 }
 
-static bool theme_parse(const char *s) {
-    return strstr(s, "prefer-dark") != nullptr;
+// The portal's color-scheme as our listener last heard it (0 no
+// preference, 1 prefer dark, 2 prefer light), or -1 before any change.
+static atomic_int theme_portal_scheme = -1;
+
+// Whether the theme should be dark now: READER_THEME if set, else the
+// desktop's preference (light if there's none). Call after SDL_Init.
+static bool theme_want_dark(void) {
+    const char *forced = getenv("READER_THEME");
+    if (forced && forced[0]) return strcmp(forced, "dark") == 0;
+    int scheme = atomic_load(&theme_portal_scheme);
+    if (scheme >= 0) return scheme == 1;
+    return SDL_GetSystemTheme() == SDL_SYSTEM_THEME_DARK;
 }
 
-// The current GNOME preference (false = light if it can't be read).
-static bool theme_system_is_dark(void) {
-    FILE *p = popen("gsettings get org.gnome.desktop.interface color-scheme 2>/dev/null", "r");
-    if (!p) return false;
-    char line[128] = "";
-    if (!fgets(line, sizeof(line), p)) line[0] = 0;
-    pclose(p);
-    return theme_parse(line);
+// The few libdbus functions the listener needs. Its types are opaque
+// pointers here, except an argument iterator, which is never more than 16
+// pointers (dbus-message.h).
+typedef struct { void *opaque[16]; } ThemeDBusIter;
+typedef struct {
+    void    *(*bus_get_private)(int type, void *error);
+    void     (*set_exit_on_disconnect)(void *conn, uint32_t exit);
+    void     (*add_match)(void *conn, const char *rule, void *error);
+    uint32_t (*read_write)(void *conn, int timeout_ms);
+    void    *(*pop_message)(void *conn);
+    uint32_t (*is_signal)(void *msg, const char *iface, const char *member);
+    void     (*unref)(void *msg);
+    uint32_t (*iter_init)(void *msg, ThemeDBusIter *it);
+    int      (*iter_type)(ThemeDBusIter *it);
+    uint32_t (*iter_next)(ThemeDBusIter *it);
+    void     (*iter_recurse)(ThemeDBusIter *it, ThemeDBusIter *sub);
+    void     (*iter_get)(ThemeDBusIter *it, void *value);
+} ThemeDBus;
+
+static ThemeDBus theme_dbus;
+
+// SettingChanged("org.freedesktop.appearance", "color-scheme", <uint32>):
+// the value, or -1 if msg isn't that.
+static int theme_scheme_from_signal(void *msg) {
+    ThemeDBus *d = &theme_dbus;
+    if (!d->is_signal(msg, "org.freedesktop.portal.Settings", "SettingChanged")) return -1;
+    ThemeDBusIter it, value;
+    const char *ns = nullptr, *key = nullptr;
+    if (!d->iter_init(msg, &it) || d->iter_type(&it) != 's') return -1;
+    d->iter_get(&it, &ns);
+    if (!d->iter_next(&it) || d->iter_type(&it) != 's') return -1;
+    d->iter_get(&it, &key);
+    if (strcmp(ns, "org.freedesktop.appearance") != 0 || strcmp(key, "color-scheme") != 0) return -1;
+    if (!d->iter_next(&it) || d->iter_type(&it) != 'v') return -1;
+    d->iter_recurse(&it, &value);
+    if (d->iter_type(&value) != 'u') return -1;
+    uint32_t scheme = 0;
+    d->iter_get(&value, &scheme);
+    return (int)scheme;
 }
 
-// Reads gsettings monitor's output from a pipe. Uses read(), not stdio: a
-// thread blocked in fgets holds that FILE's lock, and glibc's exit()
-// flushes all FILEs, so quitting would hang waiting for the next line.
-static void *theme_watch_thread(void *arg) {
-    int fd = (int)(intptr_t)arg;
-    char line[256];
-    int len = 0;
-    for (;;) {
-        char c;
-        ssize_t n = read(fd, &c, 1);
-        if (n <= 0) break; // gsettings exited
-        if (c != '\n') {
-            if (len + 1 < (int)sizeof(line)) line[len++] = c;
-            continue;
+// Blocks on its own connection to the session bus until a signal comes.
+static void *theme_listen_thread(void *arg) {
+    ThemeDBus *d = &theme_dbus;
+    void *conn = d->bus_get_private(0 /* DBUS_BUS_SESSION */, nullptr);
+    if (!conn) return nullptr;
+    d->set_exit_on_disconnect(conn, 0); // libdbus would exit() the app otherwise
+    d->add_match(conn, "type='signal',interface='org.freedesktop.portal.Settings',member='SettingChanged',"
+                       "arg0='org.freedesktop.appearance',arg1='color-scheme'", nullptr);
+    while (d->read_write(conn, -1)) { // false: the bus went away
+        for (void *msg; (msg = d->pop_message(conn));) {
+            int scheme = theme_scheme_from_signal(msg);
+            d->unref(msg);
+            if (scheme < 0) continue;
+            atomic_store(&theme_portal_scheme, scheme);
+            SDL_Event e = { .type = SDL_EVENT_SYSTEM_THEME_CHANGED };
+            SDL_PushEvent(&e); // wakes up the main loop
         }
-        line[len] = 0;
-        len = 0;
-        SDL_Event e = {};
-        e.type = THEME_EVENT;
-        e.user.code = theme_parse(line) ? 1 : 0;
-        SDL_PushEvent(&e); // wakes up the main loop
     }
-    close(fd);
     return nullptr;
 }
 
-// Start following the system setting. Call after SDL_Init.
-static void theme_init(void) {
-    THEME_EVENT = SDL_RegisterEvents(1);
-
+// Start listening for theme changes (see the top of the file). Call after
+// SDL_Init, which loads libdbus. Not when READER_THEME overrides.
+static void theme_listen(void) {
     const char *forced = getenv("READER_THEME");
-    if (forced && forced[0]) {
-        theme_set(strcmp(forced, "dark") == 0);
-        return; // no watching when overridden
+    if (forced && forced[0]) return;
+    void *lib = dlopen("libdbus-1.so.3", RTLD_LAZY | RTLD_NOLOAD);
+    if (!lib) return; // kept open: the thread uses it for good
+    theme_dbus = (ThemeDBus){
+        .bus_get_private        = (void *(*)(int, void *))dlsym(lib, "dbus_bus_get_private"),
+        .set_exit_on_disconnect = (void (*)(void *, uint32_t))dlsym(lib, "dbus_connection_set_exit_on_disconnect"),
+        .add_match              = (void (*)(void *, const char *, void *))dlsym(lib, "dbus_bus_add_match"),
+        .read_write             = (uint32_t (*)(void *, int))dlsym(lib, "dbus_connection_read_write"),
+        .pop_message            = (void *(*)(void *))dlsym(lib, "dbus_connection_pop_message"),
+        .is_signal              = (uint32_t (*)(void *, const char *, const char *))dlsym(lib, "dbus_message_is_signal"),
+        .unref                  = (void (*)(void *))dlsym(lib, "dbus_message_unref"),
+        .iter_init              = (uint32_t (*)(void *, ThemeDBusIter *))dlsym(lib, "dbus_message_iter_init"),
+        .iter_type              = (int (*)(ThemeDBusIter *))dlsym(lib, "dbus_message_iter_get_arg_type"),
+        .iter_next              = (uint32_t (*)(ThemeDBusIter *))dlsym(lib, "dbus_message_iter_next"),
+        .iter_recurse           = (void (*)(ThemeDBusIter *, ThemeDBusIter *))dlsym(lib, "dbus_message_iter_recurse"),
+        .iter_get               = (void (*)(ThemeDBusIter *, void *))dlsym(lib, "dbus_message_iter_get_basic"),
+    };
+    ThemeDBus *d = &theme_dbus;
+    if (!d->bus_get_private || !d->set_exit_on_disconnect || !d->add_match || !d->read_write || !d->pop_message ||
+        !d->is_signal || !d->unref || !d->iter_init || !d->iter_type || !d->iter_next || !d->iter_recurse || !d->iter_get) {
+        return;
     }
-    theme_set(theme_system_is_dark());
-
-    // gsettings monitor prints a line each time the key changes. It runs
-    // as a child that dies with us (PR_SET_PDEATHSIG), so it never lingers.
-    int fds[2];
-    if (pipe(fds) != 0) return;
-    pid_t pid = fork();
-    if (pid < 0) { close(fds[0]); close(fds[1]); return; }
-    if (pid == 0) {
-        prctl(PR_SET_PDEATHSIG, SIGTERM);
-        dup2(fds[1], STDOUT_FILENO);
-        close(fds[0]);
-        close(fds[1]);
-        int devnull = open("/dev/null", O_WRONLY);
-        if (devnull >= 0) dup2(devnull, STDERR_FILENO);
-        execlp("gsettings", "gsettings", "monitor", "org.gnome.desktop.interface", "color-scheme", (char *)nullptr);
-        _exit(127);
-    }
-    close(fds[1]);
     pthread_t thread;
-    if (pthread_create(&thread, nullptr, theme_watch_thread, (void *)(intptr_t)fds[0]) == 0) pthread_detach(thread);
-    else close(fds[0]);
+    if (pthread_create(&thread, nullptr, theme_listen_thread, nullptr) == 0) pthread_detach(thread);
 }
 
 // Tell the GTK that draws our title bar (if it's loaded) which variant to

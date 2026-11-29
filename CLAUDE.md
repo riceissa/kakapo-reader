@@ -79,6 +79,7 @@ real session file, and `XDG_RUNTIME_DIR` to a short scratch folder (e.g.
 never hands its files to the user's running reader (single instance, see
 single_instance.c).
 
-The theme follows GNOME's `color-scheme`. Never change that setting from
-a test (it changes the user's desktop). Use `READER_THEME=dark|light`
-to force a theme, or push a `THEME_EVENT` to test live switching.
+The theme follows GNOME's `color-scheme` (via SDL and the Settings
+portal). Never change that setting from a test (it changes the user's
+desktop). Use `READER_THEME=dark|light` to force a theme. To test live
+switching, change `READER_THEME` and push `SDL_EVENT_SYSTEM_THEME_CHANGED`.
