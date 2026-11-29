@@ -1,8 +1,9 @@
 // Table of contents sidebar. #included from main.c.
 //
-// Whether it's open is per document (Reader.sidebar_open); its width is
-// one setting for all of them (SessionWindow.sidebar_w, logical pixels),
-// changed by dragging its right edge.
+// Whether it's open is per document (Reader.sidebar_open), shown on the
+// left of its pane; its width is one setting for all of them
+// (SessionWindow.sidebar_w, logical pixels), changed by dragging its right
+// edge.
 //
 // The document's outline is flattened into an array in document order
 // (each entry knows its depth, parent and where its subtree ends), which
@@ -238,8 +239,8 @@ static void sidebar_render(Sidebar *sb, SDL_Renderer *renderer, Reader *r, int w
     }
 }
 
-// Draw the sidebar for reader r at (0, y), w x h output pixels.
-static void sidebar_draw(Sidebar *sb, SDL_Renderer *renderer, Reader *r, int y, int w, int h, float pr, bool dragging) {
+// Draw the sidebar for reader r at (x, y), w x h output pixels.
+static void sidebar_draw(Sidebar *sb, SDL_Renderer *renderer, Reader *r, int x, int y, int w, int h, float pr, bool dragging) {
     if (w < 1 || h < 1) return;
     outline_load(r);
     sidebar_clamp_scroll(r, (float)h, pr);
@@ -257,6 +258,6 @@ static void sidebar_draw(Sidebar *sb, SDL_Renderer *renderer, Reader *r, int y, 
         memcpy(sb->drawn, key, sizeof(key));
     }
     if (!sb->texture) return;
-    SDL_Rect dst = { 0, y, w, h };
+    SDL_Rect dst = { x, y, w, h };
     SDL_RenderCopy(renderer, sb->texture, nullptr, &dst);
 }

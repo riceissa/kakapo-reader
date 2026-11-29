@@ -11,7 +11,19 @@
 //   sidebar_width <logical pixels>             same for all tabs
 //   active <tab index>
 //   mru <tab index> <tab index> ...        most recently used first
-//   tab <zoom %> <page> <y offset in page, pt> <center x, pt> sidebar=<0/1> <path>
+//   tab <pane>                             a tab with one pane
+//   tab split <h|v> <ratio> focus=<n>      a tab split into panes
+//
+// where <pane> is
+//
+//   <zoom %> <page> <y offset in page, pt> <center x, pt> sidebar=<0/1> <path>
+//
+// A split tab's line is followed by its pane tree in pre-order: each split
+// is a "split <h|v> <ratio>" line followed by its two children, each
+// either another split or a "pane <pane>" line. h = one above the other,
+// v = side by side; ratio is the first (top or left) child's share.
+// focus=<n> is the focused pane, counting from 0 in the order they're
+// written.
 //
 // The path is last so it can contain spaces. sidebar= is optional (older
 // session files don't have it). Positions are stored as page +
@@ -87,6 +99,34 @@ typedef struct {
     float sidebar_w; // logical pixels
 } SessionWindow;
 
+static bool pane_has_doc(const Pane *p) {
+    if (p->split == SPLIT_NONE) return p->reader->doc != nullptr;
+    return pane_has_doc(p->child[0]) || pane_has_doc(p->child[1]);
+}
+
+// Write the pane tree under p (`tab` for the root). Blank panes are left
+// out: a split with only one side left is written as that side.
+static void session_write_pane(FILE *f, Pane *p, bool tab, int focus) {
+    if (p->split != SPLIT_NONE) {
+        bool first = pane_has_doc(p->child[0]), second = pane_has_doc(p->child[1]);
+        if (!(first && second)) {
+            session_write_pane(f, p->child[first ? 0 : 1], tab, focus);
+            return;
+        }
+        char how = p->split == SPLIT_H ? 'h' : 'v';
+        if (tab) fprintf(f, "tab split %c %.4f focus=%d\n", how, p->ratio, focus);
+        else     fprintf(f, "split %c %.4f\n", how, p->ratio);
+        session_write_pane(f, p->child[0], false, focus);
+        session_write_pane(f, p->child[1], false, focus);
+        return;
+    }
+    const Reader *r = p->reader;
+    int page = reader_current_page(r);
+    fprintf(f, "%s %d %d %.2f %.2f sidebar=%d %s\n", tab ? "tab" : "pane",
+            (int)SDL_roundf(ZOOM_LEVELS[r->zoom] * 100.0f), page,
+            r->scroll_y - r->page_top[page], r->center_x, r->sidebar_open ? 1 : 0, r->path);
+}
+
 static void session_save(SessionWindow win) {
     char path[PATH_MAX], tmp[PATH_MAX + 8];
     if (!session_path(path, sizeof(path), true)) {
@@ -105,7 +145,7 @@ static void session_save(SessionWindow win) {
     // the saved tabs separately.
     int saved_index[MAX_TABS];
     int saved = 0;
-    for (int i = 0; i < tab_count; i++) saved_index[i] = tabs[i].doc ? saved++ : -1;
+    for (int i = 0; i < tab_count; i++) saved_index[i] = pane_has_doc(tabs[i].root) ? saved++ : -1;
 
     fprintf(f, "# kakapo-reader session\n");
     fprintf(f, "window %d %d %d\n", win.normal_w, win.normal_h, win.maximized ? 1 : 0);
@@ -117,12 +157,13 @@ static void session_save(SessionWindow win) {
     }
     fprintf(f, "\n");
     for (int i = 0; i < tab_count; i++) {
-        const Reader *r = &tabs[i];
-        if (!r->doc) continue;
-        int page = reader_current_page(r);
-        fprintf(f, "tab %d %d %.2f %.2f sidebar=%d %s\n",
-                (int)SDL_roundf(ZOOM_LEVELS[r->zoom] * 100.0f), page,
-                r->scroll_y - r->page_top[page], r->center_x, r->sidebar_open ? 1 : 0, r->path);
+        if (saved_index[i] < 0) continue;
+        // The focused pane's number among the panes that get written.
+        int focus = 0;
+        for (Pane *p = pane_first_leaf(tabs[i].root); p && p != tabs[i].focus; p = pane_next_leaf(p)) {
+            if (p->reader->doc) focus++;
+        }
+        session_write_pane(f, tabs[i].root, true, focus);
     }
 
     bool ok = fflush(f) == 0;
@@ -154,6 +195,66 @@ static void session_load_window(SessionWindow *win) {
     fclose(f);
 }
 
+// Open one pane from its fields ("<zoom %> <page> ... <path>"). nullptr
+// (with a warning) if the file can't be opened anymore.
+static Pane *session_open_pane(const char *fields) {
+    int zoom_pct, page, used = 0;
+    float offset, center_x;
+    if (sscanf(fields, "%d %d %f %f %n", &zoom_pct, &page, &offset, &center_x, &used) != 4 || used == 0) {
+        fprintf(stderr, "warning: bad pane in session file: %s\n", fields);
+        return nullptr;
+    }
+    const char *doc_path = fields + used;
+    int sidebar_open = 0, used2 = 0;
+    if (sscanf(doc_path, "sidebar=%d %n", &sidebar_open, &used2) == 1 && used2 > 0) doc_path += used2;
+
+    Reader *r = calloc(1, sizeof(*r));
+    if (!reader_open(r, doc_path)) {
+        fprintf(stderr, "warning: could not reopen '%s': %s\n", doc_path, r->error);
+        reader_close(r);
+        free(r);
+        return nullptr;
+    }
+    r->zoom     = zoom_index_for_percent(zoom_pct);
+    page        = SDL_clamp(page, 0, r->page_count - 1);
+    r->scroll_y = r->page_top[page] + offset;
+    r->center_x = center_x;
+    r->sidebar_open = sidebar_open != 0;
+    printf("reopened '%s' (%d pages)\n", r->path, r->page_count);
+    return pane_new_leaf(r);
+}
+
+// Read a split ("<h|v> <ratio>", the rest of its line) and its two
+// children from the lines that follow. Panes that can't be reopened drop
+// out; a split left with one child is just that child, and with none,
+// nullptr.
+static Pane *session_read_split(FILE *f, const char *fields, int depth) {
+    char how = 0;
+    float ratio = 0.5f;
+    if (sscanf(fields, " %c %f", &how, &ratio) != 2 || (how != 'h' && how != 'v') || depth > 32) {
+        fprintf(stderr, "warning: bad split in session file: %s\n", fields);
+        return nullptr;
+    }
+    Pane *child[2] = {};
+    for (int k = 0; k < 2; k++) {
+        char line[PATH_MAX + 256];
+        if (!fgets(line, sizeof(line), f)) break;
+        line[strcspn(line, "\r\n")] = 0;
+        if      (strncmp(line, "split ", 6) == 0) child[k] = session_read_split(f, line + 6, depth + 1);
+        else if (strncmp(line, "pane ", 5) == 0)  child[k] = session_open_pane(line + 5);
+        else fprintf(stderr, "warning: expected a pane in session file: %s\n", line);
+    }
+    if (!child[0] || !child[1]) return child[0] ? child[0] : child[1];
+
+    Pane *p = calloc(1, sizeof(*p));
+    p->split = how == 'h' ? SPLIT_H : SPLIT_V;
+    p->ratio = SDL_clamp(ratio, 0.05f, 0.95f);
+    p->child[0] = child[0];
+    p->child[1] = child[1];
+    child[0]->parent = child[1]->parent = p;
+    return p;
+}
+
 // Open the tabs from the last session. Files that can't be opened anymore
 // are skipped with a warning.
 static void session_load(void) {
@@ -179,32 +280,22 @@ static void session_load(void) {
                 p += used;
             }
         } else if (strncmp(line, "tab ", 4) == 0 && saved_tabs < MAX_TABS) {
-            int zoom_pct, page, used = 0;
-            float offset, center_x;
             int idx = saved_tabs++;
             new_index[idx] = -1;
-            if (sscanf(line + 4, "%d %d %f %f %n", &zoom_pct, &page, &offset, &center_x, &used) != 4 || used == 0) {
-                fprintf(stderr, "warning: bad line in session file: %s\n", line);
-                continue;
+            Pane *root = nullptr;
+            int focus = 0;
+            if (strncmp(line + 4, "split ", 6) == 0) {
+                const char *f_at = strstr(line + 10, "focus=");
+                if (f_at) focus = atoi(f_at + 6);
+                root = session_read_split(f, line + 10, 0);
+            } else {
+                root = session_open_pane(line + 4);
             }
-            const char *doc_path = line + 4 + used;
-            int sidebar_open = 0, used2 = 0;
-            if (sscanf(doc_path, "sidebar=%d %n", &sidebar_open, &used2) == 1 && used2 > 0) doc_path += used2;
-
-            Reader *r = &tabs[tab_count];
-            *r = (Reader){};
-            if (!reader_open(r, doc_path)) {
-                fprintf(stderr, "warning: could not reopen '%s': %s\n", doc_path, r->error);
-                reader_close(r);
-                continue;
-            }
-            r->zoom     = zoom_index_for_percent(zoom_pct);
-            page        = SDL_clamp(page, 0, r->page_count - 1);
-            r->scroll_y = r->page_top[page] + offset;
-            r->center_x = center_x;
-            r->sidebar_open = sidebar_open != 0;
-            printf("reopened '%s' (%d pages)\n", r->path, r->page_count);
-            new_index[idx] = tab_count++;
+            if (!root) continue;
+            int i = tab_count++;
+            tabs[i] = (Tab){ .root = root, .focus = pane_first_leaf(root) };
+            for (int k = 0; k < focus && pane_next_leaf(tabs[i].focus); k++) tabs[i].focus = pane_next_leaf(tabs[i].focus);
+            new_index[idx] = i;
         }
     }
     fclose(f);

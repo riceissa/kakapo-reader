@@ -6,7 +6,7 @@
 //
 // Keys:
 //   Up/Down                   scroll a little
-//   Mouse wheel               scroll (WHEEL_STEP_PX per notch)
+//   Mouse wheel               scroll the pane under the mouse (WHEEL_STEP_PX per notch)
 //   Shift+wheel               scroll sideways (when zoomed in)
 //   Ctrl+= / Ctrl++           zoom in
 //   Ctrl+-                    zoom out
@@ -22,7 +22,12 @@
 //   Ctrl+O                    open another file in this tab (see open_dialog.c)
 //   Ctrl+R                    open a recently read file in this tab (see history.c)
 //   Ctrl+T                    new tab (opens the open dialog; Esc closes the tab again)
-//   Ctrl+W                    close tab (quits on the last one)
+//   Ctrl+Enter                split the pane: the same document in a new pane to the right
+//   Ctrl+Shift+Enter          split the pane: a new pane below
+//   Click a pane              focus it (keys and the toolbar act on the focused pane)
+//   Drag a divider            resize the panes on either side
+//   Ctrl+W                    close the pane (with its tab's last pane, the tab;
+//                             quits on the last tab)
 //   Ctrl+Tab                  previous tab in recently-used order (hold Ctrl,
 //                             press Tab again to go further back)
 //   Ctrl+PageDown/PageUp      next/previous tab in the tab bar
@@ -31,9 +36,9 @@
 //   Click page box            type a page number in the toolbar, Enter to go
 //   Ctrl+F, click search box  search (as you type); Enter/Shift+Enter next/previous
 //   Ctrl+G / Ctrl+Shift+G     next/previous search match (also F3 / Shift+F3)
-//   F12, toolbar button       toggle the table of contents sidebar (per tab)
-//   Drag the sidebar's edge   resize it (one width for all tabs)
-//   Ctrl+Q                    quit (tabs and positions are saved; see session.c)
+//   F12, toolbar button       toggle the table of contents sidebar (per pane)
+//   Drag the sidebar's edge   resize it (one width for all panes)
+//   Ctrl+Q                    quit (tabs, panes and positions are saved; see session.c)
 //
 // Only one reader runs: launching it again (e.g. double-clicking a file)
 // opens the files in the running one instead (see single_instance.c).
@@ -170,6 +175,7 @@ typedef struct {
     int   max_texture_size; // GPU limit; caps how far we can zoom in
 
     PageTexture cache[PAGE_CACHE_SLOTS];
+    float    texture_scale; // scale the cached pages were rendered at
     uint64_t frame;
 
     // Extracted text per page, built the first time a page is selected
@@ -726,6 +732,11 @@ static void search_draw_page(Reader *r, SDL_Renderer *renderer, int i, float pag
 
 static void reader_draw(Reader *r, SDL_Renderer *renderer, int out_w, int out_h) {
     r->frame++;
+    // Zoom changed (or the window moved to a screen of another density).
+    if (r->scale != r->texture_scale) {
+        reader_invalidate_cache(r);
+        r->texture_scale = r->scale;
+    }
 
     float view_top = r->scroll_y;
     float view_bottom = r->scroll_y + (float)out_h / r->scale;
@@ -792,6 +803,24 @@ static void reader_close(Reader *r) {
     return true;
 }
 
+// Open r's document again into a zeroed `copy`, at the same spot and with
+// the same view settings and back/forward history (for a new split pane).
+[[nodiscard]] static bool reader_open_copy(Reader *copy, const Reader *r) {
+    if (!reader_open(copy, r->path)) return false;
+    copy->zoom             = r->zoom;
+    copy->scale            = r->scale;
+    copy->pixel_ratio      = r->pixel_ratio;
+    copy->max_texture_size = r->max_texture_size;
+    copy->scroll_y         = r->scroll_y;
+    copy->center_x         = r->center_x;
+    copy->sidebar_open     = r->sidebar_open;
+    memcpy(copy->back, r->back, sizeof(r->back));
+    memcpy(copy->forward, r->forward, sizeof(r->forward));
+    copy->back_count    = r->back_count;
+    copy->forward_count = r->forward_count;
+    return true;
+}
+
 #include "ui.c"
 #include "open_dialog.c"
 #include "tab_bar.c"
@@ -804,10 +833,22 @@ static void reader_close(Reader *r) {
 static void history_remember(const Reader *r); // history.c
 static void history_save(void);
 
-// --- Tabs -------------------------------------------------------------------
+// --- Tabs and panes ----------------------------------------------------------
 //
-// Each tab is a whole Reader (document, view and selection). A tab with no
-// document (doc == nullptr) only exists while the Ctrl+T open dialog is up.
+// Each tab holds a tree of panes, split like tmux, kitty or vim windows. A
+// leaf pane is a whole Reader (document, view and selection); a split
+// divides its rectangle between two children, side by side (SPLIT_V,
+// Ctrl+Enter) or one above the other (SPLIT_H, Ctrl+Shift+Enter), the
+// first child getting `ratio` of the space. A new pane opens the same
+// document at the same spot. Dragging a divider moves it.
+//
+// One pane per tab has focus: keys and the toolbar act on it, and the tab
+// is named after its document. Clicking a pane focuses it; the mouse
+// wheel scrolls whichever pane is under the mouse. Ctrl+W closes the
+// focused pane, and the tab with its last pane.
+//
+// A tab whose only pane has no document (doc == nullptr) only exists
+// while the Ctrl+T open dialog is up.
 //
 // mru[] lists tab indices from most to least recently used, for Ctrl+Tab.
 // While Ctrl is held, repeated Tabs walk further down it (cycle_pos) without
@@ -815,12 +856,224 @@ static void history_save(void);
 
 constexpr int MAX_TABS = 64;
 
-static Reader tabs[MAX_TABS];
-static int    tab_count;
-static int    active_tab;
-static int    mru[MAX_TABS];
-static bool   tab_cycling;
-static int    cycle_pos;
+constexpr float PANE_DIVIDER_PX = 2.0f;   // logical pixels
+constexpr float PANE_GRAB_PX    = 4.0f;   // how close to a divider counts as grabbing it
+constexpr float PANE_MIN_PX     = 120.0f; // smallest a split or a drag makes a pane
+
+enum split : int {
+    SPLIT_NONE, // a leaf
+    SPLIT_H,    // children one above the other, first on top
+    SPLIT_V,    // children side by side, first on the left
+};
+
+typedef struct Pane Pane;
+struct Pane {
+    Pane      *parent;
+    enum split split;
+    Pane      *child[2]; // splits
+    float      ratio;    // splits: the first child's share of the space
+    Reader    *reader;   // leaves (allocated, so it stays put when the tree changes)
+    Sidebar    sidebar;  // leaves: the drawn table of contents
+    SDL_Rect   rect;     // output pixels, set by pane_layout every frame
+};
+
+typedef struct {
+    Pane *root;
+    Pane *focus; // always a leaf
+} Tab;
+
+static Tab  tabs[MAX_TABS];
+static int  tab_count;
+static int  active_tab;
+static int  mru[MAX_TABS];
+static bool tab_cycling;
+static int  cycle_pos;
+
+static Pane *pane_new_leaf(Reader *r) {
+    Pane *p = calloc(1, sizeof(*p));
+    p->reader = r;
+    return p;
+}
+
+static Pane *pane_first_leaf(Pane *p) {
+    while (p->split != SPLIT_NONE) p = p->child[0];
+    return p;
+}
+
+static Pane *pane_last_leaf(Pane *p) {
+    while (p->split != SPLIT_NONE) p = p->child[1];
+    return p;
+}
+
+// The leaf after p, left to right and top to bottom, or nullptr. With
+// pane_first_leaf, walks all of a tab's panes:
+//   for (Pane *p = pane_first_leaf(root); p; p = pane_next_leaf(p))
+static Pane *pane_next_leaf(Pane *p) {
+    for (; p->parent; p = p->parent) {
+        if (p == p->parent->child[0]) return pane_first_leaf(p->parent->child[1]);
+    }
+    return nullptr;
+}
+
+static int pane_count(Pane *root) {
+    int n = 0;
+    for (Pane *p = pane_first_leaf(root); p; p = pane_next_leaf(p)) n++;
+    return n;
+}
+
+static int pane_divider_width(float pr) {
+    return SDL_max(1, (int)SDL_roundf(PANE_DIVIDER_PX * pr));
+}
+
+// Give p the rectangle r and divide it among its children.
+static void pane_layout(Pane *p, SDL_Rect r, int divider) {
+    p->rect = r;
+    if (p->split == SPLIT_NONE) return;
+    bool v = p->split == SPLIT_V;
+    int avail = SDL_max(0, (v ? r.w : r.h) - divider);
+    int first = (int)SDL_roundf((float)avail * p->ratio);
+    if (v) {
+        pane_layout(p->child[0], (SDL_Rect){ r.x, r.y, first, r.h }, divider);
+        pane_layout(p->child[1], (SDL_Rect){ r.x + first + divider, r.y, avail - first, r.h }, divider);
+    } else {
+        pane_layout(p->child[0], (SDL_Rect){ r.x, r.y, r.w, first }, divider);
+        pane_layout(p->child[1], (SDL_Rect){ r.x, r.y + first + divider, r.w, avail - first }, divider);
+    }
+}
+
+static bool point_in_rect(float x, float y, SDL_Rect r) {
+    return x >= (float)r.x && x < (float)(r.x + r.w) && y >= (float)r.y && y < (float)(r.y + r.h);
+}
+
+// The leaf pane at (x, y), or nullptr (outside, or on a divider).
+static Pane *pane_at(Pane *p, float x, float y) {
+    if (!point_in_rect(x, y, p->rect)) return nullptr;
+    while (p->split != SPLIT_NONE) {
+        if      (point_in_rect(x, y, p->child[0]->rect)) p = p->child[0];
+        else if (point_in_rect(x, y, p->child[1]->rect)) p = p->child[1];
+        else return nullptr;
+    }
+    return p;
+}
+
+// Where p's divider is: its middle, across the split (x for SPLIT_V, y for SPLIT_H).
+static float pane_divider_pos(const Pane *p) {
+    SDL_Rect a = p->child[0]->rect, b = p->child[1]->rect;
+    return p->split == SPLIT_V ? (float)(a.x + a.w + b.x) / 2.0f : (float)(a.y + a.h + b.y) / 2.0f;
+}
+
+// The split whose divider is within `grab` of (x, y), or nullptr.
+static Pane *pane_divider_at(Pane *p, float x, float y, float grab) {
+    while (p->split != SPLIT_NONE && point_in_rect(x, y, p->rect)) {
+        float along = p->split == SPLIT_V ? x : y;
+        if (SDL_fabsf(along - pane_divider_pos(p)) <= grab) return p;
+        p = along < pane_divider_pos(p) ? p->child[0] : p->child[1];
+    }
+    return nullptr;
+}
+
+// Move split p's divider to (x, y), keeping both sides at least min_size.
+static void pane_drag_divider(Pane *p, float x, float y, int divider, float min_size) {
+    bool v = p->split == SPLIT_V;
+    float avail = (float)((v ? p->rect.w : p->rect.h) - divider);
+    if (avail <= 0.0f) return;
+    float first = (v ? x - (float)p->rect.x : y - (float)p->rect.y) - (float)divider / 2.0f;
+    float lo = SDL_min(min_size, avail / 2.0f);
+    p->ratio = SDL_clamp(first, lo, avail - lo) / avail;
+}
+
+static void pane_draw_dividers(SDL_Renderer *renderer, const Pane *p, const Pane *dragging) {
+    if (p->split == SPLIT_NONE) return;
+    SDL_Rect a = p->child[0]->rect, b = p->child[1]->rect;
+    SDL_Rect d = p->split == SPLIT_V ? (SDL_Rect){ a.x + a.w, p->rect.y, b.x - (a.x + a.w), p->rect.h }
+                                     : (SDL_Rect){ p->rect.x, a.y + a.h, p->rect.w, b.y - (a.y + a.h) };
+    set_draw_color(renderer, p == dragging ? theme.accent : theme.border);
+    SDL_RenderFillRect(renderer, &d);
+    pane_draw_dividers(renderer, p->child[0], dragging);
+    pane_draw_dividers(renderer, p->child[1], dragging);
+}
+
+// Where things are inside a leaf pane, in output pixels: the table of
+// contents (if open) on the left, then the document, then the scrollbar.
+typedef struct {
+    int      side_w; // 0 when the sidebar is closed
+    SDL_Rect view;
+    int      sb_x, sb_w;
+} PaneGeometry;
+
+static PaneGeometry pane_geometry(const Pane *p, float sidebar_w, float pr) {
+    SDL_Rect r = p->rect;
+    PaneGeometry g = {};
+    g.sb_w   = scrollbar_width(pr);
+    g.side_w = p->reader->sidebar_open ? sidebar_width(sidebar_w, r.w, pr) : 0;
+    g.view   = (SDL_Rect){ r.x + g.side_w, r.y, SDL_max(1, r.w - g.sb_w - g.side_w), SDL_max(1, r.h) };
+    g.sb_x   = g.view.x + g.view.w;
+    return g;
+}
+
+// Free a pane and everything under it, remembering each document's
+// position in the file history first.
+static void pane_free(Pane *p) {
+    if (p->split != SPLIT_NONE) {
+        pane_free(p->child[0]);
+        pane_free(p->child[1]);
+    } else {
+        if (p->reader->doc) history_remember(p->reader); // so reopening it later comes back here
+        reader_close(p->reader);
+        free(p->reader);
+        if (p->sidebar.texture) SDL_DestroyTexture(p->sidebar.texture);
+    }
+    free(p);
+}
+
+// Split t's focused pane: a new pane with the same document at the same
+// spot goes to its right (SPLIT_V) or below it (SPLIT_H) and gets focus.
+// Not for a blank pane, or one too small to share (min_size per side).
+static bool tab_split(Tab *t, enum split how, int divider, float min_size) {
+    Pane *p = t->focus;
+    if (!p->reader->doc) return false;
+    int size = how == SPLIT_V ? p->rect.w : p->rect.h;
+    if ((float)(size - divider) < 2.0f * min_size) {
+        fprintf(stderr, "note: pane too small to split\n");
+        return false;
+    }
+    Reader *copy = calloc(1, sizeof(*copy));
+    if (!reader_open_copy(copy, p->reader)) {
+        fprintf(stderr, "error: could not open '%s' again: %s\n", p->reader->path, copy->error);
+        reader_close(copy);
+        free(copy);
+        return false;
+    }
+
+    // p becomes the split; its reader moves down into the first child.
+    Pane *first = pane_new_leaf(p->reader);
+    first->sidebar = p->sidebar;
+    Pane *second = pane_new_leaf(copy);
+    first->parent = second->parent = p;
+    first->rect = second->rect = p->rect; // until the next pane_layout
+    *p = (Pane){ .parent = p->parent, .split = how, .child = { first, second }, .ratio = 0.5f, .rect = p->rect };
+    t->focus = second;
+    return true;
+}
+
+// Close t's focused pane; the pane beside it takes its place (and focus).
+// Returns false if it's the tab's only pane: close the tab instead.
+static bool tab_close_pane(Tab *t) {
+    Pane *p = t->focus, *parent = p->parent;
+    if (!parent) return false;
+    bool was_first = parent->child[0] == p;
+    Pane *sibling = parent->child[was_first ? 1 : 0];
+    pane_free(p);
+    history_save();
+
+    sibling->parent = parent->parent;
+    if (!parent->parent) t->root = sibling;
+    else parent->parent->child[parent->parent->child[0] == parent ? 0 : 1] = sibling;
+    free(parent);
+    // Focus the nearest pane: the one that was next to it.
+    t->focus = was_first ? pane_first_leaf(sibling) : pane_last_leaf(sibling);
+    return true;
+}
 
 static void mru_touch(int i) {
     int at = 0;
@@ -833,7 +1086,9 @@ static void mru_touch(int i) {
 static void tabs_show(int i) {
     if (i == active_tab) return;
     // Only the visible tab keeps rendered pages, to bound GPU memory.
-    reader_invalidate_cache(&tabs[active_tab]);
+    for (Pane *p = pane_first_leaf(tabs[active_tab].root); p; p = pane_next_leaf(p)) {
+        reader_invalidate_cache(p->reader);
+    }
     active_tab = i;
 }
 
@@ -849,30 +1104,37 @@ static void tabs_activate(int i) {
     mru_touch(i);
 }
 
+// Append a tab with one pane showing `r` (allocated; the tab owns it now).
+// Returns its index, or -1 if there's no room. Doesn't activate it.
+static int tabs_add(Reader *r) {
+    if (tab_count == MAX_TABS) return -1;
+    int i = tab_count++;
+    tabs[i].root = tabs[i].focus = pane_new_leaf(r);
+    mru[i] = i; // least recently used until activated
+    return i;
+}
+
 // Append a tab with no document, inheriting view settings from `like`.
 // Returns its index, or -1 if there's no room. Doesn't activate it.
 static int tabs_add_blank(const Reader *like) {
     if (tab_count == MAX_TABS) return -1;
-    int i = tab_count++;
-    tabs[i] = (Reader){
+    Reader *r = calloc(1, sizeof(*r));
+    *r = (Reader){
         .zoom             = like->zoom,
         .scale            = like->scale,
         .pixel_ratio      = like->pixel_ratio,
         .max_texture_size = like->max_texture_size,
     };
-    mru[i] = i; // least recently used until activated
-    return i;
+    return tabs_add(r);
 }
 
-// Close tab i. If it was active, the tab to its right (or else left) becomes
-// active. Leaves tab_count == 0 when closing the last tab.
+// Close tab i and all its panes. If it was active, the tab to its right
+// (or else left) becomes active. Leaves tab_count == 0 when closing the
+// last tab.
 static void tabs_close(int i) {
     tabs_end_cycle();
-    if (tabs[i].doc) {
-        history_remember(&tabs[i]); // so reopening it later comes back here
-        history_save();
-    }
-    reader_close(&tabs[i]);
+    pane_free(tabs[i].root);
+    history_save();
     memmove(&tabs[i], &tabs[i + 1], (tab_count - i - 1) * sizeof(tabs[0]));
 
     // Drop i from the MRU list and renumber the tabs after it.
@@ -883,7 +1145,7 @@ static void tabs_close(int i) {
     }
 
     tab_count--;
-    tabs[tab_count] = (Reader){};
+    tabs[tab_count] = (Tab){};
     bool was_active = active_tab == i;
     if (active_tab > i || active_tab == tab_count) active_tab--;
     if (active_tab < 0) active_tab = 0;
@@ -911,7 +1173,8 @@ static const char *tab_title(const Reader *r) {
 #include "history.c"
 
 // Open `path` in a new tab and switch to it, or just switch to it if it's
-// already open. Returns false (and says why on stderr) if it can't be opened.
+// already open (focusing the pane it's in). Returns false (and says why on
+// stderr) if it can't be opened.
 static bool tabs_open_path(const char *path) {
     Reader fresh = {};
     if (!reader_open(&fresh, path)) {
@@ -920,10 +1183,13 @@ static bool tabs_open_path(const char *path) {
         return false;
     }
     for (int i = 0; i < tab_count; i++) {
-        if (strcmp(tabs[i].path, fresh.path) == 0) {
-            reader_close(&fresh);
-            tabs_activate(i);
-            return true;
+        for (Pane *p = pane_first_leaf(tabs[i].root); p; p = pane_next_leaf(p)) {
+            if (p->reader->doc && strcmp(p->reader->path, fresh.path) == 0) {
+                reader_close(&fresh);
+                tabs_activate(i);
+                tabs[i].focus = p;
+                return true;
+            }
         }
     }
     if (tab_count == MAX_TABS) {
@@ -932,12 +1198,11 @@ static bool tabs_open_path(const char *path) {
         return false;
     }
     printf("opened '%s' (%d pages)\n", fresh.path, fresh.page_count);
-    if (tab_count > 0) fresh.max_texture_size = tabs[0].max_texture_size;
+    if (tab_count > 0) fresh.max_texture_size = tabs[0].focus->reader->max_texture_size;
     history_restore(&fresh); // back where it was last time, if read before
-    tabs[tab_count] = fresh;
-    mru[tab_count] = tab_count;
-    tab_count++;
-    tabs_activate(tab_count - 1);
+    Reader *r = malloc(sizeof(*r));
+    *r = fresh;
+    tabs_activate(tabs_add(r));
     return true;
 }
 
@@ -1022,7 +1287,9 @@ int main(int argc, char **argv) {
     // tab, or switch to it if it's already open.
     session_load();
     for (int i = 1; i < argc; i++) tabs_open_path(argv[i]);
-    for (int i = 0; i < tab_count; i++) tabs[i].max_texture_size = max_texture_size;
+    for (int i = 0; i < tab_count; i++) {
+        for (Pane *p = pane_first_leaf(tabs[i].root); p; p = pane_next_leaf(p)) p->reader->max_texture_size = max_texture_size;
+    }
 
     // Nothing open: start with a blank tab and the open dialog in the
     // current folder. Esc then closes the tab, which quits.
@@ -1037,6 +1304,7 @@ int main(int argc, char **argv) {
     SDL_Cursor *cursor_arrow = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_ARROW);
     SDL_Cursor *cursor_ibeam = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_IBEAM);
     SDL_Cursor *cursor_resize = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_SIZEWE);
+    SDL_Cursor *cursor_resize_ns = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_SIZENS);
     SDL_Cursor *cursor_hand = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_HAND);
     StatusLabel status_label = {};
     fz_link *described_link = nullptr; // link whose description is in link_text
@@ -1044,19 +1312,17 @@ int main(int argc, char **argv) {
     fz_link *pressed_link = nullptr;   // link under a left button press, followed on release
     SDL_Cursor *cursor_shown = nullptr;
     TabBar tab_bar = { .dirty = true };
-    Sidebar sidebar = {};
-    bool side_dragging = false; // dragging the sidebar's edge to resize it
+    bool side_dragging = false;       // dragging the focused pane's sidebar edge to resize it
+    Pane *divider_dragging = nullptr; // split whose divider is being dragged
     Toolbar toolbar = {};
 
-    // What the window title currently shows; -1 forces an update.
-    int title_tab = -1, title_page = -1, title_zoom = -1;
-    float texture_scale = 0.0f; // scale the active tab's cached textures were rendered at
-    bool  sb_dragging = false;  // dragging the scrollbar thumb
+    char shown_title[PATH_MAX + 64] = ""; // what the window title shows
+    bool  sb_dragging = false;  // dragging the focused pane's scrollbar thumb
     ViewPos sb_start = {};      // where the view was when the scrollbar was grabbed
     float sb_grab = 0.0f;       // where on the thumb it was grabbed (output pixels from its top)
     bool running = true;
     while (running && tab_count > 0) {
-        Reader *reader = &tabs[active_tab];
+        Tab *tab = &tabs[active_tab];
 
         // Output size is in real pixels (differs from window size on HiDPI).
         int out_w, out_h, window_w, window_h;
@@ -1071,93 +1337,119 @@ int main(int argc, char **argv) {
             win.normal_h = window_h;
         }
         float pixel_ratio = window_w > 0 ? (float)out_w / (float)window_w : 1.0f;
-        reader->pixel_ratio = pixel_ratio;
 
-        // Top to bottom: tab bar, toolbar, then the sidebar (if open), the
-        // document view and the scrollbar side by side. bar_h is where the
-        // document view starts vertically, view_x horizontally.
-        int tab_h  = tab_bar_height(pixel_ratio);
-        int bar_h  = tab_h + toolbar_height(pixel_ratio);
-        int sb_w   = scrollbar_width(pixel_ratio);
-        int side_w = reader->sidebar_open ? sidebar_width(win.sidebar_w, out_w, pixel_ratio) : 0;
-        int view_x = side_w;
-        int view_w = SDL_max(1, out_w - sb_w - side_w);
-        int view_h = SDL_max(1, out_h - bar_h);
+        // Top to bottom: tab bar, toolbar, then the panes. Each pane is its
+        // sidebar (if open), document view and scrollbar side by side (see
+        // pane_geometry). bar_h is where the panes start.
+        int tab_h   = tab_bar_height(pixel_ratio);
+        int bar_h   = tab_h + toolbar_height(pixel_ratio);
+        int divider = pane_divider_width(pixel_ratio);
+        SDL_Rect panes_area = { 0, bar_h, out_w, SDL_max(1, out_h - bar_h) };
+        pane_layout(tab->root, panes_area, divider);
         ToolbarLayout tl = toolbar_layout(out_w, (float)tab_h, pixel_ratio);
+        float edge_grab    = SDL_roundf(SIDEBAR_EDGE_GRAB_PX * pixel_ratio);
+        float divider_grab = SDL_roundf(PANE_GRAB_PX * pixel_ratio);
+        float pane_min     = PANE_MIN_PX * pixel_ratio;
 
-        // Scale depends only on zoom and pixel density, not window size. Zoom
-        // keys set reader->scale themselves; this catches that (and moving to
-        // a screen with a different density) and drops stale textures.
-        reader->scale = reader_compute_scale(reader);
-        if (reader->scale != texture_scale) {
-            texture_scale = reader->scale;
-            reader_invalidate_cache(reader);
-        }
-
-        // Search a few more pages if a search is running, and scroll to a
-        // newly found current match.
-        search_step(reader);
-        if (reader->search.jump) {
-            // Record where the search started from (but not each match
-            // stepped through: only if we've moved since the last one).
-            Search *s = &reader->search;
-            s->jump = false;
-            ViewPos before = reader_view_pos(reader);
-            bool moved_away = !s->landed || SDL_fabsf(reader->scroll_y - s->landed_y) > 0.5f;
-            search_scroll_to_current(reader, view_w, view_h);
-            reader_clamp_scroll(reader, view_w, view_h);
-            if (moved_away && !view_pos_equal(before, reader_view_pos(reader))) reader_remember(reader, before);
-            s->landed = true;
-            s->landed_y = reader->scroll_y;
-        }
-        if (reader->doc) reader_clamp_scroll(reader, view_w, view_h);
-
-        // Mouse position in output pixels: abs_* in the window, mx/my
-        // relative to the document view. While dragging, the selection
-        // follows the mouse every frame, so scrolling mid-drag extends it.
+        // Dragging a divider: it follows the mouse.
         int mouse_x, mouse_y;
         SDL_GetMouseState(&mouse_x, &mouse_y);
         float abs_mx = (float)mouse_x * pixel_ratio;
-        float mx = abs_mx - (float)view_x;
-        float my = (float)mouse_y * pixel_ratio - (float)bar_h;
-        bool over_scrollbar = mx >= (float)view_w && my >= 0.0f && !open_dialog.active;
+        float abs_my = (float)mouse_y * pixel_ratio;
+        if (divider_dragging) {
+            pane_drag_divider(divider_dragging, abs_mx, abs_my, divider, pane_min);
+            pane_layout(tab->root, panes_area, divider);
+        }
+
+        bool scanning = false; // a search is running in some pane: keep frames coming
+        for (Pane *p = pane_first_leaf(tab->root); p; p = pane_next_leaf(p)) {
+            Reader *r = p->reader;
+            r->pixel_ratio = pixel_ratio;
+            // Scale depends only on zoom and pixel density, not window
+            // size. Zoom keys set r->scale themselves; this catches moving
+            // to a screen with a different density.
+            r->scale = reader_compute_scale(r);
+            PaneGeometry g = pane_geometry(p, win.sidebar_w, pixel_ratio);
+
+            // Search a few more pages if a search is running, and scroll to
+            // a newly found current match.
+            search_step(r);
+            scanning = scanning || search_scanning(r);
+            if (r->search.jump) {
+                // Record where the search started from (but not each match
+                // stepped through: only if we've moved since the last one).
+                Search *s = &r->search;
+                s->jump = false;
+                ViewPos before = reader_view_pos(r);
+                bool moved_away = !s->landed || SDL_fabsf(r->scroll_y - s->landed_y) > 0.5f;
+                search_scroll_to_current(r, g.view.w, g.view.h);
+                reader_clamp_scroll(r, g.view.w, g.view.h);
+                if (moved_away && !view_pos_equal(before, reader_view_pos(r))) reader_remember(r, before);
+                s->landed = true;
+                s->landed_y = r->scroll_y;
+            }
+            if (r->doc) reader_clamp_scroll(r, g.view.w, g.view.h);
+        }
+
+        Pane   *focus  = tab->focus;
+        Reader *reader = focus->reader;
+        PaneGeometry fg = pane_geometry(focus, win.sidebar_w, pixel_ratio);
+
         // Resizing the sidebar: its right edge follows the mouse.
         if (side_dragging) {
-            win.sidebar_w = sidebar_clamp_width((float)mouse_x, window_w);
+            win.sidebar_w = sidebar_clamp_width((abs_mx - (float)focus->rect.x) / pixel_ratio,
+                                                (int)((float)focus->rect.w / pixel_ratio));
+            fg = pane_geometry(focus, win.sidebar_w, pixel_ratio);
         }
-        float edge_grab = SDL_roundf(SIDEBAR_EDGE_GRAB_PX * pixel_ratio);
-        bool over_side_edge = side_w > 0 && my >= 0.0f && SDL_fabsf(abs_mx - (float)side_w) <= edge_grab &&
-                              !open_dialog.active;
-        bool over_sidebar   = abs_mx < (float)side_w && my >= 0.0f && !over_side_edge;
 
-        // Scrollbar drag: the thumb follows the mouse, like the selection does.
-        ScrollbarGeometry sb = scrollbar_geometry(reader, (float)bar_h, (float)view_h, pixel_ratio);
-        if (sb_dragging) {
-            scrollbar_drag_to(reader, sb, (float)mouse_y * pixel_ratio - sb_grab);
-            reader_clamp_scroll(reader, view_w, view_h);
-            sb = scrollbar_geometry(reader, (float)bar_h, (float)view_h, pixel_ratio);
+        // While dragging, the selection and scrollbar follow the mouse every
+        // frame (so scrolling mid-drag extends a selection). Both belong to
+        // the focused pane: the press that started them focused it.
+        if (reader->selecting) {
+            reader->sel_head = reader_hit_test(reader, abs_mx - (float)fg.view.x, abs_my - (float)fg.view.y,
+                                               fg.view.w, nullptr);
         }
-        float abs_my = (float)mouse_y * pixel_ratio;
-        bool over_thumb = over_scrollbar && abs_my >= sb.thumb_y && abs_my < sb.thumb_y + sb.thumb_h;
+        if (sb_dragging) {
+            ScrollbarGeometry g = scrollbar_geometry(reader, (float)fg.view.y, (float)fg.view.h, pixel_ratio);
+            scrollbar_drag_to(reader, g, abs_my - sb_grab);
+            reader_clamp_scroll(reader, fg.view.w, fg.view.h);
+        }
+
+        // What the mouse is over, unless a drag owns it: a divider, or a
+        // pane and the part of it (sidebar, its edge, view, scrollbar).
+        bool dragging = reader->selecting || sb_dragging || side_dragging || divider_dragging;
+        bool mouse_free = !dragging && !open_dialog.active;
+        Pane *hover_divider = mouse_free ? pane_divider_at(tab->root, abs_mx, abs_my, divider_grab) : nullptr;
+        Pane *hover = mouse_free && !hover_divider ? pane_at(tab->root, abs_mx, abs_my) : nullptr;
+        PaneGeometry hg = hover ? pane_geometry(hover, win.sidebar_w, pixel_ratio) : (PaneGeometry){};
+        bool over_scrollbar = hover && abs_mx >= (float)hg.sb_x;
+        bool over_side_edge = hover && hg.side_w > 0 && SDL_fabsf(abs_mx - (float)(hover->rect.x + hg.side_w)) <= edge_grab;
+        bool over_thumb = false;
+        if (over_scrollbar && hover->reader->doc) {
+            ScrollbarGeometry g = scrollbar_geometry(hover->reader, (float)hg.view.y, (float)hg.view.h, pixel_ratio);
+            over_thumb = abs_my >= g.thumb_y && abs_my < g.thumb_y + g.thumb_h;
+        }
 
         bool over_text = false;
         fz_link *hover_link = nullptr;
-        if (reader->doc) {
+        if (hover && hover->reader->doc && !over_side_edge && point_in_rect(abs_mx, abs_my, hg.view)) {
             bool over_page = false;
-            TextPos mouse_pos = reader_hit_test(reader, mx, my, view_w, &over_page);
-            if (reader->selecting) reader->sel_head = mouse_pos;
-            bool in_view = over_page && my >= 0.0f && !over_scrollbar && !over_sidebar && !sb_dragging &&
-                           !side_dragging && !open_dialog.active;
-            if (in_view && !reader->selecting) hover_link = reader_link_at(reader, mouse_pos);
-            over_text = in_view && reader_text_at(reader, mouse_pos);
+            TextPos pos = reader_hit_test(hover->reader, abs_mx - (float)hg.view.x, abs_my - (float)hg.view.y,
+                                          hg.view.w, &over_page);
+            if (over_page) {
+                hover_link = reader_link_at(hover->reader, pos);
+                over_text = reader_text_at(hover->reader, pos);
+            }
         }
         if (hover_link != described_link) {
             described_link = hover_link;
-            if (hover_link) link_description(reader, hover_link, link_text, sizeof(link_text));
+            if (hover_link) link_description(hover->reader, hover_link, link_text, sizeof(link_text));
         }
         bool over_field = reader->doc && !open_dialog.active &&
                           (point_in_frect(abs_mx, abs_my, tl.page_box) || point_in_frect(abs_mx, abs_my, tl.search_box));
+        const Pane *divider_shown = divider_dragging ? divider_dragging : hover_divider;
         SDL_Cursor *want = (over_side_edge || side_dragging) ? cursor_resize
+                         : divider_shown ? (divider_shown->split == SPLIT_V ? cursor_resize : cursor_resize_ns)
                          : hover_link ? cursor_hand
                          : (over_text || over_field || reader->selecting) ? cursor_ibeam : cursor_arrow;
         if (want && want != cursor_shown) {
@@ -1165,40 +1457,55 @@ int main(int argc, char **argv) {
             cursor_shown = want;
         }
 
-        int current = reader->doc ? reader_current_page(reader) : 0;
-        if (active_tab != title_tab || current != title_page || reader->zoom != title_zoom) {
-            title_tab  = active_tab;
-            title_page = current;
-            title_zoom = reader->zoom;
-            char title[PATH_MAX + 64];
-            if (reader->doc) {
-                snprintf(title, sizeof(title), "%s  [%d / %d]  %d%%", tab_title(reader), current + 1,
-                         reader->page_count, (int)SDL_roundf(ZOOM_LEVELS[reader->zoom] * 100.0f));
-            } else {
-                snprintf(title, sizeof(title), "%s", tab_title(reader));
-            }
+        // The window title follows the focused pane.
+        char title[PATH_MAX + 64];
+        if (reader->doc) {
+            snprintf(title, sizeof(title), "%s  [%d / %d]  %d%%", tab_title(reader), reader_current_page(reader) + 1,
+                     reader->page_count, (int)SDL_roundf(ZOOM_LEVELS[reader->zoom] * 100.0f));
+        } else {
+            snprintf(title, sizeof(title), "%s", tab_title(reader));
+        }
+        if (strcmp(title, shown_title) != 0) {
+            memcpy(shown_title, title, sizeof(title));
             SDL_SetWindowTitle(window, title);
         }
 
         set_draw_color(renderer, theme.window_bg);
         SDL_RenderClear(renderer);
-        if (reader->doc) {
-            SDL_Rect view = { view_x, bar_h, view_w, view_h };
-            SDL_RenderSetViewport(renderer, &view);
-            reader_draw(reader, renderer, view_w, view_h);
-            SDL_RenderSetViewport(renderer, nullptr);
-            scrollbar_draw(renderer, sb, (float)(view_x + view_w), (float)sb_w, pixel_ratio, over_thumb, sb_dragging);
+        bool split = tab->root->split != SPLIT_NONE;
+        for (Pane *p = pane_first_leaf(tab->root); p; p = pane_next_leaf(p)) {
+            Reader *r = p->reader;
+            PaneGeometry g = pane_geometry(p, win.sidebar_w, pixel_ratio);
+            if (r->doc) {
+                SDL_RenderSetViewport(renderer, &g.view);
+                reader_draw(r, renderer, g.view.w, g.view.h);
+                SDL_RenderSetViewport(renderer, nullptr);
+                ScrollbarGeometry sg = scrollbar_geometry(r, (float)g.view.y, (float)g.view.h, pixel_ratio);
+                scrollbar_draw(renderer, sg, (float)g.sb_x, (float)g.sb_w, pixel_ratio,
+                               p == hover && over_thumb, p == focus && sb_dragging);
+            }
+            if (g.side_w > 0) {
+                sidebar_draw(&p->sidebar, renderer, r, p->rect.x, g.view.y, g.side_w, g.view.h, pixel_ratio,
+                             p == focus && side_dragging);
+            }
+            if (split && p == focus) {
+                // Which pane has focus: a line across its top, like the active tab's.
+                SDL_Rect mark = { p->rect.x, p->rect.y, p->rect.w, 2 * SDL_max(1, (int)pixel_ratio) };
+                set_draw_color(renderer, theme.accent);
+                SDL_RenderFillRect(renderer, &mark);
+            }
         }
+        pane_draw_dividers(renderer, tab->root, divider_dragging);
         {
             const char *titles[MAX_TABS];
-            for (int i = 0; i < tab_count; i++) titles[i] = tab_title(&tabs[i]);
+            for (int i = 0; i < tab_count; i++) titles[i] = tab_title(tabs[i].focus->reader);
             tab_bar_draw(&tab_bar, renderer, out_w, pixel_ratio, titles, tab_count, active_tab);
         }
         toolbar_draw(&toolbar, renderer, out_w, tab_h, pixel_ratio, reader, reader->sidebar_open);
-        if (side_w > 0) sidebar_draw(&sidebar, renderer, reader, bar_h, side_w, view_h, pixel_ratio, side_dragging);
         if (hover_link) {
             int pad = (int)SDL_roundf(6.0f * pixel_ratio);
-            status_label_draw(&status_label, renderer, link_text, view_x + pad, bar_h + view_h - pad, view_w - 2 * pad, pixel_ratio);
+            status_label_draw(&status_label, renderer, link_text, hg.view.x + pad, hg.view.y + hg.view.h - pad,
+                              hg.view.w - 2 * pad, pixel_ratio);
         }
         if (open_dialog.active) open_dialog_draw(&open_dialog, renderer, out_w, out_h, pixel_ratio);
         SDL_RenderPresent(renderer);
@@ -1207,13 +1514,19 @@ int main(int argc, char **argv) {
         // spin. Holding a key scrolls continuously via the OS key repeat.
         // The exception is a running search, which needs frames to progress.
         SDL_Event e;
-        bool have_event = search_scanning(reader) ? SDL_PollEvent(&e) : SDL_WaitEvent(&e);
+        bool have_event = scanning ? SDL_PollEvent(&e) : SDL_WaitEvent(&e);
         if (have_event) do {
             if (tab_count == 0) break;
-            reader = &tabs[active_tab]; // an earlier event may have switched tabs
+            // An earlier event may have switched tabs, focus or split a pane.
+            tab = &tabs[active_tab];
+            pane_layout(tab->root, panes_area, divider);
+            focus  = tab->focus;
+            reader = focus->reader;
+            fg = pane_geometry(focus, win.sidebar_w, pixel_ratio);
             int tabs_before = tab_count, active_before = active_tab;
+            int panes_before = pane_count(tab->root);
             float step   = (float)SCROLL_STEP_PX / reader->scale;
-            float screen = 0.9f * (float)view_h / reader->scale;
+            float screen = 0.9f * (float)fg.view.h / reader->scale;
 
             // Releasing Ctrl ends a Ctrl+Tab cycle on the tab it landed on.
             if ((e.type == SDL_KEYUP && (e.key.keysym.sym == SDLK_LCTRL || e.key.keysym.sym == SDLK_RCTRL) &&
@@ -1256,7 +1569,6 @@ int main(int argc, char **argv) {
                         described_link = nullptr; // the old document's links are gone
                         open_dialog_end(&open_dialog);
                         dialog_for_new_tab = false;
-                        title_tab = -1;
                         tab_bar.dirty = true;
                     } else {
                         open_dialog.dirty = true; // show the error
@@ -1281,7 +1593,6 @@ int main(int argc, char **argv) {
                     single_instance_handle(window, msg);
                     free(msg);
                     tab_bar.dirty = true;
-                    title_tab = -1;
                 }
                 if (e.type == THEME_EVENT && theme.dark != (e.user.code == 1)) {
                     // Everything drawn ahead of time is in the old colors.
@@ -1290,30 +1601,42 @@ int main(int argc, char **argv) {
                     // libdecor repaints the title bar when the title changes,
                     // so change it; the real title is set again this frame.
                     SDL_SetWindowTitle(window, "");
-                    title_tab = -1;
-                    for (int i = 0; i < tab_count; i++) reader_invalidate_cache(&tabs[i]);
+                    shown_title[0] = 0;
+                    for (int i = 0; i < tab_count; i++) {
+                        for (Pane *p = pane_first_leaf(tabs[i].root); p; p = pane_next_leaf(p)) {
+                            reader_invalidate_cache(p->reader);
+                            p->sidebar.drawn[0] = 0;
+                        }
+                    }
                     tab_bar.dirty = true;
                     toolbar.drawn[0] = 0;
-                    sidebar.drawn[0] = 0;
                     open_dialog.dirty = true;
                 }
                 break;
             case SDL_MOUSEWHEEL: {
-                if (!reader->doc) break;
-                if (over_sidebar) {
+                // Scrolls the pane under the mouse, focused or not.
+                int wx, wy;
+                SDL_GetMouseState(&wx, &wy);
+                float px = (float)wx * pixel_ratio, py = (float)wy * pixel_ratio;
+                Pane *p = pane_at(tab->root, px, py);
+                if (!p) p = focus;
+                Reader *r = p->reader;
+                if (!r->doc) break;
+                PaneGeometry g = pane_geometry(p, win.sidebar_w, pixel_ratio);
+                if (px < (float)(p->rect.x + g.side_w) && py >= (float)bar_h) {
                     float dy = e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.preciseY : e.wheel.preciseY;
-                    sidebar_scroll(reader, -dy * 3.0f, (float)view_h, pixel_ratio);
+                    sidebar_scroll(r, -dy * 3.0f, (float)g.view.h, pixel_ratio);
                     break;
                 }
                 // precise* carry fractional notches from touchpads and hi-res wheels.
-                float wheel_step = WHEEL_STEP_PX * pixel_ratio / reader->scale;
+                float wheel_step = WHEEL_STEP_PX * pixel_ratio / r->scale;
                 float dx = e.wheel.preciseX;
                 float dy = e.wheel.preciseY;
                 if (e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED) { dx = -dx; dy = -dy; }
                 // Shift turns a vertical wheel sideways (some desktops already do this for us).
                 if ((SDL_GetModState() & KMOD_SHIFT) && dy != 0.0f) { dx = -dy; dy = 0.0f; }
-                reader->center_x += dx * wheel_step;
-                reader->scroll_y -= dy * wheel_step;
+                r->center_x += dx * wheel_step;
+                r->scroll_y -= dy * wheel_step;
             } break;
             case SDL_MOUSEBUTTONDOWN: {
                 if (open_dialog.active) break;
@@ -1357,25 +1680,46 @@ int main(int argc, char **argv) {
                     if (e.button.button == SDL_BUTTON_MIDDLE) tabs_close(hit);
                     break;
                 }
-                if (over_side_edge && e.button.button == SDL_BUTTON_LEFT) {
+
+                // Panes from here on. A divider: drag it.
+                Pane *d = pane_divider_at(tab->root, bx, by, divider_grab);
+                if (d) {
+                    if (e.button.button == SDL_BUTTON_LEFT) {
+                        divider_dragging = d;
+                        SDL_CaptureMouse(SDL_TRUE); // keep dragging if the mouse leaves the window
+                    }
+                    break;
+                }
+                // Clicking a pane focuses it, and the click still does what
+                // it would there (select text, follow a link, ...).
+                Pane *p = pane_at(tab->root, bx, by);
+                if (!p) break;
+                if (p != focus) {
+                    tab->focus = focus = p;
+                    reader = p->reader;
+                    fg = pane_geometry(p, win.sidebar_w, pixel_ratio);
+                    tab_bar.dirty = true;
+                }
+
+                float side_edge = (float)(p->rect.x + fg.side_w);
+                if (fg.side_w > 0 && SDL_fabsf(bx - side_edge) <= edge_grab && e.button.button == SDL_BUTTON_LEFT) {
                     side_dragging = true;
                     SDL_CaptureMouse(SDL_TRUE); // keep resizing if the mouse leaves the window
                     break;
                 }
-                if (bx < (float)side_w) {
+                if (bx < side_edge) {
                     // Sidebar: jump to an entry or expand/collapse it.
                     if (e.button.button == SDL_BUTTON_LEFT && reader->doc) {
-                        sidebar_click(reader, bx, by - (float)bar_h, (float)view_h, pixel_ratio);
+                        sidebar_click(reader, bx - (float)p->rect.x, by - (float)fg.view.y, (float)fg.view.h, pixel_ratio);
                     }
                     break;
                 }
-                bx -= (float)view_x; // document view coordinates from here on
-                if (bx >= (float)view_w) {
+                if (bx >= (float)fg.sb_x) {
                     // Scrollbar: grab the thumb where it was clicked, or, on the
                     // track, jump so the thumb is centered on the click. Either
                     // way the button now drags the thumb until released.
                     if (e.button.button != SDL_BUTTON_LEFT || !reader->doc) break;
-                    ScrollbarGeometry g = scrollbar_geometry(reader, (float)bar_h, (float)view_h, pixel_ratio);
+                    ScrollbarGeometry g = scrollbar_geometry(reader, (float)fg.view.y, (float)fg.view.h, pixel_ratio);
                     if (!g.scrollable) break;
                     bool on_thumb = by >= g.thumb_y && by < g.thumb_y + g.thumb_h;
                     sb_start = reader_view_pos(reader); // recorded on release if we went far
@@ -1387,7 +1731,7 @@ int main(int argc, char **argv) {
                 }
                 if (e.button.button == SDL_BUTTON_LEFT && reader->doc) {
                     bool on_page = false;
-                    TextPos pos = reader_hit_test(reader, bx, by - (float)bar_h, view_w, &on_page);
+                    TextPos pos = reader_hit_test(reader, bx - (float)fg.view.x, by - (float)fg.view.y, fg.view.w, &on_page);
                     // A link is followed on release if the mouse didn't move.
                     if (on_page && e.button.clicks == 1) pressed_link = reader_link_at(reader, pos);
                     // Double click: words; triple (or more): lines. Only on
@@ -1405,6 +1749,10 @@ int main(int argc, char **argv) {
                 }
             } break;
             case SDL_MOUSEBUTTONUP:
+                if (e.button.button == SDL_BUTTON_LEFT && divider_dragging) {
+                    divider_dragging = nullptr;
+                    SDL_CaptureMouse(SDL_FALSE);
+                }
                 if (e.button.button == SDL_BUTTON_LEFT && side_dragging) {
                     side_dragging = false;
                     SDL_CaptureMouse(SDL_FALSE);
@@ -1413,13 +1761,13 @@ int main(int argc, char **argv) {
                     sb_dragging = false;
                     SDL_CaptureMouse(SDL_FALSE);
                     // A scrollbar move of more than half a screen counts as a jump.
-                    if (SDL_fabsf(reader->scroll_y - sb_start.scroll_y) > 0.5f * (float)view_h / reader->scale) {
+                    if (SDL_fabsf(reader->scroll_y - sb_start.scroll_y) > 0.5f * (float)fg.view.h / reader->scale) {
                         reader_remember(reader, sb_start);
                     }
                 }
                 if (e.button.button == SDL_BUTTON_LEFT && reader->selecting) {
-                    reader->sel_head = reader_hit_test(reader, (float)e.button.x * pixel_ratio - (float)view_x,
-                                                       (float)e.button.y * pixel_ratio - (float)bar_h, view_w, nullptr);
+                    reader->sel_head = reader_hit_test(reader, (float)e.button.x * pixel_ratio - (float)fg.view.x,
+                                                       (float)e.button.y * pixel_ratio - (float)fg.view.y, fg.view.w, nullptr);
                     reader->selecting = false;
                     SDL_CaptureMouse(SDL_FALSE);
                     // A click without a drag just clears the selection (but a
@@ -1438,6 +1786,7 @@ int main(int argc, char **argv) {
                 break;
             case SDL_KEYDOWN: {
                 SDL_Keycode key = e.key.keysym.sym;
+                int view_h = fg.view.h;
                 if (e.key.keysym.mod & KMOD_CTRL) {
                     switch (key) {
                     case SDLK_q: running = false; break;
@@ -1458,9 +1807,14 @@ int main(int argc, char **argv) {
                         tabs_activate(t);
                         dialog_for_new_tab = true;
                     } break;
-                    case SDLK_w:
-                        tabs_close(active_tab);
-                        if (tab_count == 0) running = false; // closing the last tab quits
+                    case SDLK_RETURN: case SDLK_KP_ENTER: // split: Ctrl+Enter to the right, Ctrl+Shift+Enter below
+                        tab_split(tab, (e.key.keysym.mod & KMOD_SHIFT) ? SPLIT_H : SPLIT_V, divider, pane_min);
+                        break;
+                    case SDLK_w: // close the pane; with the tab's last pane, the tab; with the last tab, quit
+                        if (!tab_close_pane(tab)) {
+                            tabs_close(active_tab);
+                            if (tab_count == 0) running = false;
+                        }
                         break;
                     case SDLK_TAB:      if (!(e.key.keysym.mod & KMOD_SHIFT)) tabs_cycle(); break;
                     case SDLK_PAGEDOWN: tabs_activate((active_tab + 1) % tab_count); break;
@@ -1496,12 +1850,18 @@ int main(int argc, char **argv) {
             } break;
             }
 
-            if (tab_count > 0 && (tab_count != tabs_before || active_tab != active_before)) {
+            // Switched tabs, or split or closed a pane: drags and edits in
+            // progress belonged to what was there (and may be gone).
+            if (tab_count > 0 && (tab_count != tabs_before || active_tab != active_before ||
+                                  pane_count(tabs[active_tab].root) != panes_before)) {
                 tab_bar.dirty = true;
-                texture_scale = 0.0f; // the newly active tab has no textures yet
-                if (tabs[active_tab].selecting) { tabs[active_tab].selecting = false; SDL_CaptureMouse(SDL_FALSE); }
-                if (sb_dragging) { sb_dragging = false; SDL_CaptureMouse(SDL_FALSE); }
-                if (side_dragging) { side_dragging = false; SDL_CaptureMouse(SDL_FALSE); }
+                for (int i = 0; i < tab_count; i++) {
+                    for (Pane *p = pane_first_leaf(tabs[i].root); p; p = pane_next_leaf(p)) p->reader->selecting = false;
+                }
+                SDL_CaptureMouse(SDL_FALSE);
+                sb_dragging = false;
+                side_dragging = false;
+                divider_dragging = nullptr;
                 toolbar_end_edit(&toolbar);
                 pressed_link = nullptr;
                 described_link = nullptr;
@@ -1511,15 +1871,19 @@ int main(int argc, char **argv) {
 
     single_instance_stop(); // new launches start their own reader from now on
     session_save(win);
-    for (int i = 0; i < tab_count; i++) history_remember(&tabs[i]);
+    for (int i = 0; i < tab_count; i++) {
+        for (Pane *p = pane_first_leaf(tabs[i].root); p; p = pane_next_leaf(p)) history_remember(p->reader);
+    }
     history_save();
 
     // The OS reclaims everything on exit; only drop the docs/contexts so mupdf
     // can flush anything it cares about.
     for (int i = 0; i < tab_count; i++) {
-        if (tabs[i].ctx) {
-            fz_drop_document(tabs[i].ctx, tabs[i].doc);
-            fz_drop_context(tabs[i].ctx);
+        for (Pane *p = pane_first_leaf(tabs[i].root); p; p = pane_next_leaf(p)) {
+            if (p->reader->ctx) {
+                fz_drop_document(p->reader->ctx, p->reader->doc);
+                fz_drop_context(p->reader->ctx);
+            }
         }
     }
     SDL_Quit();
