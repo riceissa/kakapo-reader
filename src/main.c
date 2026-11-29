@@ -8,8 +8,8 @@
 //   Up/Down                   scroll a little
 //   Mouse wheel               scroll the pane under the mouse (WHEEL_STEP_PX per notch)
 //   Shift+wheel               scroll sideways (when zoomed in)
-//   Ctrl+= / Ctrl++           zoom in
-//   Ctrl+-                    zoom out
+//   + / Ctrl++                zoom in (= / Ctrl+= too)
+//   - / Ctrl+-                zoom out
 //   Ctrl+0                    reset zoom to 100%
 //   Toolbar - [100%] +        zoom out / in; click the box to type a percentage
 //   Left-drag                 select text (can span pages)
@@ -1662,9 +1662,9 @@ int main(int argc, char **argv) {
                                                   : "Book page: type the page number printed on this page" };
                 }
                 if (toolbar.focus != TOOLBAR_FIELD_PAGE) tips[n++] = (Tip){ tl.page_box, reader->is_pdf ? "PDF page" : "Page" };
-                tips[n++] = (Tip){ tl.zoom_out, "Zoom out (Ctrl+-)" };
+                tips[n++] = (Tip){ tl.zoom_out, "Zoom out (-, Ctrl+-)" };
                 if (toolbar.focus != TOOLBAR_FIELD_ZOOM) tips[n++] = (Tip){ tl.zoom_box, "Zoom (Ctrl+0 for 100%)" };
-                tips[n++] = (Tip){ tl.zoom_in, "Zoom in (Ctrl++)" };
+                tips[n++] = (Tip){ tl.zoom_in, "Zoom in (+, Ctrl++)" };
                 tips[n++] = (Tip){ tl.search_prev, "Previous match (Shift+Enter, Ctrl+Shift+G)" };
                 tips[n++] = (Tip){ tl.search_next, "Next match (Enter, Ctrl+G)" };
             }
@@ -2136,6 +2136,13 @@ int main(int argc, char **argv) {
                 switch (key) {
                 case SDLK_F3: search_move(reader, (e.key.keysym.mod & KMOD_SHIFT) ? -1 : 1); break;
                 case SDLK_F12: reader->sidebar_open = !reader->sidebar_open; break;
+                // Zoom without Ctrl too. + is Shift+= on most layouts (SDLK_EQUALS).
+                case SDLK_EQUALS: case SDLK_PLUS: case SDLK_KP_PLUS:
+                    if (reader->doc) reader_set_zoom(reader, zoom_step(reader->zoom, +1), view_h);
+                    break;
+                case SDLK_MINUS: case SDLK_KP_MINUS:
+                    if (reader->doc) reader_set_zoom(reader, zoom_step(reader->zoom, -1), view_h);
+                    break;
                 case SDLK_DOWN: reader->scroll_y += step; break;
                 case SDLK_UP:   reader->scroll_y -= step; break;
                 case SDLK_PAGEDOWN: case SDLK_SPACE: reader->scroll_y += screen; break;
