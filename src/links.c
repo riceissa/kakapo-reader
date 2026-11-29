@@ -168,6 +168,14 @@ typedef struct {
     char drawn[1200]; // key: size, scale, theme and the text
 } StatusLabel;
 
+// How wide status_label_draw makes the box for `text`, at most max_w.
+static int status_label_width(const char *text, int max_w, float pr) {
+    float size = 12.0f * pr, pad = SDL_roundf(6.0f * pr);
+    char label[1024];
+    ui_ellipsize(label, sizeof(label), text, (float)max_w - 2.0f * pad, size);
+    return (int)SDL_ceilf(ui_text_width(label, -1, size) + 2.0f * pad); // up, so the text fits in it again
+}
+
 // Draw `text` in a small box at the bottom-left of the given area.
 static void status_label_draw(StatusLabel *s, SDL_Renderer *renderer, const char *text, int x, int bottom, int max_w, float pr) {
     float size = 12.0f * pr, pad = SDL_roundf(6.0f * pr);

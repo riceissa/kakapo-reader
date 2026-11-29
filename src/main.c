@@ -1478,7 +1478,7 @@ int main(int argc, char **argv) {
     SDL_Cursor *cursor_hand = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_HAND);
     StatusLabel status_label = {};
     StatusLabel tooltip = {};      // under a toolbar box the mouse rests on
-    int    tip_box = -1;           // which box (enum toolbar_field) the mouse is on, or -1
+    SDL_FRect tip_at = {};         // what the mouse is on that has a tooltip (w = 0: nothing)
     Uint64 tip_since = 0;          // since when; the tooltip shows TOOLTIP_DELAY_MS later
     fz_link *described_link = nullptr; // link whose description is in link_text
     char link_text[1024] = "";
@@ -1643,25 +1643,38 @@ int main(int argc, char **argv) {
             tab_bar.hover_close = hover_close;
             tab_bar.dirty = true;
         }
-        // Tooltips for the page boxes, saying which is which.
+        // Tooltips: what's under the mouse, if it has one. Boxes being
+        // typed in don't.
         const char *tip_text = nullptr;
         SDL_FRect tip_under = {};
-        int box = -1;
-        if (buttons_live && reader->doc) {
-            if (point_in_frect(abs_mx, abs_my, tl.book_box) && toolbar.focus != TOOLBAR_FIELD_BOOK) {
-                tip_under = tl.book_box;
-                box = TOOLBAR_FIELD_BOOK;
-                tip_text = reader->page_labels    ? "Book page (the PDF's page labels)"
-                         : reader->has_book_offset ? "Book page (Enter on an empty box forgets the numbering)"
-                         : "Book page: type the page number printed on this page";
-            } else if (point_in_frect(abs_mx, abs_my, tl.page_box) && toolbar.focus != TOOLBAR_FIELD_PAGE) {
-                tip_under = tl.page_box;
-                box = TOOLBAR_FIELD_PAGE;
-                tip_text = reader->is_pdf ? "PDF page" : "Page";
+        if (buttons_live) {
+            typedef struct { SDL_FRect at; const char *text; } Tip;
+            Tip tips[16];
+            int n = 0;
+            tips[n++] = (Tip){ tl.sidebar_button, "Table of contents (F12)" };
+            if (hover_close >= 0) {
+                tips[n++] = (Tip){ tab_close_rect(out_w, pixel_ratio, tab_count, hover_close), "Close tab (or middle-click it)" };
+            }
+            if (reader->doc) {
+                if (reader->is_pdf && toolbar.focus != TOOLBAR_FIELD_BOOK) {
+                    tips[n++] = (Tip){ tl.book_box, reader->page_labels    ? "Book page (the PDF's page labels)"
+                                                  : reader->has_book_offset ? "Book page (Enter on an empty box forgets the numbering)"
+                                                  : "Book page: type the page number printed on this page" };
+                }
+                if (toolbar.focus != TOOLBAR_FIELD_PAGE) tips[n++] = (Tip){ tl.page_box, reader->is_pdf ? "PDF page" : "Page" };
+                tips[n++] = (Tip){ tl.zoom_out, "Zoom out (Ctrl+-)" };
+                if (toolbar.focus != TOOLBAR_FIELD_ZOOM) tips[n++] = (Tip){ tl.zoom_box, "Zoom (Ctrl+0 for 100%)" };
+                tips[n++] = (Tip){ tl.zoom_in, "Zoom in (Ctrl++)" };
+                tips[n++] = (Tip){ tl.search_prev, "Previous match (Shift+Enter, Ctrl+Shift+G)" };
+                tips[n++] = (Tip){ tl.search_next, "Next match (Enter, Ctrl+G)" };
+            }
+            for (int k = 0; k < n; k++) {
+                if (point_in_frect(abs_mx, abs_my, tips[k].at)) { tip_text = tips[k].text; tip_under = tips[k].at; break; }
             }
         }
-        if (box != tip_box) {
-            tip_box = box;
+        // Moving onto another one starts its delay over.
+        if (tip_under.x != tip_at.x || tip_under.y != tip_at.y || (tip_text != nullptr) != (tip_at.w > 0.0f)) {
+            tip_at = tip_text ? tip_under : (SDL_FRect){};
             tip_since = SDL_GetTicks64();
         }
         Uint64 tip_age = SDL_GetTicks64() - tip_since;
@@ -1739,10 +1752,13 @@ int main(int argc, char **argv) {
                               hg.view.w - 2 * pad, pixel_ratio);
         }
         if (show_tip) {
+            // Under the thing, starting at its left edge, but kept inside
+            // the window (the search buttons are at its right edge).
             int pad = (int)SDL_roundf(8.0f * pixel_ratio);
+            int w = status_label_width(tip_text, out_w - 2 * pad, pixel_ratio);
+            int x = SDL_max(pad, SDL_min((int)tip_under.x, out_w - pad - w));
             int bottom = (int)(tip_under.y + tip_under.h) + (int)SDL_roundf(26.0f * pixel_ratio);
-            status_label_draw(&tooltip, renderer, tip_text, (int)tip_under.x, bottom,
-                              out_w - (int)tip_under.x - pad, pixel_ratio);
+            status_label_draw(&tooltip, renderer, tip_text, x, bottom, out_w - x - pad, pixel_ratio);
         }
         if (open_dialog.active) open_dialog_draw(&open_dialog, renderer, out_w, out_h, pixel_ratio);
         SDL_RenderPresent(renderer);
