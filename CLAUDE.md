@@ -7,9 +7,9 @@ the Ubuntu repos.
 ## Build and run
 
 ```sh
-./build.sh                          # produces build/reader
-./build/reader                      # restores the last session (tabs + positions)
-./build/reader how-to-wake-up.epub  # same, plus this file in a new tab
+./build.sh                                 # produces build/kakapo-reader
+./build/kakapo-reader                      # restores the last session (tabs + positions)
+./build/kakapo-reader how-to-wake-up.epub  # same, plus this file in a new tab
 ```
 
 `./install.sh` installs for the current user (symlink in `~/.local/bin`,

@@ -1310,7 +1310,7 @@ int main(int argc, char **argv) {
     // How the desktop recognizes our window: GNOME matches this app ID to
     // APP_ID.desktop (see install.sh) for the dock icon and name. SDL2 reads
     // these from the environment only (SDL_SetHint is ignored for them), and
-    // otherwise uses the executable's name, "reader".
+    // otherwise uses the executable's name.
     setenv("SDL_VIDEO_WAYLAND_WMCLASS", APP_ID, 0);
     setenv("SDL_VIDEO_X11_WMCLASS", APP_ID, 0);
     SDL_SetHint("SDL_APP_NAME", APP_NAME);
@@ -1345,7 +1345,7 @@ int main(int argc, char **argv) {
     }
     Uint32 window_flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI;
     if (win.maximized) window_flags |= SDL_WINDOW_MAXIMIZED;
-    SDL_Window *window = SDL_CreateWindow("reader", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+    SDL_Window *window = SDL_CreateWindow(APP_NAME, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
                                           win.normal_w, win.normal_h, window_flags);
     if (!window) {
         fprintf(stderr, "error: SDL_CreateWindow: %s\n", SDL_GetError());

@@ -6,7 +6,7 @@
 #   ./install.sh            build, install, set as default for PDF/EPUB
 #   ./install.sh uninstall  remove it again (defaults go back to the system's)
 #
-# The installed binary is a symlink to build/reader, so every ./build.sh
+# The installed binary is a symlink to build/kakapo-reader, so every ./build.sh
 # updates the installed reader too.
 set -e
 cd "$(dirname "$0")"
@@ -39,7 +39,7 @@ fi
 ./build.sh
 
 mkdir -p "$BIN_DIR" "$APPS_DIR" "$(dirname "$ICON_FILE")"
-ln -sf "$PWD/build/reader" "$BIN_DIR/$APP_ID"
+ln -sf "$PWD/build/kakapo-reader" "$BIN_DIR/$APP_ID"
 cp assets/$APP_ID.svg "$ICON_FILE"
 touch "$ICONS_DIR" # nudge the icon theme to notice
 
@@ -64,7 +64,7 @@ update-desktop-database "$APPS_DIR" 2>/dev/null || true
 for t in $DEFAULT_TYPES; do xdg-mime default "$APP_ID.desktop" "$t"; done
 
 echo "installed $APP_NAME:"
-echo "  $BIN_DIR/$APP_ID -> $PWD/build/reader"
+echo "  $BIN_DIR/$APP_ID -> $PWD/build/kakapo-reader"
 echo "  $DESKTOP_FILE"
 echo "  $ICON_FILE"
 for t in $DEFAULT_TYPES; do echo "  default for $t: $(xdg-mime query default "$t")"; done
