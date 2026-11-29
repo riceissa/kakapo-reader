@@ -43,6 +43,7 @@
 //                             the arrow buttons right of the search box)
 //   F12, toolbar button       toggle the table of contents sidebar (per pane)
 //   Drag the sidebar's edge   resize it (one width for all panes)
+//   Ctrl+D, toolbar menu      document properties: file, metadata, fonts (see properties.c)
 //   Ctrl+Q                    quit (tabs, panes and positions are saved; see session.c)
 //
 // Only one reader runs: launching it again (e.g. double-clicking a file)
@@ -961,6 +962,8 @@ static void book_offset_changed(const Reader *r); // after the tabs
 #include "links.c"
 #include "toolbar.c"
 #include "sidebar.c"
+#include "menu.c"
+#include "properties.c"
 
 static void history_remember(const Reader *r); // history.c
 static void history_save(void);
@@ -1489,6 +1492,8 @@ int main(int argc, char **argv) {
     Pane *divider_dragging = nullptr; // split whose divider is being dragged
     int   tab_drag = -1;              // tab being dragged along the tab bar (pressed on), or -1
     Toolbar toolbar = {};
+    Menu menu = { .hover = -1 };
+    Properties props = {};
 
     char shown_title[PATH_MAX + 64] = ""; // what the window title shows
     bool  sb_dragging = false;  // dragging the focused pane's scrollbar thumb
@@ -1605,7 +1610,7 @@ int main(int argc, char **argv) {
         // What the mouse is over, unless a drag owns it: a divider, or a
         // pane and the part of it (sidebar, its edge, view, scrollbar).
         bool dragging = reader->selecting || sb_dragging || side_dragging || divider_dragging || tab_drag >= 0;
-        bool mouse_free = !dragging && !open_dialog.active;
+        bool mouse_free = !dragging && !open_dialog.active && !props.active && !menu.open;
         Pane *hover_divider = mouse_free ? pane_divider_at(tab->root, abs_mx, abs_my, divider_grab) : nullptr;
         Pane *hover = mouse_free && !hover_divider ? pane_at(tab->root, abs_mx, abs_my) : nullptr;
         PaneGeometry hg = hover ? pane_geometry(hover, win.sidebar_w, pixel_ratio) : (PaneGeometry){};
@@ -1652,6 +1657,7 @@ int main(int argc, char **argv) {
             Tip tips[16];
             int n = 0;
             tips[n++] = (Tip){ tl.sidebar_button, "Table of contents (F12)" };
+            tips[n++] = (Tip){ tl.menu_button, "Menu" };
             if (hover_close >= 0) {
                 tips[n++] = (Tip){ tab_close_rect(out_w, pixel_ratio, tab_count, hover_close), "Close tab (or middle-click it)" };
             }
@@ -1680,14 +1686,24 @@ int main(int argc, char **argv) {
         Uint64 tip_age = SDL_GetTicks64() - tip_since;
         bool show_tip = tip_text && tip_age >= TOOLTIP_DELAY_MS;
 
-        toolbar.hover = !buttons_live || !reader->doc          ? TOOLBAR_BUTTON_NONE
+        toolbar.hover = !buttons_live                          ? TOOLBAR_BUTTON_NONE
+                      : point_in_frect(abs_mx, abs_my, tl.menu_button) ? TOOLBAR_BUTTON_MENU
+                      : !reader->doc                                   ? TOOLBAR_BUTTON_NONE
                       : point_in_frect(abs_mx, abs_my, tl.search_prev) ? TOOLBAR_BUTTON_PREV
                       : point_in_frect(abs_mx, abs_my, tl.search_next) ? TOOLBAR_BUTTON_NEXT
                       : point_in_frect(abs_mx, abs_my, tl.zoom_out)    ? TOOLBAR_BUTTON_ZOOM_OUT
                       : point_in_frect(abs_mx, abs_my, tl.zoom_in)     ? TOOLBAR_BUTTON_ZOOM_IN
                       : TOOLBAR_BUTTON_NONE;
 
-        bool over_field = reader->doc && !open_dialog.active &&
+        SDL_FRect menu_at = menu_rect(tl.menu_button, pixel_ratio);
+        menu.hover = menu.open ? menu_item_at(menu_at, pixel_ratio, abs_mx, abs_my) : -1;
+        toolbar.menu_open = menu.open;
+
+        // Fonts for the properties overlay, a few pages at a time.
+        props_step(&props);
+        scanning = scanning || props_scanning(&props);
+
+        bool over_field = reader->doc && !open_dialog.active && !props.active &&
                           (point_in_frect(abs_mx, abs_my, tl.book_box) || point_in_frect(abs_mx, abs_my, tl.page_box) ||
                            point_in_frect(abs_mx, abs_my, tl.zoom_box) ||
                            point_in_frect(abs_mx, abs_my, tl.search_box));
@@ -1760,6 +1776,8 @@ int main(int argc, char **argv) {
             int bottom = (int)(tip_under.y + tip_under.h) + (int)SDL_roundf(26.0f * pixel_ratio);
             status_label_draw(&tooltip, renderer, tip_text, x, bottom, out_w - x - pad, pixel_ratio);
         }
+        if (menu.open) menu_draw(&menu, renderer, menu_at, pixel_ratio, reader->doc != nullptr);
+        if (props.active) props_draw(&props, renderer, out_w, out_h, pixel_ratio);
         if (open_dialog.active) open_dialog_draw(&open_dialog, renderer, out_w, out_h, pixel_ratio);
         SDL_RenderPresent(renderer);
 
@@ -1792,11 +1810,21 @@ int main(int argc, char **argv) {
                 tabs_end_cycle();
             }
 
-            // While the open dialog is up, it gets all keyboard input; while a
-            // toolbar box has focus, it gets everything but Ctrl shortcuts
-            // (which leave the box and then work as usual).
+            // While the open dialog or the properties are up, they get all
+            // keyboard input; while a toolbar box has focus, it gets
+            // everything but Ctrl shortcuts (which leave the box and then
+            // work as usual). A key closes the menu (Esc does nothing else).
             bool consumed = false;
-            if (open_dialog.active && (e.type == SDL_KEYDOWN || e.type == SDL_TEXTINPUT)) {
+            if (menu.open && e.type == SDL_KEYDOWN) {
+                menu.open = false;
+                consumed = e.key.keysym.sym == SDLK_ESCAPE;
+            }
+            if (consumed) {
+                // done
+            } else if (props.active && (e.type == SDL_KEYDOWN || e.type == SDL_TEXTINPUT)) {
+                consumed = true;
+                if (!props_handle_key(&props, &e, out_w, out_h, pixel_ratio)) props_end(&props);
+            } else if (open_dialog.active && (e.type == SDL_KEYDOWN || e.type == SDL_TEXTINPUT)) {
                 consumed = true;
                 switch (open_dialog_handle_event(&open_dialog, &e)) {
                 case OPEN_ACTION_NONE: break;
@@ -1867,10 +1895,17 @@ int main(int argc, char **argv) {
                     }
                     tab_bar.dirty = true;
                     toolbar.drawn[0] = 0;
+                    menu.drawn[0] = 0;
+                    props.dirty = true;
                     open_dialog.dirty = true;
                 }
                 break;
             case SDL_MOUSEWHEEL: {
+                if (props.active) {
+                    float dy = e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.preciseY : e.wheel.preciseY;
+                    props_scroll(&props, -dy * 3.0f, props_layout(&props, out_w, out_h, pixel_ratio).rows);
+                    break;
+                }
                 // Scrolls the pane under the mouse, focused or not.
                 int wx, wy;
                 SDL_GetMouseState(&wx, &wy);
@@ -1901,6 +1936,22 @@ int main(int argc, char **argv) {
                 float by = (float)e.button.y * pixel_ratio;
                 pressed_link = nullptr;
 
+                // The properties overlay: a click outside closes it.
+                if (props.active) {
+                    if (!point_in_rect(bx, by, props_layout(&props, out_w, out_h, pixel_ratio).panel)) props_end(&props);
+                    break;
+                }
+                // The open menu: a click runs an entry, or (anywhere else,
+                // the menu button too) just closes it.
+                if (menu.open) {
+                    int item = menu_item_at(menu_at, pixel_ratio, bx, by);
+                    menu.open = false;
+                    if (e.button.button == SDL_BUTTON_LEFT && reader->doc) {
+                        if (item == MENU_PROPERTIES) props_begin(&props, reader);
+                    }
+                    break;
+                }
+
                 // Mouse back/forward buttons.
                 if (e.button.button == SDL_BUTTON_X1 || e.button.button == SDL_BUTTON_X2) {
                     if (reader->doc) reader_history_go(reader, e.button.button == SDL_BUTTON_X1 ? -1 : 1);
@@ -1929,6 +1980,7 @@ int main(int argc, char **argv) {
                     // Toolbar.
                     if (e.button.button != SDL_BUTTON_LEFT) break;
                     if (point_in_frect(bx, by, tl.sidebar_button)) { reader->sidebar_open = !reader->sidebar_open; break; }
+                    if (point_in_frect(bx, by, tl.menu_button)) { menu.open = true; break; }
                     if (!reader->doc) break;
                     if (on_prev || on_next) {
                         search_move(reader, on_prev ? -1 : 1);
@@ -2097,6 +2149,7 @@ int main(int argc, char **argv) {
                     } break;
                     case SDLK_g: search_move(reader, (e.key.keysym.mod & KMOD_SHIFT) ? -1 : 1); break;
                     case SDLK_f: if (reader->doc) toolbar_begin_search_edit(&toolbar, reader); break;
+                    case SDLK_d: if (reader->doc) props_begin(&props, reader); break;
                     case SDLK_t: {
                         int t = tabs_add_blank(reader);
                         if (t < 0) { fprintf(stderr, "warning: too many tabs\n"); break; }

@@ -24,6 +24,8 @@
 // go to the previous / next match. Esc leaves the box and hides the
 // highlights.
 //
+// Far right: the menu button (see menu.c).
+//
 // When a box gets focus its text is "selected", so typing replaces it.
 // Esc or a click elsewhere leaves a box; Ctrl shortcuts other than the
 // box's own editing keys leave it too and then work as usual.
@@ -39,6 +41,7 @@ enum toolbar_button : int {
     TOOLBAR_BUTTON_NEXT, // next match
     TOOLBAR_BUTTON_ZOOM_OUT,
     TOOLBAR_BUTTON_ZOOM_IN,
+    TOOLBAR_BUTTON_MENU,
 };
 
 enum toolbar_field : int {
@@ -55,6 +58,7 @@ typedef struct {
     char number_text[32]; // book page, page or zoom box being typed in; the
                           // search text lives in the active Reader's Search
     enum toolbar_button hover; // set by main from the mouse position
+    bool menu_open;            // the menu button shows pressed
 
     SDL_Texture *texture;
     int tex_w, tex_h;
@@ -68,6 +72,7 @@ typedef struct {
     SDL_FRect zoom_out, zoom_box, zoom_in;
     SDL_FRect search_box;
     SDL_FRect search_prev, search_next; // buttons right of the search box
+    SDL_FRect menu_button;
 } ToolbarLayout;
 
 static int toolbar_height(float pr) {
@@ -102,7 +107,8 @@ static ToolbarLayout toolbar_layout(int out_w, float y, float pr, int page_count
     l.zoom_in  = (SDL_FRect){ l.zoom_box.x + l.zoom_box.w + SDL_roundf(4.0f * pr), y + inset, h, h };
     // Search box and its buttons on the right; the box gives way on narrow windows.
     float gap = SDL_roundf(2.0f * pr);
-    l.search_next = (SDL_FRect){ (float)out_w - pad - h, y + inset, h, h };
+    l.menu_button = (SDL_FRect){ (float)out_w - pad - h, y + inset, h, h };
+    l.search_next = (SDL_FRect){ l.menu_button.x - SDL_roundf(10.0f * pr) - h, y + inset, h, h };
     l.search_prev = (SDL_FRect){ l.search_next.x - gap - h, y + inset, h, h };
     float search_w = SDL_min(TOOLBAR_SEARCH_W_PX * pr, (float)out_w * 0.45f);
     l.search_box = (SDL_FRect){ l.search_prev.x - SDL_roundf(4.0f * pr) - search_w, y + inset, search_w, h };
@@ -412,15 +418,27 @@ static void toolbar_render(Toolbar *t, SDL_Renderer *renderer, int w, int h, flo
             if (search_focus && !t->replace_on_type) {
                 pixmap_fill_rect(pix, (int)(query_x + query_w) + line, (int)sel_y, line, (int)sel_h, theme.text);
             }
-            if (t->hover != TOOLBAR_BUTTON_NONE) {
+            if (t->hover != TOOLBAR_BUTTON_NONE && t->hover != TOOLBAR_BUTTON_MENU) {
                 SDL_FRect b = t->hover == TOOLBAR_BUTTON_PREV     ? l.search_prev
                             : t->hover == TOOLBAR_BUTTON_NEXT     ? l.search_next
                             : t->hover == TOOLBAR_BUTTON_ZOOM_OUT ? l.zoom_out : l.zoom_in;
                 pixmap_fill_rect(pix, (int)b.x, (int)b.y, (int)b.w, (int)b.h, theme.selected);
             }
         }
+        if (t->hover == TOOLBAR_BUTTON_MENU || t->menu_open) {
+            SDL_FRect b = l.menu_button;
+            pixmap_fill_rect(pix, (int)b.x, (int)b.y, (int)b.w, (int)b.h, theme.selected);
+        }
 
         dev = fz_new_draw_device(ctx, fz_identity, pix);
+        {
+            // Menu: three lines.
+            SDL_FRect b = l.menu_button;
+            float cx = b.x + b.w / 2.0f, cy = b.y + b.h / 2.0f, arm = SDL_roundf(6.0f * pr), gap = SDL_roundf(4.5f * pr);
+            for (int k = -1; k <= 1; k++) {
+                ui_stroke(dev, (fz_point[]){ { cx - arm, cy + k * gap }, { cx + arm, cy + k * gap } }, 2, 1.5f * pr, theme.text);
+            }
+        }
         if (has_doc) {
             if (r->is_pdf) {
                 if (book_hint) ui_draw_text(dev, "Book", -1, l.book_box.x + tpad, baseline, size, theme.dim);
@@ -486,7 +504,7 @@ static void toolbar_draw(Toolbar *t, SDL_Renderer *renderer, int out_w, int y, f
     // Redraw only when something shown changed.
     const Search *s = &r->search;
     char key[sizeof(t->drawn)];
-    snprintf(key, sizeof(key), "%p %d %d %d %d %.3f %d %d %d %d %d %s %d %d|%d %d %d %d %d %d %s", (void *)r->doc, (int)t->hover, sidebar_open, out_w, h, pr,
+    snprintf(key, sizeof(key), "%p %d %d %d %d %.3f %d %d %d %d %d %s %d %d|%d %d %d %d %d %d %s", (void *)r->doc, (int)t->hover + 100 * t->menu_open, sidebar_open, out_w, h, pr,
              r->doc ? reader_current_page(r) : -1, r->page_count, zoom_percent(r->zoom), (int)t->focus,
              t->replace_on_type, t->number_text, r->has_book_offset, r->book_offset,
              s->visible, s->scanned, s->hit_count, s->current, r->page_count ? s->scanned * 100 / r->page_count : 0,
