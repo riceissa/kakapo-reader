@@ -80,16 +80,6 @@ static FILE *session_open_for_reading(void) {
     return f;
 }
 
-static int zoom_index_for_percent(int percent) {
-    int best = ZOOM_DEFAULT;
-    float best_diff = 1e9f;
-    for (int i = 0; i < ZOOM_LEVEL_COUNT; i++) {
-        float diff = SDL_fabsf(ZOOM_LEVELS[i] * 100.0f - (float)percent);
-        if (diff < best_diff) { best_diff = diff; best = i; }
-    }
-    return best;
-}
-
 // The window as it should be restored. normal_w/h is the size when not
 // maximized (main keeps it up to date, since a maximized window's own size
 // is the screen's).
@@ -123,7 +113,7 @@ static void session_write_pane(FILE *f, Pane *p, bool tab, int focus) {
     const Reader *r = p->reader;
     int page = reader_current_page(r);
     fprintf(f, "%s %d %d %.2f %.2f sidebar=%d %s\n", tab ? "tab" : "pane",
-            (int)SDL_roundf(ZOOM_LEVELS[r->zoom] * 100.0f), page,
+            zoom_percent(r->zoom), page,
             r->scroll_y - r->page_top[page], r->center_x, r->sidebar_open ? 1 : 0, r->path);
 }
 
@@ -215,7 +205,7 @@ static Pane *session_open_pane(const char *fields) {
         free(r);
         return nullptr;
     }
-    r->zoom     = zoom_index_for_percent(zoom_pct);
+    r->zoom     = zoom_from_percent(zoom_pct);
     page        = SDL_clamp(page, 0, r->page_count - 1);
     r->scroll_y = r->page_top[page] + offset;
     r->center_x = center_x;

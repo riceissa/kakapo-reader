@@ -131,7 +131,7 @@ static void history_remember(const Reader *r) {
     struct timespec now;
     clock_gettime(CLOCK_REALTIME, &now);
     h->last_opened  = (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
-    h->zoom_pct     = (int)SDL_roundf(ZOOM_LEVELS[r->zoom] * 100.0f);
+    h->zoom_pct     = zoom_percent(r->zoom);
     h->page         = page;
     h->offset       = r->scroll_y - r->page_top[page];
     h->center_x     = r->center_x;
@@ -145,7 +145,7 @@ static void history_restore(Reader *r) {
     history_load();
     const HistoryEntry *h = history_find(r->path);
     if (h) {
-        r->zoom         = zoom_index_for_percent(h->zoom_pct);
+        r->zoom         = zoom_from_percent(h->zoom_pct);
         int page        = SDL_clamp(h->page, 0, r->page_count - 1);
         r->scroll_y     = r->page_top[page] + h->offset;
         r->center_x     = h->center_x;

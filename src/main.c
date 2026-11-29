@@ -11,6 +11,7 @@
 //   Ctrl+= / Ctrl++           zoom in
 //   Ctrl+-                    zoom out
 //   Ctrl+0                    reset zoom to 100%
+//   Toolbar - [100%] +        zoom out / in; click the box to type a percentage
 //   Left-drag                 select text (can span pages)
 //   Double / triple click     select a word / line (drag to extend by words / lines)
 //   Click a link              follow it (web links open in the browser)
@@ -79,11 +80,15 @@ constexpr int   PAGE_CACHE_SLOTS = 8;   // rendered pages kept as textures
 // a point is 1/72 inch and desktop "logical" pixels are 1/96 inch.
 constexpr float PIXELS_PER_POINT = 96.0f / 72.0f;
 
-// Zoom steps, relative to PIXELS_PER_POINT.
+// Zoom is a factor relative to PIXELS_PER_POINT (1.0 = 100%). The zoom
+// keys and buttons step through these levels; the toolbar's zoom box
+// takes any whole percentage from ZOOM_MIN to ZOOM_MAX.
 constexpr float ZOOM_LEVELS[] = { 0.25f, 0.33f, 0.5f, 0.67f, 0.75f, 0.8f, 0.9f, 1.0f,
                                   1.1f, 1.25f, 1.5f, 1.75f, 2.0f, 2.5f, 3.0f, 4.0f };
-constexpr int ZOOM_LEVEL_COUNT = sizeof(ZOOM_LEVELS) / sizeof(ZOOM_LEVELS[0]);
-constexpr int ZOOM_DEFAULT = 7; // 1.0
+constexpr int   ZOOM_LEVEL_COUNT = sizeof(ZOOM_LEVELS) / sizeof(ZOOM_LEVELS[0]);
+constexpr float ZOOM_DEFAULT = 1.0f;
+constexpr float ZOOM_MIN     = 0.1f;
+constexpr float ZOOM_MAX     = 8.0f;
 
 constexpr int MAX_HIGHLIGHT_QUADS = 2048; // per page
 
@@ -168,7 +173,7 @@ typedef struct {
     float    max_page_h;  // tallest page
 
     // View.
-    int   zoom;     // index into ZOOM_LEVELS
+    float zoom;     // 1.0 = 100% (see ZOOM_LEVELS)
     float scale;    // screen pixels per point
     float pixel_ratio; // real pixels per logical pixel (2.0 on a typical HiDPI screen)
     float scroll_y; // strip y at the top of the window, in points
@@ -328,7 +333,7 @@ static void reader_clamp_scroll(Reader *r, int out_w, int out_h) {
 // Screen pixels per point for the current zoom, limited so no page is bigger
 // than the GPU's maximum texture size.
 static float reader_compute_scale(const Reader *r) {
-    float scale = PIXELS_PER_POINT * r->pixel_ratio * ZOOM_LEVELS[r->zoom];
+    float scale = PIXELS_PER_POINT * r->pixel_ratio * r->zoom;
     float limit = (float)r->max_texture_size;
     if (limit > 0.0f) {
         if (r->doc_w * scale > limit)      scale = limit / r->doc_w;
@@ -337,13 +342,34 @@ static float reader_compute_scale(const Reader *r) {
     return scale;
 }
 
+static int zoom_percent(float zoom) {
+    return (int)SDL_roundf(zoom * 100.0f);
+}
+
+static float zoom_from_percent(int percent) {
+    return SDL_clamp((float)percent / 100.0f, ZOOM_MIN, ZOOM_MAX);
+}
+
+// The next zoom level above (dir > 0) or below (dir < 0) `zoom`, or
+// `zoom` itself if there's none that way.
+static float zoom_step(float zoom, int dir) {
+    int pct = zoom_percent(zoom);
+    if (dir > 0) {
+        for (int i = 0; i < ZOOM_LEVEL_COUNT; i++) if (zoom_percent(ZOOM_LEVELS[i]) > pct) return ZOOM_LEVELS[i];
+    } else {
+        for (int i = ZOOM_LEVEL_COUNT - 1; i >= 0; i--) if (zoom_percent(ZOOM_LEVELS[i]) < pct) return ZOOM_LEVELS[i];
+    }
+    return zoom;
+}
+
 // Change zoom, keeping the document point at the middle of the screen fixed.
-static void reader_set_zoom(Reader *r, int zoom, int out_h) {
-    if (zoom < 0) zoom = 0;
-    if (zoom > ZOOM_LEVEL_COUNT - 1) zoom = ZOOM_LEVEL_COUNT - 1;
+static void reader_set_zoom(Reader *r, float zoom, int out_h) {
     float center_y = r->scroll_y + (float)out_h / r->scale / 2.0f;
-    r->zoom = zoom;
+    r->zoom = SDL_clamp(zoom, ZOOM_MIN, ZOOM_MAX);
     r->scale = reader_compute_scale(r);
+    // If the GPU can't make pages that big, say how far it did zoom.
+    float full = PIXELS_PER_POINT * r->pixel_ratio * r->zoom;
+    if (full > 0.0f && r->scale < full * 0.999f) r->zoom = r->scale / (PIXELS_PER_POINT * r->pixel_ratio);
     r->scroll_y = center_y - (float)out_h / r->scale / 2.0f;
     // center_x is already a center, so it carries over as is.
 }
@@ -1347,7 +1373,7 @@ int main(int argc, char **argv) {
         int divider = pane_divider_width(pixel_ratio);
         SDL_Rect panes_area = { 0, bar_h, out_w, SDL_max(1, out_h - bar_h) };
         pane_layout(tab->root, panes_area, divider);
-        ToolbarLayout tl = toolbar_layout(out_w, (float)tab_h, pixel_ratio);
+        ToolbarLayout tl = toolbar_layout(out_w, (float)tab_h, pixel_ratio, tab->focus->reader->page_count);
         float edge_grab    = SDL_roundf(SIDEBAR_EDGE_GRAB_PX * pixel_ratio);
         float divider_grab = SDL_roundf(PANE_GRAB_PX * pixel_ratio);
         float pane_min     = PANE_MIN_PX * pixel_ratio;
@@ -1460,10 +1486,13 @@ int main(int argc, char **argv) {
         toolbar.hover = !buttons_live || !reader->doc          ? TOOLBAR_BUTTON_NONE
                       : point_in_frect(abs_mx, abs_my, tl.search_prev) ? TOOLBAR_BUTTON_PREV
                       : point_in_frect(abs_mx, abs_my, tl.search_next) ? TOOLBAR_BUTTON_NEXT
+                      : point_in_frect(abs_mx, abs_my, tl.zoom_out)    ? TOOLBAR_BUTTON_ZOOM_OUT
+                      : point_in_frect(abs_mx, abs_my, tl.zoom_in)     ? TOOLBAR_BUTTON_ZOOM_IN
                       : TOOLBAR_BUTTON_NONE;
 
         bool over_field = reader->doc && !open_dialog.active &&
-                          (point_in_frect(abs_mx, abs_my, tl.page_box) || point_in_frect(abs_mx, abs_my, tl.search_box));
+                          (point_in_frect(abs_mx, abs_my, tl.page_box) || point_in_frect(abs_mx, abs_my, tl.zoom_box) ||
+                           point_in_frect(abs_mx, abs_my, tl.search_box));
         const Pane *divider_shown = divider_dragging ? divider_dragging : hover_divider;
         SDL_Cursor *want = (over_side_edge || side_dragging) ? cursor_resize
                          : divider_shown ? (divider_shown->split == SPLIT_V ? cursor_resize : cursor_resize_ns)
@@ -1478,7 +1507,7 @@ int main(int argc, char **argv) {
         char title[PATH_MAX + 64];
         if (reader->doc) {
             snprintf(title, sizeof(title), "%s  [%d / %d]  %d%%", tab_title(reader), reader_current_page(reader) + 1,
-                     reader->page_count, (int)SDL_roundf(ZOOM_LEVELS[reader->zoom] * 100.0f));
+                     reader->page_count, zoom_percent(reader->zoom));
         } else {
             snprintf(title, sizeof(title), "%s", tab_title(reader));
         }
@@ -1540,6 +1569,7 @@ int main(int argc, char **argv) {
             focus  = tab->focus;
             reader = focus->reader;
             fg = pane_geometry(focus, win.sidebar_w, pixel_ratio);
+            tl = toolbar_layout(out_w, (float)tab_h, pixel_ratio, reader->page_count);
             int tabs_before = tab_count, active_before = active_tab;
             int panes_before = pane_count(tab->root);
             float step   = (float)SCROLL_STEP_PX / reader->scale;
@@ -1593,7 +1623,7 @@ int main(int argc, char **argv) {
                     break;
                 }
             } else if (toolbar.focus != TOOLBAR_FIELD_NONE && (e.type == SDL_KEYDOWN || e.type == SDL_TEXTINPUT)) {
-                consumed = toolbar_handle_event(&toolbar, reader, &e);
+                consumed = toolbar_handle_event(&toolbar, reader, &e, fg.view.h);
             }
             if (!consumed) switch (e.type) {
             case SDL_QUIT: running = false; break;
@@ -1671,10 +1701,14 @@ int main(int argc, char **argv) {
                 // leaves whichever box had focus (except the search box's
                 // own buttons, which keep it, like Ctrl+G does).
                 bool on_page_box   = point_in_frect(bx, by, tl.page_box);
+                bool on_zoom_box   = point_in_frect(bx, by, tl.zoom_box);
                 bool on_search_box = point_in_frect(bx, by, tl.search_box);
                 bool on_prev       = point_in_frect(bx, by, tl.search_prev);
                 bool on_next       = point_in_frect(bx, by, tl.search_next);
+                bool on_zoom_out   = point_in_frect(bx, by, tl.zoom_out);
+                bool on_zoom_in    = point_in_frect(bx, by, tl.zoom_in);
                 if ((!on_page_box && toolbar.focus == TOOLBAR_FIELD_PAGE) ||
+                    (!on_zoom_box && toolbar.focus == TOOLBAR_FIELD_ZOOM) ||
                     (!on_search_box && !on_prev && !on_next && toolbar.focus == TOOLBAR_FIELD_SEARCH)) {
                     toolbar_end_edit(&toolbar);
                 }
@@ -1689,8 +1723,15 @@ int main(int argc, char **argv) {
                         toolbar.replace_on_type = false;
                         break;
                     }
+                    if (on_zoom_out || on_zoom_in) {
+                        reader_set_zoom(reader, zoom_step(reader->zoom, on_zoom_in ? +1 : -1), fg.view.h);
+                        break;
+                    }
                     if (on_page_box && toolbar.focus != TOOLBAR_FIELD_PAGE) {
-                        toolbar_begin_page_edit(&toolbar, reader_current_page(reader) + 1);
+                        toolbar_begin_number_edit(&toolbar, TOOLBAR_FIELD_PAGE, reader_current_page(reader) + 1);
+                    }
+                    if (on_zoom_box && toolbar.focus != TOOLBAR_FIELD_ZOOM) {
+                        toolbar_begin_number_edit(&toolbar, TOOLBAR_FIELD_ZOOM, zoom_percent(reader->zoom));
                     }
                     if (on_search_box && toolbar.focus != TOOLBAR_FIELD_SEARCH) {
                         toolbar_begin_search_edit(&toolbar, reader);
@@ -1851,9 +1892,9 @@ int main(int argc, char **argv) {
                     case SDLK_PAGEUP:   tabs_activate((active_tab - 1 + tab_count) % tab_count); break;
                     // Ctrl++ is Ctrl+Shift+= on most layouts, which arrives as SDLK_EQUALS.
                     case SDLK_EQUALS: case SDLK_PLUS: case SDLK_KP_PLUS:
-                        reader_set_zoom(reader, reader->zoom + 1, view_h); break;
+                        reader_set_zoom(reader, zoom_step(reader->zoom, +1), view_h); break;
                     case SDLK_MINUS: case SDLK_KP_MINUS:
-                        reader_set_zoom(reader, reader->zoom - 1, view_h); break;
+                        reader_set_zoom(reader, zoom_step(reader->zoom, -1), view_h); break;
                     case SDLK_0: case SDLK_KP_0:
                         reader_set_zoom(reader, ZOOM_DEFAULT, view_h); break;
                     }
