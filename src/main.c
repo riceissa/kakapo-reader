@@ -21,7 +21,8 @@
 //   Left/Right                previous/next page (snaps to the top of it)
 //   PageUp/PageDown, Space    scroll by a screenful
 //   Home/End                  start/end of document
-//   Ctrl+O                    open another file in this tab (see open_dialog.c)
+//   Ctrl+O                    open another file in this tab (see open_dialog.c; in a
+//                             Flatpak, the system file picker: see file_picker.c)
 //   Ctrl+R                    open a recently read file in this tab (see history.c)
 //   Ctrl+T                    new tab (opens the open dialog; Esc closes the tab again)
 //   Ctrl+Enter                split the pane: the same document in a new pane to the right
@@ -1399,6 +1400,18 @@ static bool tabs_open_path(const char *path) {
     return true;
 }
 
+// Open `path` in r, replacing its document, and keep the file history
+// (where the old one was left, where the new one was read up to). On
+// failure r is unchanged and err says why.
+[[nodiscard]] static bool reader_open_here(Reader *r, const char *path, char *err, size_t err_size) {
+    if (r->doc) history_remember(r); // the document being replaced
+    if (!reader_replace(r, path, err, err_size)) return false;
+    printf("opened '%s' (%d pages)\n", r->path, r->page_count);
+    history_restore(r);
+    history_save();
+    return true;
+}
+
 // The user set or cleared r's book page numbering: the same document in
 // other panes follows, and the file history keeps it.
 static void book_offset_changed(const Reader *r) {
@@ -1415,6 +1428,7 @@ static void book_offset_changed(const Reader *r) {
 }
 
 #include "single_instance.c"
+#include "file_picker.c"
 
 int main(int argc, char **argv) {
     // Already running? Hand it our files (and focus) and get out of the way.
@@ -1444,6 +1458,8 @@ int main(int argc, char **argv) {
     }
     theme_set(theme_want_dark()); // and follow changes: SDL_EVENT_SYSTEM_THEME_CHANGED
     theme_listen();
+    FILE_PICKER_EVENT = SDL_RegisterEvents(1);
+    bool use_picker = file_picker_wanted(); // the system picker instead of the overlay (see file_picker.c)
 
     // Window size and maximized state come back from the last session.
     SessionWindow win = { .normal_w = 800, .normal_h = 1000, .sidebar_w = SIDEBAR_W_PX };
@@ -1501,13 +1517,18 @@ int main(int argc, char **argv) {
     }
 
     // Nothing open: start with a blank tab and the open dialog in the
-    // current folder. Esc then closes the tab, which quits.
+    // current folder (or the system picker). Esc (Cancel) then closes the
+    // tab, which quits.
     if (tab_count == 0) {
         Reader defaults = { .zoom = ZOOM_DEFAULT, .max_texture_size = max_texture_size };
         tabs_activate(tabs_add_blank(&defaults));
-        open_dialog_begin(&open_dialog, "");
-        tab_before_new = 0;
-        dialog_for_new_tab = true;
+        if (use_picker) {
+            file_picker_begin(window, tabs[0].focus->reader, true, 0, "");
+        } else {
+            open_dialog_begin(&open_dialog, "");
+            tab_before_new = 0;
+            dialog_for_new_tab = true;
+        }
     }
 
     SDL_Cursor *cursor_arrow = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_DEFAULT);
@@ -1824,7 +1845,7 @@ int main(int argc, char **argv) {
         // And a tooltip about to show needs a frame when its time comes.
         bool have_event = scanning ? SDL_PollEvent(&e)
                         : tip_text && !show_tip ? SDL_WaitEventTimeout(&e, (int)(TOOLTIP_DELAY_MS - tip_age) + 1)
-                        : SDL_WaitEvent(&e);
+                        : wait_event(&e);
         if (have_event) do {
             if (tab_count == 0) break;
             // An earlier event may have switched tabs, focus or split a pane.
@@ -1873,7 +1894,13 @@ int main(int argc, char **argv) {
                     dialog_for_new_tab = false;
                     break;
                 case OPEN_ACTION_TOGGLE_RECENT:
-                    if (open_dialog.recent_mode) {
+                    if (open_dialog.recent_mode && use_picker) {
+                        // Ctrl+R back from recent files: the system picker
+                        // takes over (and the blank tab, if it's for one).
+                        open_dialog_end(&open_dialog);
+                        file_picker_begin(window, reader, dialog_for_new_tab, tab_before_new, open_dialog.doc_path);
+                        dialog_for_new_tab = false;
+                    } else if (open_dialog.recent_mode) {
                         open_dialog_begin(&open_dialog, open_dialog.doc_path);
                     } else {
                         static const char *recent[HISTORY_MAX_FILES];
@@ -1882,11 +1909,7 @@ int main(int argc, char **argv) {
                     }
                     break;
                 case OPEN_ACTION_OPEN_FILE:
-                    if (reader->doc) history_remember(reader); // the document being replaced
-                    if (reader_replace(reader, open_dialog.result, open_dialog.error, sizeof(open_dialog.error))) {
-                        printf("opened '%s' (%d pages)\n", reader->path, reader->page_count);
-                        history_restore(reader);
-                        history_save();
+                    if (reader_open_here(reader, open_dialog.result, open_dialog.error, sizeof(open_dialog.error))) {
                         described_link = nullptr; // the old document's links are gone
                         open_dialog_end(&open_dialog);
                         dialog_for_new_tab = false;
@@ -1913,6 +1936,10 @@ int main(int argc, char **argv) {
                     }
                     single_instance_handle(window, msg);
                     free(msg);
+                    tab_bar.dirty = true;
+                }
+                if (e.type == FILE_PICKER_EVENT) {
+                    if (file_picker_handle(window, e.user.data1)) described_link = nullptr; // the old document's links are gone
                     tab_bar.dirty = true;
                 }
                 break;
@@ -2179,7 +2206,10 @@ int main(int argc, char **argv) {
                     switch (key) {
                     case SDLK_Q: running = false; break;
                     case SDLK_C: reader_copy_selection(reader, e.key.mod & SDL_KMOD_SHIFT); break;
-                    case SDLK_O: open_dialog_begin(&open_dialog, reader->path); break;
+                    case SDLK_O:
+                        if (use_picker) file_picker_begin(window, reader, false, 0, reader->path);
+                        else open_dialog_begin(&open_dialog, reader->path);
+                        break;
                     case SDLK_R: {
                         static const char *recent[HISTORY_MAX_FILES];
                         int n = history_recent(recent, HISTORY_MAX_FILES, reader->doc ? reader->path : nullptr);
@@ -2189,9 +2219,16 @@ int main(int argc, char **argv) {
                     case SDLK_F: if (reader->doc) toolbar_begin_search_edit(&toolbar, reader); break;
                     case SDLK_D: if (reader->doc) props_begin(&props, reader); break;
                     case SDLK_T: {
+                        if (use_picker && file_picker.target) break; // one picker at a time
                         int t = tabs_add_blank(reader);
                         if (t < 0) { fprintf(stderr, "warning: too many tabs\n"); break; }
-                        tab_before_new = active_tab;
+                        int before = active_tab;
+                        if (use_picker) {
+                            tabs_activate(t);
+                            file_picker_begin(window, tabs[t].focus->reader, true, before, reader->path);
+                            break;
+                        }
+                        tab_before_new = before;
                         open_dialog_begin(&open_dialog, reader->path); // before switching away
                         tabs_activate(t);
                         dialog_for_new_tab = true;

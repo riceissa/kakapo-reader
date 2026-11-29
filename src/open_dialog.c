@@ -1,4 +1,6 @@
-// Ctrl+O "open file" overlay. #included from main.c.
+// Ctrl+O "open file" overlay. #included from main.c. Inside a Flatpak,
+// which can't list folders, Ctrl+O uses the system file picker instead
+// (file_picker.c), and this overlay only shows recent files (Ctrl+R).
 //
 // The input is a path. Everything up to the last '/' is the folder being
 // listed; everything after it is a case-insensitive substring filter on the
