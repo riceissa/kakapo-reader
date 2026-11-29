@@ -110,5 +110,5 @@ static void tab_bar_draw(TabBar *bar, SDL_Renderer *renderer, int out_w, float p
     }
     if (!bar->texture) return;
     SDL_Rect dst = { 0, 0, out_w, h };
-    SDL_RenderCopy(renderer, bar->texture, nullptr, &dst);
+    draw_texture(renderer, bar->texture, dst);
 }

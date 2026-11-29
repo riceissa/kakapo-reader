@@ -1,7 +1,7 @@
 # Kakapo Reader
 
 A PDF/EPUB reader in C23, using mupdf (`libmupdf-dev`) to decode and render
-documents and SDL2 (`libsdl2-dev`) for the window and input. Both come from
+documents and SDL3 (`libsdl3-dev`) for the window and input. Both come from
 the Ubuntu repos.
 
 ## Build and run
@@ -36,7 +36,10 @@ In the spirit of Casey Muratori / Jonathan Blow / Tsoding:
 
 - Plain C, one translation unit (`src/main.c`; extra files get `#include`d,
   not compiled separately). No build system beyond `build.sh` calling `cc`.
-- Few dependencies: mupdf, SDL2, libc. Don't add libraries without asking.
+- Few dependencies: mupdf, SDL3, libc. Don't add libraries without asking.
+- Only use SDL3 functions available since SDL 3.2.0 (each one's header
+  comment says "\since"), so it builds against any SDL3, including the
+  Flatpak runtime's (3.2.x in Freedesktop SDK 25.08).
 - Plain structs and functions. No object-oriented layering, no abstraction
   without a second user for it. Write straightforward code first and
   restructure once the shape is clear.
@@ -62,17 +65,19 @@ Changes need checking without a visible window. Write a throwaway harness
 in the scratchpad (not the repo) that `#include`s `src/main.c` with
 `#define main reader_main` and drives it with:
 
-- `SDL_VIDEODRIVER=offscreen`
+- `SDL_VIDEO_DRIVER=offscreen`
 - `SDL_CreateSoftwareRenderer` on an `SDL_Surface`
 - `fz_save_pixmap_as_png` to save screenshots you can inspect.
 
 To test the real event loop (tabs, dialogs, session), run `reader_main`
-on the main thread and push `SDL_KEYDOWN`/`SDL_TEXTINPUT` events with
-`SDL_PushEvent` from a second thread. Always set `XDG_STATE_HOME` to a
-scratch folder so tests never overwrite the user's real session file, and
-`XDG_RUNTIME_DIR` to a short scratch folder (e.g. `build/test-run`; a
-socket path must fit in 108 bytes) so a test reader never hands its files
-to the user's running reader (single instance, see single_instance.c).
+on the main thread and push `SDL_EVENT_KEY_DOWN`/`SDL_EVENT_TEXT_INPUT`
+events with `SDL_PushEvent` from a second thread. Key events need a
+`scancode`: shortcuts are read from it (`event_key`). Always set
+`XDG_STATE_HOME` to a scratch folder so tests never overwrite the user's
+real session file, and `XDG_RUNTIME_DIR` to a short scratch folder (e.g.
+`build/test-run`; a socket path must fit in 108 bytes) so a test reader
+never hands its files to the user's running reader (single instance, see
+single_instance.c).
 
 The theme follows GNOME's `color-scheme`. Never change that setting from
 a test (it changes the user's desktop). Use `READER_THEME=dark|light`

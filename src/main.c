@@ -1,4 +1,4 @@
-// Document reader: mupdf for decoding/rendering, SDL2 for the window.
+// Document reader: mupdf for decoding/rendering, SDL3 for the window.
 //
 // Pages are laid out top to bottom in one continuous strip. Zoom is absolute:
 // 100% shows pages at their real size on a 96 DPI screen, whatever the window
@@ -58,11 +58,30 @@
 #include <string.h>
 #include <unistd.h>
 
-#include <SDL2/SDL.h>
+#include <SDL3/SDL.h>
 #include <mupdf/fitz.h>
 #include <mupdf/pdf.h> // page labels
 
 // Coding conventions (C23, handmade style) live in CLAUDE.md.
+
+// SDL3 draws with float rectangles; our layout is in whole pixels.
+static SDL_FRect frect(SDL_Rect r) {
+    return (SDL_FRect){ (float)r.x, (float)r.y, (float)r.w, (float)r.h };
+}
+static void draw_texture(SDL_Renderer *renderer, SDL_Texture *texture, SDL_Rect dst) {
+    SDL_FRect f = frect(dst);
+    SDL_RenderTexture(renderer, texture, nullptr, &f);
+}
+static void fill_rect(SDL_Renderer *renderer, SDL_Rect r) {
+    SDL_FRect f = frect(r);
+    SDL_RenderFillRect(renderer, &f);
+}
+
+// The key a shortcut is on, as if no modifier were held: Ctrl+Shift+C is
+// SDLK_C whether or not this SDL version reports Shift+C as 'C'.
+static SDL_Keycode event_key(const SDL_Event *e) {
+    return SDL_GetKeyFromScancode(e->key.scancode, SDL_KMOD_NONE, true);
+}
 
 #include "theme.c" // early: page rendering recolors for the dark theme
 
@@ -771,13 +790,15 @@ static void reader_draw_selection(Reader *r, SDL_Renderer *renderer, int i, floa
         if (x1 > x0 && y1 > y0) rects[count++] = (SDL_Rect){ x0, y0, x1 - x0, y1 - y0 };
     }
     if (count == 0) return;
+    static SDL_FRect frects[MAX_HIGHLIGHT_QUADS];
+    for (int q = 0; q < count; q++) frects[q] = frect(rects[q]);
 
     uint32_t c = theme.text_selection;
     int sel[3] = { (c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF };
     if (!theme.dark) {
         SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
         SDL_SetRenderDrawColor(renderer, sel[0], sel[1], sel[2], theme.text_selection_alpha);
-        SDL_RenderFillRects(renderer, rects, count);
+        SDL_RenderFillRects(renderer, frects, count);
     } else {
         // Per channel: paper -> sel and ink -> 255. k can't go over 1 (a
         // multiply only darkens), which just leaves the text a bit short of white.
@@ -792,10 +813,10 @@ static void reader_draw_selection(Reader *r, SDL_Renderer *renderer, int i, floa
         SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_MOD);
         SDL_SetRenderDrawColor(renderer, (Uint8)SDL_roundf(k[0] * 255.0f), (Uint8)SDL_roundf(k[1] * 255.0f),
                                (Uint8)SDL_roundf(k[2] * 255.0f), 255);
-        SDL_RenderFillRects(renderer, rects, count);
+        SDL_RenderFillRects(renderer, frects, count);
         SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_ADD);
         SDL_SetRenderDrawColor(renderer, offset[0], offset[1], offset[2], 255);
-        SDL_RenderFillRects(renderer, rects, count);
+        SDL_RenderFillRects(renderer, frects, count);
     }
     SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_NONE);
 }
@@ -832,7 +853,7 @@ static void reader_copy_selection(Reader *r, bool raw) {
             text = nullptr;
         }
         const char *all = fz_string_from_buffer(ctx, buf);
-        if (SDL_SetClipboardText(all) != 0) {
+        if (!SDL_SetClipboardText(all)) {
             fprintf(stderr, "error: could not set clipboard: %s\n", SDL_GetError());
         }
     }
@@ -871,7 +892,7 @@ static void reader_draw(Reader *r, SDL_Renderer *renderer, int out_w, int out_h)
             .w = t->w,
             .h = t->h,
         };
-        SDL_RenderCopy(renderer, t->texture, nullptr, &dst);
+        draw_texture(renderer, t->texture, dst);
         search_draw_page(r, renderer, i, (float)dst.x, (float)dst.y);
         reader_draw_selection(r, renderer, i, (float)dst.x, (float)dst.y);
     }
@@ -1140,7 +1161,7 @@ static void pane_draw_dividers(SDL_Renderer *renderer, const Pane *p, const Pane
     SDL_Rect d = p->split == SPLIT_V ? (SDL_Rect){ a.x + a.w, p->rect.y, b.x - (a.x + a.w), p->rect.h }
                                      : (SDL_Rect){ p->rect.x, a.y + a.h, p->rect.w, b.y - (a.y + a.h) };
     set_draw_color(renderer, p == dragging ? theme.accent : theme.border);
-    SDL_RenderFillRect(renderer, &d);
+    fill_rect(renderer, d);
     pane_draw_dividers(renderer, p->child[0], dragging);
     pane_draw_dividers(renderer, p->child[1], dragging);
 }
@@ -1399,21 +1420,17 @@ int main(int argc, char **argv) {
     // Already running? Hand it our files (and focus) and get out of the way.
     if (single_instance_forward(argc, argv)) return 0;
 
-    // SDL2 defaults to X11, which on a Wayland desktop means running under
-    // XWayland: no fractional scaling and the wrong cursor theme and size.
-    // Prefer native Wayland, falling back to X11. An explicit SDL_VIDEODRIVER
-    // environment variable still overrides this.
-    SDL_SetHint(SDL_HINT_VIDEODRIVER, "wayland,x11");
+    // Native Wayland, not X11 through XWayland (no fractional scaling, the
+    // wrong cursor theme and size). SDL3 may pick X11 on compositors missing
+    // some protocols it likes, so ask. An SDL_VIDEO_DRIVER environment
+    // variable still overrides this.
+    SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "wayland,x11");
 
-    // How the desktop recognizes our window: GNOME matches this app ID to
-    // APP_ID.desktop (see install.sh) for the dock icon and name. SDL2 reads
-    // these from the environment only (SDL_SetHint is ignored for them), and
-    // otherwise uses the executable's name.
-    setenv("SDL_VIDEO_WAYLAND_WMCLASS", APP_ID, 0);
-    setenv("SDL_VIDEO_X11_WMCLASS", APP_ID, 0);
-    SDL_SetHint("SDL_APP_NAME", APP_NAME);
+    // How the desktop recognizes our window: GNOME matches the app ID to
+    // APP_ID.desktop (see install.sh) for the dock icon and name.
+    SDL_SetAppMetadata(APP_NAME, nullptr, APP_ID);
 
-    if (SDL_Init(SDL_INIT_VIDEO) != 0) {
+    if (!SDL_Init(SDL_INIT_VIDEO)) {
         fprintf(stderr, "error: SDL_Init: %s\n", SDL_GetError());
         return 1;
     }
@@ -1425,44 +1442,45 @@ int main(int argc, char **argv) {
         SDL_Quit();
         return single_instance_forward(argc, argv) ? 0 : 1;
     }
-    // Text input stays on (SDL2's default). Text events are simply ignored
-    // unless a text box or the open dialog has focus. Don't toggle it per
-    // box: SDL_StopTextInput drops queued text events, which loses keys
-    // typed quickly after e.g. Ctrl+G.
-    SDL_StartTextInput();
     theme_init(); // light/dark from GNOME, and follow changes
 
     // Window size and maximized state come back from the last session.
     SessionWindow win = { .normal_w = 800, .normal_h = 1000, .sidebar_w = SIDEBAR_W_PX };
     session_load_window(&win);
     SDL_Rect usable;
-    if (SDL_GetDisplayUsableBounds(0, &usable) == 0 && usable.w > 0 && usable.h > 0) {
+    if (SDL_GetDisplayUsableBounds(SDL_GetPrimaryDisplay(), &usable) && usable.w > 0 && usable.h > 0) {
         // The screen may be smaller than when the size was saved.
         win.normal_w = SDL_min(win.normal_w, usable.w);
         win.normal_h = SDL_min(win.normal_h, usable.h);
     }
-    Uint32 window_flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI;
+    // Created hidden so it can be centered first (X11; Wayland places it).
+    SDL_WindowFlags window_flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_HIDDEN;
     if (win.maximized) window_flags |= SDL_WINDOW_MAXIMIZED;
-    SDL_Window *window = SDL_CreateWindow(APP_NAME, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                                          win.normal_w, win.normal_h, window_flags);
+    SDL_Window *window = SDL_CreateWindow(APP_NAME, win.normal_w, win.normal_h, window_flags);
     if (!window) {
         fprintf(stderr, "error: SDL_CreateWindow: %s\n", SDL_GetError());
         return 1;
     }
+    SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+    SDL_ShowWindow(window);
 
-    SDL_Renderer *renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+    SDL_Renderer *renderer = SDL_CreateRenderer(window, nullptr);
     if (!renderer) {
         fprintf(stderr, "error: SDL_CreateRenderer: %s\n", SDL_GetError());
         return 1;
     }
+    SDL_SetRenderVSync(renderer, 1);
+
+    // Text input stays on. Text events are simply ignored unless a text
+    // box or the open dialog has focus. Don't toggle it per box:
+    // SDL_StopTextInput drops queued text events, which loses keys typed
+    // quickly after e.g. Ctrl+G.
+    SDL_StartTextInput(window);
 
     theme_sync_title_bar(theme.dark); // the window (and libdecor's GTK) exists now
 
-    int max_texture_size = 0;
-    SDL_RendererInfo info = {};
-    if (SDL_GetRendererInfo(renderer, &info) == 0) {
-        max_texture_size = SDL_min(info.max_texture_width, info.max_texture_height);
-    }
+    int max_texture_size = (int)SDL_GetNumberProperty(SDL_GetRendererProperties(renderer),
+                                                      SDL_PROP_RENDERER_MAX_TEXTURE_SIZE_NUMBER, 0);
 
     ui_init();
     OpenDialog open_dialog = {};
@@ -1491,11 +1509,11 @@ int main(int argc, char **argv) {
         dialog_for_new_tab = true;
     }
 
-    SDL_Cursor *cursor_arrow = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_ARROW);
-    SDL_Cursor *cursor_ibeam = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_IBEAM);
-    SDL_Cursor *cursor_resize = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_SIZEWE);
-    SDL_Cursor *cursor_resize_ns = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_SIZENS);
-    SDL_Cursor *cursor_hand = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_HAND);
+    SDL_Cursor *cursor_arrow = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_DEFAULT);
+    SDL_Cursor *cursor_ibeam = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_TEXT);
+    SDL_Cursor *cursor_resize = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_EW_RESIZE);
+    SDL_Cursor *cursor_resize_ns = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_NS_RESIZE);
+    SDL_Cursor *cursor_hand = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_POINTER);
     StatusLabel status_label = {};
     StatusLabel tooltip = {};      // under a toolbar box the mouse rests on
     SDL_FRect tip_at = {};         // what the mouse is on that has a tooltip (w = 0: nothing)
@@ -1522,11 +1540,11 @@ int main(int argc, char **argv) {
 
         // Output size is in real pixels (differs from window size on HiDPI).
         int out_w, out_h, window_w, window_h;
-        SDL_GetRendererOutputSize(renderer, &out_w, &out_h);
+        SDL_GetRenderOutputSize(renderer, &out_w, &out_h);
         SDL_GetWindowSize(window, &window_w, &window_h);
 
         // Remember the un-maximized size, to save with the session.
-        Uint32 flags = SDL_GetWindowFlags(window);
+        SDL_WindowFlags flags = SDL_GetWindowFlags(window);
         win.maximized = flags & SDL_WINDOW_MAXIMIZED;
         if (!(flags & (SDL_WINDOW_MAXIMIZED | SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MINIMIZED)) && window_w > 0) {
             win.normal_w = window_w;
@@ -1549,10 +1567,10 @@ int main(int argc, char **argv) {
         float pane_min     = PANE_MIN_PX * pixel_ratio;
 
         // Dragging a divider: it follows the mouse.
-        int mouse_x, mouse_y;
+        float mouse_x, mouse_y;
         SDL_GetMouseState(&mouse_x, &mouse_y);
-        float abs_mx = (float)mouse_x * pixel_ratio;
-        float abs_my = (float)mouse_y * pixel_ratio;
+        float abs_mx = mouse_x * pixel_ratio;
+        float abs_my = mouse_y * pixel_ratio;
         if (divider_dragging) {
             pane_drag_divider(divider_dragging, abs_mx, abs_my, divider, pane_min);
             pane_layout(tab->root, panes_area, divider);
@@ -1698,9 +1716,9 @@ int main(int argc, char **argv) {
         // Moving onto another one starts its delay over.
         if (tip_under.x != tip_at.x || tip_under.y != tip_at.y || (tip_text != nullptr) != (tip_at.w > 0.0f)) {
             tip_at = tip_text ? tip_under : (SDL_FRect){};
-            tip_since = SDL_GetTicks64();
+            tip_since = SDL_GetTicks();
         }
-        Uint64 tip_age = SDL_GetTicks64() - tip_since;
+        Uint64 tip_age = SDL_GetTicks() - tip_since;
         bool show_tip = tip_text && tip_age >= TOOLTIP_DELAY_MS;
 
         toolbar.hover = !buttons_live                          ? TOOLBAR_BUTTON_NONE
@@ -1754,9 +1772,9 @@ int main(int argc, char **argv) {
             Reader *r = p->reader;
             PaneGeometry g = pane_geometry(p, win.sidebar_w, pixel_ratio);
             if (r->doc) {
-                SDL_RenderSetViewport(renderer, &g.view);
+                SDL_SetRenderViewport(renderer, &g.view);
                 reader_draw(r, renderer, g.view.w, g.view.h);
-                SDL_RenderSetViewport(renderer, nullptr);
+                SDL_SetRenderViewport(renderer, nullptr);
                 ScrollbarGeometry sg = scrollbar_geometry(r, (float)g.view.y, (float)g.view.h, pixel_ratio);
                 scrollbar_draw(renderer, sg, (float)g.sb_x, (float)g.sb_w, pixel_ratio,
                                p == hover && over_thumb, p == focus && sb_dragging);
@@ -1769,7 +1787,7 @@ int main(int argc, char **argv) {
                 // Which pane has focus: a line across its top, like the active tab's.
                 SDL_Rect mark = { p->rect.x, p->rect.y, p->rect.w, 2 * SDL_max(1, (int)pixel_ratio) };
                 set_draw_color(renderer, theme.accent);
-                SDL_RenderFillRect(renderer, &mark);
+                fill_rect(renderer, mark);
             }
         }
         pane_draw_dividers(renderer, tab->root, divider_dragging);
@@ -1821,9 +1839,9 @@ int main(int argc, char **argv) {
             float screen = 0.9f * (float)fg.view.h / reader->scale;
 
             // Releasing Ctrl ends a Ctrl+Tab cycle on the tab it landed on.
-            if ((e.type == SDL_KEYUP && (e.key.keysym.sym == SDLK_LCTRL || e.key.keysym.sym == SDLK_RCTRL) &&
-                 !(SDL_GetModState() & KMOD_CTRL)) ||
-                (e.type == SDL_WINDOWEVENT && e.window.event == SDL_WINDOWEVENT_FOCUS_LOST)) {
+            if ((e.type == SDL_EVENT_KEY_UP && (event_key(&e) == SDLK_LCTRL || event_key(&e) == SDLK_RCTRL) &&
+                 !(SDL_GetModState() & SDL_KMOD_CTRL)) ||
+                e.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
                 tabs_end_cycle();
             }
 
@@ -1832,16 +1850,16 @@ int main(int argc, char **argv) {
             // everything but Ctrl shortcuts (which leave the box and then
             // work as usual). A key closes the menu (Esc does nothing else).
             bool consumed = false;
-            if (menu.open && e.type == SDL_KEYDOWN) {
+            if (menu.open && e.type == SDL_EVENT_KEY_DOWN) {
                 menu.open = false;
-                consumed = e.key.keysym.sym == SDLK_ESCAPE;
+                consumed = event_key(&e) == SDLK_ESCAPE;
             }
             if (consumed) {
                 // done
-            } else if (props.active && (e.type == SDL_KEYDOWN || e.type == SDL_TEXTINPUT)) {
+            } else if (props.active && (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_TEXT_INPUT)) {
                 consumed = true;
                 if (!props_handle_key(&props, &e, out_w, out_h, pixel_ratio)) props_end(&props);
-            } else if (open_dialog.active && (e.type == SDL_KEYDOWN || e.type == SDL_TEXTINPUT)) {
+            } else if (open_dialog.active && (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_TEXT_INPUT)) {
                 consumed = true;
                 switch (open_dialog_handle_event(&open_dialog, &e)) {
                 case OPEN_ACTION_NONE: break;
@@ -1877,11 +1895,11 @@ int main(int argc, char **argv) {
                     }
                     break;
                 }
-            } else if (toolbar.focus != TOOLBAR_FIELD_NONE && (e.type == SDL_KEYDOWN || e.type == SDL_TEXTINPUT)) {
+            } else if (toolbar.focus != TOOLBAR_FIELD_NONE && (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_TEXT_INPUT)) {
                 consumed = toolbar_handle_event(&toolbar, reader, &e, fg.view.h);
             }
             if (!consumed) switch (e.type) {
-            case SDL_QUIT: running = false; break;
+            case SDL_EVENT_QUIT: running = false; break;
             default:
                 if (e.type == SINGLE_INSTANCE_EVENT) {
                     // Files from another launch. Get any open dialog out of
@@ -1917,37 +1935,37 @@ int main(int argc, char **argv) {
                     open_dialog.dirty = true;
                 }
                 break;
-            case SDL_MOUSEWHEEL: {
+            case SDL_EVENT_MOUSE_WHEEL: {
                 if (props.active) {
-                    float dy = e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.preciseY : e.wheel.preciseY;
+                    float dy = e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y;
                     props_scroll(&props, -dy * 3.0f, props_layout(&props, out_w, out_h, pixel_ratio).rows);
                     break;
                 }
                 // Scrolls the pane under the mouse, focused or not.
-                int wx, wy;
+                float wx, wy;
                 SDL_GetMouseState(&wx, &wy);
-                float px = (float)wx * pixel_ratio, py = (float)wy * pixel_ratio;
+                float px = wx * pixel_ratio, py = wy * pixel_ratio;
                 Pane *p = pane_at(tab->root, px, py);
                 if (!p) p = focus;
                 Reader *r = p->reader;
                 if (!r->doc) break;
                 PaneGeometry g = pane_geometry(p, win.sidebar_w, pixel_ratio);
                 if (px < (float)(p->rect.x + g.side_w) && py >= (float)bar_h) {
-                    float dy = e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.preciseY : e.wheel.preciseY;
+                    float dy = e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y;
                     sidebar_scroll(r, -dy * 3.0f, (float)g.view.h, pixel_ratio);
                     break;
                 }
                 // precise* carry fractional notches from touchpads and hi-res wheels.
                 float wheel_step = WHEEL_STEP_PX * pixel_ratio / r->scale;
-                float dx = e.wheel.preciseX;
-                float dy = e.wheel.preciseY;
+                float dx = e.wheel.x;
+                float dy = e.wheel.y;
                 if (e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED) { dx = -dx; dy = -dy; }
                 // Shift turns a vertical wheel sideways (some desktops already do this for us).
-                if ((SDL_GetModState() & KMOD_SHIFT) && dy != 0.0f) { dx = -dy; dy = 0.0f; }
+                if ((SDL_GetModState() & SDL_KMOD_SHIFT) && dy != 0.0f) { dx = -dy; dy = 0.0f; }
                 r->center_x += dx * wheel_step;
                 r->scroll_y -= dy * wheel_step;
             } break;
-            case SDL_MOUSEBUTTONDOWN: {
+            case SDL_EVENT_MOUSE_BUTTON_DOWN: {
                 if (open_dialog.active) break;
                 float bx = (float)e.button.x * pixel_ratio;
                 float by = (float)e.button.y * pixel_ratio;
@@ -2035,7 +2053,7 @@ int main(int argc, char **argv) {
                     if (e.button.button == SDL_BUTTON_LEFT && !on_x) {
                         tabs_activate(hit);
                         tab_drag = hit; // and maybe drag it somewhere else
-                        SDL_CaptureMouse(SDL_TRUE);
+                        SDL_CaptureMouse(true);
                     }
                     if (e.button.button == SDL_BUTTON_MIDDLE || (e.button.button == SDL_BUTTON_LEFT && on_x)) {
                         tabs_close(hit);
@@ -2049,7 +2067,7 @@ int main(int argc, char **argv) {
                 if (d) {
                     if (e.button.button == SDL_BUTTON_LEFT) {
                         divider_dragging = d;
-                        SDL_CaptureMouse(SDL_TRUE); // keep dragging if the mouse leaves the window
+                        SDL_CaptureMouse(true); // keep dragging if the mouse leaves the window
                     }
                     break;
                 }
@@ -2067,7 +2085,7 @@ int main(int argc, char **argv) {
                 float side_edge = (float)(p->rect.x + fg.side_w);
                 if (fg.side_w > 0 && SDL_fabsf(bx - side_edge) <= edge_grab && e.button.button == SDL_BUTTON_LEFT) {
                     side_dragging = true;
-                    SDL_CaptureMouse(SDL_TRUE); // keep resizing if the mouse leaves the window
+                    SDL_CaptureMouse(true); // keep resizing if the mouse leaves the window
                     break;
                 }
                 if (bx < side_edge) {
@@ -2089,7 +2107,7 @@ int main(int argc, char **argv) {
                     sb_grab = on_thumb ? by - g.thumb_y : g.thumb_h / 2.0f;
                     if (!on_thumb) scrollbar_drag_to(reader, g, by - sb_grab);
                     sb_dragging = true;
-                    SDL_CaptureMouse(SDL_TRUE);
+                    SDL_CaptureMouse(true);
                     break;
                 }
                 if (e.button.button == SDL_BUTTON_LEFT && reader->doc) {
@@ -2108,25 +2126,25 @@ int main(int argc, char **argv) {
                     reader->sel_head = pos;
                     reader->selecting = true;
                     reader->has_selection = true;
-                    SDL_CaptureMouse(SDL_TRUE); // keep getting motion if dragged outside the window
+                    SDL_CaptureMouse(true); // keep getting motion if dragged outside the window
                 }
             } break;
-            case SDL_MOUSEBUTTONUP:
+            case SDL_EVENT_MOUSE_BUTTON_UP:
                 if (e.button.button == SDL_BUTTON_LEFT && tab_drag >= 0) {
                     tab_drag = -1;
-                    SDL_CaptureMouse(SDL_FALSE);
+                    SDL_CaptureMouse(false);
                 }
                 if (e.button.button == SDL_BUTTON_LEFT && divider_dragging) {
                     divider_dragging = nullptr;
-                    SDL_CaptureMouse(SDL_FALSE);
+                    SDL_CaptureMouse(false);
                 }
                 if (e.button.button == SDL_BUTTON_LEFT && side_dragging) {
                     side_dragging = false;
-                    SDL_CaptureMouse(SDL_FALSE);
+                    SDL_CaptureMouse(false);
                 }
                 if (e.button.button == SDL_BUTTON_LEFT && sb_dragging) {
                     sb_dragging = false;
-                    SDL_CaptureMouse(SDL_FALSE);
+                    SDL_CaptureMouse(false);
                     // A scrollbar move of more than half a screen counts as a jump.
                     if (SDL_fabsf(reader->scroll_y - sb_start.scroll_y) > 0.5f * (float)fg.view.h / reader->scale) {
                         reader_remember(reader, sb_start);
@@ -2136,7 +2154,7 @@ int main(int argc, char **argv) {
                     reader->sel_head = reader_hit_test(reader, (float)e.button.x * pixel_ratio - (float)fg.view.x,
                                                        (float)e.button.y * pixel_ratio - (float)fg.view.y, fg.view.w, nullptr);
                     reader->selecting = false;
-                    SDL_CaptureMouse(SDL_FALSE);
+                    SDL_CaptureMouse(false);
                     // A click without a drag just clears the selection (but a
                     // double/triple click selects even without one).
                     if (reader->sel_mode == SELECT_CHARS &&
@@ -2151,23 +2169,23 @@ int main(int argc, char **argv) {
                 }
                 pressed_link = nullptr;
                 break;
-            case SDL_KEYDOWN: {
-                SDL_Keycode key = e.key.keysym.sym;
+            case SDL_EVENT_KEY_DOWN: {
+                SDL_Keycode key = event_key(&e);
                 int view_h = fg.view.h;
-                if (e.key.keysym.mod & KMOD_CTRL) {
+                if (e.key.mod & SDL_KMOD_CTRL) {
                     switch (key) {
-                    case SDLK_q: running = false; break;
-                    case SDLK_c: reader_copy_selection(reader, e.key.keysym.mod & KMOD_SHIFT); break;
-                    case SDLK_o: open_dialog_begin(&open_dialog, reader->path); break;
-                    case SDLK_r: {
+                    case SDLK_Q: running = false; break;
+                    case SDLK_C: reader_copy_selection(reader, e.key.mod & SDL_KMOD_SHIFT); break;
+                    case SDLK_O: open_dialog_begin(&open_dialog, reader->path); break;
+                    case SDLK_R: {
                         static const char *recent[HISTORY_MAX_FILES];
                         int n = history_recent(recent, HISTORY_MAX_FILES, reader->doc ? reader->path : nullptr);
                         open_dialog_begin_recent(&open_dialog, reader->path, recent, n);
                     } break;
-                    case SDLK_g: search_move(reader, (e.key.keysym.mod & KMOD_SHIFT) ? -1 : 1); break;
-                    case SDLK_f: if (reader->doc) toolbar_begin_search_edit(&toolbar, reader); break;
-                    case SDLK_d: if (reader->doc) props_begin(&props, reader); break;
-                    case SDLK_t: {
+                    case SDLK_G: search_move(reader, (e.key.mod & SDL_KMOD_SHIFT) ? -1 : 1); break;
+                    case SDLK_F: if (reader->doc) toolbar_begin_search_edit(&toolbar, reader); break;
+                    case SDLK_D: if (reader->doc) props_begin(&props, reader); break;
+                    case SDLK_T: {
                         int t = tabs_add_blank(reader);
                         if (t < 0) { fprintf(stderr, "warning: too many tabs\n"); break; }
                         tab_before_new = active_tab;
@@ -2176,15 +2194,15 @@ int main(int argc, char **argv) {
                         dialog_for_new_tab = true;
                     } break;
                     case SDLK_RETURN: case SDLK_KP_ENTER: // split: Ctrl+Enter to the right, Ctrl+Shift+Enter below
-                        tab_split(tab, (e.key.keysym.mod & KMOD_SHIFT) ? SPLIT_H : SPLIT_V, divider, pane_min);
+                        tab_split(tab, (e.key.mod & SDL_KMOD_SHIFT) ? SPLIT_H : SPLIT_V, divider, pane_min);
                         break;
-                    case SDLK_w: // close the pane; with the tab's last pane, the tab; with the last tab, quit
+                    case SDLK_W: // close the pane; with the tab's last pane, the tab; with the last tab, quit
                         if (!tab_close_pane(tab)) {
                             tabs_close(active_tab);
                             if (tab_count == 0) running = false;
                         }
                         break;
-                    case SDLK_TAB:      if (!(e.key.keysym.mod & KMOD_SHIFT)) tabs_cycle(); break;
+                    case SDLK_TAB:      if (!(e.key.mod & SDL_KMOD_SHIFT)) tabs_cycle(); break;
                     case SDLK_PAGEDOWN: tabs_activate((active_tab + 1) % tab_count); break;
                     case SDLK_PAGEUP:   tabs_activate((active_tab - 1 + tab_count) % tab_count); break;
                     // Ctrl++ is Ctrl+Shift+= on most layouts, which arrives as SDLK_EQUALS.
@@ -2197,14 +2215,14 @@ int main(int argc, char **argv) {
                     }
                     break;
                 }
-                if (e.key.keysym.mod & KMOD_ALT) {
+                if (e.key.mod & SDL_KMOD_ALT) {
                     // Back / forward through jumps, like a browser.
                     if (reader->doc && key == SDLK_LEFT)  reader_history_go(reader, -1);
                     if (reader->doc && key == SDLK_RIGHT) reader_history_go(reader, +1);
                     break;
                 }
                 switch (key) {
-                case SDLK_F3: search_move(reader, (e.key.keysym.mod & KMOD_SHIFT) ? -1 : 1); break;
+                case SDLK_F3: search_move(reader, (e.key.mod & SDL_KMOD_SHIFT) ? -1 : 1); break;
                 case SDLK_F12: reader->sidebar_open = !reader->sidebar_open; break;
                 // Zoom without Ctrl too. + is Shift+= on most layouts (SDLK_EQUALS).
                 case SDLK_EQUALS: case SDLK_PLUS: case SDLK_KP_PLUS:
@@ -2234,7 +2252,7 @@ int main(int argc, char **argv) {
                     for (Pane *p = pane_first_leaf(tabs[i].root); p; p = pane_next_leaf(p)) p->reader->selecting = false;
                 }
                 if (tab_count != tabs_before) tab_drag = -1; // the dragged tab may be gone
-                if (tab_drag < 0) SDL_CaptureMouse(SDL_FALSE); // (pressing a tab to drag switches to it)
+                if (tab_drag < 0) SDL_CaptureMouse(false); // (pressing a tab to drag switches to it)
                 sb_dragging = false;
                 side_dragging = false;
                 divider_dragging = nullptr;

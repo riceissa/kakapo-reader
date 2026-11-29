@@ -7,7 +7,7 @@ cd "$(dirname "$0")"
 mkdir -p build
 
 WARN="-Wall -Wextra -Wno-unused-parameter"
-LIBS="$(pkg-config --cflags --libs sdl2) -lmupdf -lm"
+LIBS="$(pkg-config --cflags --libs sdl3) -lmupdf -lm"
 
 if [ "$1" = "debug" ]; then
     cc -std=c23 -g -O0 $WARN src/main.c -o build/kakapo-reader-debug $LIBS

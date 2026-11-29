@@ -259,5 +259,5 @@ static void sidebar_draw(Sidebar *sb, SDL_Renderer *renderer, Reader *r, int x, 
     }
     if (!sb->texture) return;
     SDL_Rect dst = { x, y, w, h };
-    SDL_RenderCopy(renderer, sb->texture, nullptr, &dst);
+    draw_texture(renderer, sb->texture, dst);
 }

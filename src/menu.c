@@ -102,5 +102,5 @@ static void menu_draw(Menu *m, SDL_Renderer *renderer, SDL_FRect rect, float pr,
     }
     if (!m->texture) return;
     SDL_Rect dst = { (int)rect.x, (int)rect.y, w, h };
-    SDL_RenderCopy(renderer, m->texture, nullptr, &dst);
+    draw_texture(renderer, m->texture, dst);
 }

@@ -140,8 +140,8 @@ static void search_resolve(Reader *r) {
 static void search_step(Reader *r) {
     if (!search_scanning(r)) return;
     Search *s = &r->search;
-    Uint64 start = SDL_GetTicks64();
-    while (s->scanned < r->page_count && SDL_GetTicks64() - start < SEARCH_STEP_MS) {
+    Uint64 start = SDL_GetTicks();
+    while (s->scanned < r->page_count && SDL_GetTicks() - start < SEARCH_STEP_MS) {
         int page = s->scanned;
         fz_stext_page *stext = reader_get_stext(r, page);
         if (stext) {
@@ -214,7 +214,7 @@ static void search_draw_page(Reader *r, SDL_Renderer *renderer, int i, float pag
                 .w = (qr.x1 - qr.x0) * r->scale,
                 .h = (qr.y1 - qr.y0) * r->scale,
             };
-            SDL_RenderFillRectF(renderer, &rect);
+            SDL_RenderFillRect(renderer, &rect);
         }
     }
     SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_NONE);

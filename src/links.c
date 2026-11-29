@@ -215,5 +215,5 @@ static void status_label_draw(StatusLabel *s, SDL_Renderer *renderer, const char
     }
     if (!s->texture) return;
     SDL_Rect dst = { x, bottom - s->tex_h, s->tex_w, s->tex_h };
-    SDL_RenderCopy(renderer, s->texture, nullptr, &dst);
+    draw_texture(renderer, s->texture, dst);
 }

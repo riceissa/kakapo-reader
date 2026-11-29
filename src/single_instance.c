@@ -10,7 +10,7 @@
 // "activate <token>", ended by closing the connection.
 //
 // Raising: GNOME only lets a window take focus with an activation token
-// from whoever launched it, and SDL2's SDL_RaiseWindow doesn't take one.
+// from whoever launched it, and SDL_RaiseWindow doesn't take one.
 // So we call xdg_activation_v1.activate ourselves, through the
 // libwayland-client SDL already loaded (dlopen RTLD_NOLOAD, as with GTK in
 // theme.c): no new build dependency. Elsewhere (X11) SDL_RaiseWindow it is.
@@ -100,7 +100,7 @@ static void *single_instance_thread(void *arg) {
         SDL_Event e = {};
         e.type = SINGLE_INSTANCE_EVENT;
         e.user.data1 = msg;
-        if (SDL_PushEvent(&e) != 1) free(msg);
+        if (!SDL_PushEvent(&e)) free(msg);
     }
 }
 
@@ -187,15 +187,13 @@ static void si_registry_global(void *data, void *registry, uint32_t name, const 
 }
 static void si_registry_global_remove(void *data, void *registry, uint32_t name) {}
 
-#include <SDL2/SDL_syswm.h>
-
 // Ask the compositor to raise and focus our window with `token`. Returns
 // false if that wasn't possible here (not Wayland, no xdg-activation).
 static bool single_instance_activate_wayland(SDL_Window *window, const char *token) {
-    SDL_SysWMinfo info;
-    SDL_VERSION(&info.version);
-    if (!SDL_GetWindowWMInfo(window, &info) || info.subsystem != SDL_SYSWM_WAYLAND) return false;
-    void *display = info.info.wl.display, *surface = info.info.wl.surface;
+    SDL_PropertiesID props = SDL_GetWindowProperties(window);
+    void *display = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER, nullptr);
+    void *surface = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, nullptr);
+    if (!display || !surface) return false; // not Wayland
 
     void *lib = dlopen("libwayland-client.so.0", RTLD_LAZY | RTLD_NOLOAD);
     if (!lib) return false;

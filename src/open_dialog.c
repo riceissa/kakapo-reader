@@ -300,16 +300,16 @@ static void open_dialog_move_selection(OpenDialog *d, int delta) {
 }
 
 [[nodiscard]] static enum open_action open_dialog_handle_event(OpenDialog *d, const SDL_Event *e) {
-    if (e->type == SDL_TEXTINPUT) {
+    if (e->type == SDL_EVENT_TEXT_INPUT) {
         open_dialog_insert(d, e->text.text);
         return OPEN_ACTION_NONE;
     }
-    if (e->type != SDL_KEYDOWN) return OPEN_ACTION_NONE;
+    if (e->type != SDL_EVENT_KEY_DOWN) return OPEN_ACTION_NONE;
 
-    SDL_Keymod mod = e->key.keysym.mod;
-    bool ctrl  = mod & KMOD_CTRL;
-    bool shift = mod & KMOD_SHIFT;
-    switch (e->key.keysym.sym) {
+    SDL_Keymod mod = e->key.mod;
+    bool ctrl  = mod & SDL_KMOD_CTRL;
+    bool shift = mod & SDL_KMOD_SHIFT;
+    switch (event_key(e)) {
     case SDLK_ESCAPE: return OPEN_ACTION_CLOSE;
     case SDLK_RETURN: case SDLK_KP_ENTER: return open_dialog_accept(d);
     case SDLK_TAB:  open_dialog_move_selection(d, shift ? -1 : 1); break;
@@ -334,14 +334,14 @@ static void open_dialog_move_selection(OpenDialog *d, int delta) {
             open_dialog_delete_range(d, utf8_prev(d->input, d->caret), d->caret);
         }
         break;
-    case SDLK_v:
+    case SDLK_V:
         if (ctrl) {
             char *clip = SDL_GetClipboardText();
             if (clip) open_dialog_insert(d, clip);
             SDL_free(clip);
         }
         break;
-    case SDLK_r:
+    case SDLK_R:
         if (ctrl) return OPEN_ACTION_TOGGLE_RECENT;
         break;
     }
@@ -479,5 +479,5 @@ static void open_dialog_draw(OpenDialog *d, SDL_Renderer *renderer, int out_w, i
     if (!d->texture) return;
 
     SDL_Rect dst = { (out_w - w) / 2, (int)SDL_max(pad, out_h * 0.08f), w, h };
-    SDL_RenderCopy(renderer, d->texture, nullptr, &dst);
+    draw_texture(renderer, d->texture, dst);
 }

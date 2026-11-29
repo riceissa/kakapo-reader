@@ -190,8 +190,8 @@ static void props_step(Properties *p) {
     Reader *r = p->r;
     fz_context *ctx = r->ctx;
     pdf_document *pdf = pdf_specifics(ctx, r->doc);
-    Uint64 start = SDL_GetTicks64();
-    while (p->scanned < r->page_count && SDL_GetTicks64() - start < PROPS_STEP_MS) {
+    Uint64 start = SDL_GetTicks();
+    while (p->scanned < r->page_count && SDL_GetTicks() - start < PROPS_STEP_MS) {
         int i = p->scanned++;
         fz_page *page = nullptr;
         fz_device *dev = nullptr;
@@ -361,7 +361,7 @@ static void props_copy(const Properties *p) {
         else if (font) len += (size_t)snprintf(text + len, cap - len, "  %s%s\n", key, value);
         else len += (size_t)snprintf(text + len, cap - len, "%s\n", key);
     }
-    if (SDL_SetClipboardText(text) != 0) fprintf(stderr, "error: could not set clipboard: %s\n", SDL_GetError());
+    if (!SDL_SetClipboardText(text)) fprintf(stderr, "error: could not set clipboard: %s\n", SDL_GetError());
     free(text);
 }
 
@@ -479,19 +479,19 @@ static void props_draw(Properties *p, SDL_Renderer *renderer, int out_w, int out
         p->dirty = false;
     }
     if (!p->texture) return;
-    SDL_RenderCopy(renderer, p->texture, nullptr, &l.panel);
+    draw_texture(renderer, p->texture, l.panel);
 }
 
 // A key while the overlay is up (it gets them all). Returns false when it
 // should close.
 static bool props_handle_key(Properties *p, const SDL_Event *e, int out_w, int out_h, float pr) {
-    if (e->type != SDL_KEYDOWN) return true;
+    if (e->type != SDL_EVENT_KEY_DOWN) return true;
     PropsLayout l = props_layout(p, out_w, out_h, pr);
-    bool ctrl = e->key.keysym.mod & KMOD_CTRL;
-    switch (e->key.keysym.sym) {
+    bool ctrl = e->key.mod & SDL_KMOD_CTRL;
+    switch (event_key(e)) {
     case SDLK_ESCAPE: return false;
-    case SDLK_d:      if (ctrl) return false; break;
-    case SDLK_c:      if (ctrl) props_copy(p); break;
+    case SDLK_D:      if (ctrl) return false; break;
+    case SDLK_C:      if (ctrl) props_copy(p); break;
     case SDLK_DOWN:     props_scroll(p, 1.0f, l.rows); break;
     case SDLK_UP:       props_scroll(p, -1.0f, l.rows); break;
     case SDLK_PAGEDOWN: case SDLK_SPACE: props_scroll(p, (float)SDL_max(1, l.rows - 1), l.rows); break;

@@ -47,11 +47,11 @@ static void scrollbar_draw(SDL_Renderer *renderer, ScrollbarGeometry g, float x,
                            bool hover, bool dragging) {
     SDL_FRect track = { x, g.track_y, w, g.track_h };
     set_draw_color(renderer, theme.scroll_track);
-    SDL_RenderFillRectF(renderer, &track);
+    SDL_RenderFillRect(renderer, &track);
     if (!g.scrollable) return;
 
     float inset = SDL_roundf(SCROLLBAR_INSET_PX * pr);
     SDL_FRect thumb = { x + inset, g.thumb_y + inset, w - 2.0f * inset, g.thumb_h - 2.0f * inset };
     set_draw_color(renderer, dragging ? theme.scroll_drag : hover ? theme.scroll_hover : theme.scroll_thumb);
-    SDL_RenderFillRectF(renderer, &thumb);
+    SDL_RenderFillRect(renderer, &thumb);
 }

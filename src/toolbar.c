@@ -169,7 +169,7 @@ static bool toolbar_handle_event(Toolbar *t, Reader *r, const SDL_Event *e, int 
     if (!r->doc) { toolbar_end_edit(t); return false; }
     bool search = t->focus == TOOLBAR_FIELD_SEARCH;
 
-    if (e->type == SDL_TEXTINPUT) {
+    if (e->type == SDL_EVENT_TEXT_INPUT) {
         if (search) {
             toolbar_search_insert(t, r, e->text.text);
         } else {
@@ -186,23 +186,23 @@ static bool toolbar_handle_event(Toolbar *t, Reader *r, const SDL_Event *e, int 
         }
         return true;
     }
-    if (e->type != SDL_KEYDOWN) return false;
-    if (e->key.keysym.mod & KMOD_ALT) return false; // Alt shortcuts (back/forward) work while typing
+    if (e->type != SDL_EVENT_KEY_DOWN) return false;
+    if (e->key.mod & SDL_KMOD_ALT) return false; // Alt shortcuts (back/forward) work while typing
 
-    SDL_Keycode key = e->key.keysym.sym;
-    bool ctrl  = e->key.keysym.mod & KMOD_CTRL;
-    bool shift = e->key.keysym.mod & KMOD_SHIFT;
+    SDL_Keycode key = event_key(e);
+    bool ctrl  = e->key.mod & SDL_KMOD_CTRL;
+    bool shift = e->key.mod & SDL_KMOD_SHIFT;
     char *text = search ? r->search.query : t->number_text;
 
     if (ctrl) {
-        if (search && key == SDLK_v) {
+        if (search && key == SDLK_V) {
             char *clip = SDL_GetClipboardText();
             if (clip) toolbar_search_insert(t, r, clip);
             SDL_free(clip);
             return true;
         }
-        if (key == SDLK_a) { t->replace_on_type = text[0] != 0; return true; }
-        if (search && key == SDLK_g) {
+        if (key == SDLK_A) { t->replace_on_type = text[0] != 0; return true; }
+        if (search && key == SDLK_G) {
             // Like Firefox's find bar: next/previous without leaving the box.
             search_move(r, shift ? -1 : 1);
             t->replace_on_type = false;
@@ -516,5 +516,5 @@ static void toolbar_draw(Toolbar *t, SDL_Renderer *renderer, int out_w, int y, f
     }
     if (!t->texture) return;
     SDL_Rect dst = { 0, y, out_w, h };
-    SDL_RenderCopy(renderer, t->texture, nullptr, &dst);
+    draw_texture(renderer, t->texture, dst);
 }
