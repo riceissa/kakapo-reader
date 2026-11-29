@@ -87,8 +87,10 @@ static SDL_Keycode event_key(const SDL_Event *e) {
 #include "theme.c" // early: page rendering recolors for the dark theme
 
 // The app's identity on the desktop. APP_ID must match the .desktop file's
-// name (APP_ID.desktop, installed by install.sh).
-constexpr char APP_ID[]   = "kakapo-reader";
+// name (APP_ID.desktop, installed by install.sh or the Flatpak in flatpak/)
+// and is the Flatpak app ID (reverse DNS: the repo is
+// github.com/riceissa/kakapo-reader). The command stays kakapo-reader.
+constexpr char APP_ID[]   = "io.github.riceissa.kakapo-reader";
 constexpr char APP_NAME[] = "Kakapo Reader";
 
 // Layout size used for reflowable formats (EPUB etc). PDFs ignore this.
@@ -1441,7 +1443,7 @@ int main(int argc, char **argv) {
     SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "wayland,x11");
 
     // How the desktop recognizes our window: GNOME matches the app ID to
-    // APP_ID.desktop (see install.sh) for the dock icon and name.
+    // APP_ID.desktop (see install.sh, flatpak/) for the dock icon and name.
     SDL_SetAppMetadata(APP_NAME, nullptr, APP_ID);
 
     if (!SDL_Init(SDL_INIT_VIDEO)) {

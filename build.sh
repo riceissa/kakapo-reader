@@ -7,11 +7,13 @@ cd "$(dirname "$0")"
 mkdir -p build
 
 WARN="-Wall -Wextra -Wno-unused-parameter"
-LIBS="$(pkg-config --cflags --libs sdl3) -lmupdf -lm"
+# MUPDF_LIBS: the Flatpak links mupdf statically ("-lmupdf -lmupdf-third").
+# CFLAGS/LDFLAGS from the environment are passed on (the Flatpak sets them).
+LIBS="$(pkg-config --cflags --libs sdl3) ${MUPDF_LIBS:--lmupdf} -lm $LDFLAGS"
 
 if [ "$1" = "debug" ]; then
-    cc -std=c23 -g -O0 $WARN src/main.c -o build/kakapo-reader-debug $LIBS
+    cc -std=c23 -g -O0 $WARN $CFLAGS src/main.c -o build/kakapo-reader-debug $LIBS
 else
     # -g too: optimized, but crashes still have readable stack traces.
-    cc -std=c23 -g -O2 $WARN src/main.c -o build/kakapo-reader $LIBS
+    cc -std=c23 -g -O2 $WARN $CFLAGS src/main.c -o build/kakapo-reader $LIBS
 fi

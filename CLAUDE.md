@@ -15,7 +15,17 @@ the Ubuntu repos.
 
 `./install.sh` installs for the current user (symlink in `~/.local/bin`,
 a `.desktop` file, default app for PDF/EPUB); `./install.sh uninstall`
-undoes it. `APP_ID` in `src/main.c` must match the `.desktop` file name.
+undoes it. `APP_ID` in `src/main.c` (`io.github.riceissa.kakapo-reader`) must match
+the `.desktop` file name and the Flatpak app ID in `flatpak/`.
+
+`./flatpak/install.sh` builds the Flatpak (manifest in `flatpak/`; mupdf
+is built from source, linked statically) and installs it for the user;
+`./flatpak/install.sh uninstall` removes it. Run it with
+`flatpak run io.github.riceissa.kakapo-reader`. It and `./install.sh`
+share the `.desktop` name, so have only one installed. The sandbox has no
+file access: files come from the file chooser portal (kept across reboots)
+or the file manager (`--file-forwarding`: a new `/run/user/<uid>/doc/<id>`
+path after each logout).
 
 The session lives in `$XDG_STATE_HOME/kakapo-reader/session` (default
 `~/.local/state/...`). With no session and no file argument, the reader
@@ -78,6 +88,13 @@ real session file, and `XDG_RUNTIME_DIR` to a short scratch folder (e.g.
 `build/test-run`; a socket path must fit in 108 bytes) so a test reader
 never hands its files to the user's running reader (single instance, see
 single_instance.c).
+
+To test inside the Flatpak: `flatpak run --env=SDL_VIDEO_DRIVER=offscreen
+--file-forwarding io.github.riceissa.kakapo-reader @@ file.pdf @@`. Its
+state is in `~/.var/app/io.github.riceissa.kakapo-reader/` (delete it
+afterwards). Stop it by the PID from `flatpak ps --columns=child-pid,application`
+(that's bwrap; `kill -TERM` its child, the reader, so it saves). Never
+`pkill` by name: that hits the user's own reader too.
 
 The theme follows GNOME's `color-scheme` (via SDL and the Settings
 portal). Never change that setting from a test (it changes the user's

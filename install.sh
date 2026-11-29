@@ -11,8 +11,10 @@
 set -e
 cd "$(dirname "$0")"
 
-APP_ID=kakapo-reader   # must match APP_ID in src/main.c
+APP_ID=io.github.riceissa.kakapo-reader   # must match APP_ID in src/main.c
 APP_NAME="Kakapo Reader"
+COMMAND=kakapo-reader
+OLD_APP_ID=kakapo-reader   # the app ID before: its files get cleaned up
 BIN_DIR="$HOME/.local/bin"
 APPS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 DESKTOP_FILE="$APPS_DIR/$APP_ID.desktop"
@@ -20,13 +22,20 @@ ICONS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor"
 ICON_FILE="$ICONS_DIR/scalable/apps/$APP_ID.svg"
 MIMEAPPS="${XDG_CONFIG_HOME:-$HOME/.config}/mimeapps.list"
 
+# Remove what an install under the old app ID left (a no-op otherwise).
+remove_old_app_id() {
+    rm -f "$APPS_DIR/$OLD_APP_ID.desktop" "$ICONS_DIR/scalable/apps/$OLD_APP_ID.svg"
+    if [ -f "$MIMEAPPS" ]; then sed -i "/=$OLD_APP_ID.desktop;\?\$/d" "$MIMEAPPS"; fi
+}
+
 # Opened by default:
 DEFAULT_TYPES="application/pdf application/epub+zip"
 # Also offered in "Open With" (other formats mupdf reads):
 OTHER_TYPES="application/vnd.comicbook+zip application/x-cbz application/oxps application/vnd.ms-xpsdocument application/x-fictionbook+xml application/x-mobipocket-ebook"
 
 if [ "$1" = "uninstall" ]; then
-    rm -f "$BIN_DIR/$APP_ID" "$DESKTOP_FILE" "$ICON_FILE"
+    rm -f "$BIN_DIR/$COMMAND" "$DESKTOP_FILE" "$ICON_FILE"
+    remove_old_app_id
     # Drop our default-app entries; the system defaults apply again.
     if [ -f "$MIMEAPPS" ]; then
         sed -i "/=$APP_ID.desktop;\?\$/d" "$MIMEAPPS"
@@ -37,9 +46,10 @@ if [ "$1" = "uninstall" ]; then
 fi
 
 ./build.sh
+remove_old_app_id
 
 mkdir -p "$BIN_DIR" "$APPS_DIR" "$(dirname "$ICON_FILE")"
-ln -sf "$PWD/build/kakapo-reader" "$BIN_DIR/$APP_ID"
+ln -sf "$PWD/build/kakapo-reader" "$BIN_DIR/$COMMAND"
 cp assets/$APP_ID.svg "$ICON_FILE"
 touch "$ICONS_DIR" # nudge the icon theme to notice
 
@@ -51,7 +61,7 @@ cat > "$DESKTOP_FILE" <<EOF
 Type=Application
 Name=$APP_NAME
 Comment=Read PDF and EPUB documents
-Exec=$BIN_DIR/$APP_ID %F
+Exec=$BIN_DIR/$COMMAND %F
 Icon=$APP_ID
 Terminal=false
 Categories=Office;Viewer;
@@ -64,7 +74,7 @@ update-desktop-database "$APPS_DIR" 2>/dev/null || true
 for t in $DEFAULT_TYPES; do xdg-mime default "$APP_ID.desktop" "$t"; done
 
 echo "installed $APP_NAME:"
-echo "  $BIN_DIR/$APP_ID -> $PWD/build/kakapo-reader"
+echo "  $BIN_DIR/$COMMAND -> $PWD/build/kakapo-reader"
 echo "  $DESKTOP_FILE"
 echo "  $ICON_FILE"
 for t in $DEFAULT_TYPES; do echo "  default for $t: $(xdg-mime query default "$t")"; done

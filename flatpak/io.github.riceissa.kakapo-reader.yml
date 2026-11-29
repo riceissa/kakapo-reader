@@ -1,0 +1,58 @@
+# Flatpak manifest. Build and install for the current user with
+#   ./flatpak/build.sh
+# (see there). The app ID must match APP_ID in src/main.c.
+#
+# The sandbox gets no file access at all: documents come in through the
+# portals. The file chooser portal (Ctrl+O, see file_picker.c) and the
+# file manager ("Open With", double-click: flatpak run --file-forwarding,
+# which the exported .desktop file uses) both hand the reader just the
+# files picked, as /run/user/<uid>/doc/... paths, which stay valid across
+# restarts for the session and recent files.
+id: io.github.riceissa.kakapo-reader
+runtime: org.freedesktop.Platform
+runtime-version: '25.08'  # SDL 3.2.x: only use SDL functions since 3.2.0
+sdk: org.freedesktop.Sdk
+command: kakapo-reader
+finish-args:
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --share=ipc          # X11 shared memory
+  - --device=dri         # GPU rendering
+modules:
+  # The runtime has no mupdf. Built as static libraries with the third-party
+  # libraries it bundles, linked into the reader, then dropped (cleanup).
+  # Same version as Ubuntu's libmupdf-dev, which the native build uses.
+  - name: mupdf
+    buildsystem: simple
+    build-commands:
+      - make -j$FLATPAK_BUILDER_N_JOBS build=release HAVE_X11=no HAVE_GLUT=no prefix=/app install-libs
+    cleanup:
+      - /include
+      - /lib/*.a
+    sources:
+      - type: archive
+        url: https://mupdf.com/downloads/archive/mupdf-1.27.0-source.tar.gz
+        sha256: ae2442416de499182d37a526c6fa2bacc7a3bed5a888d113ca04844484dfe7c6
+
+  - name: kakapo-reader
+    buildsystem: simple
+    build-options:
+      cflags: -I/app/include
+      ldflags: -L/app/lib
+      env:
+        MUPDF_LIBS: -lmupdf -lmupdf-third
+    build-commands:
+      - ./build.sh
+      - install -Dm755 build/kakapo-reader /app/bin/kakapo-reader
+      - install -Dm644 io.github.riceissa.kakapo-reader.desktop -t /app/share/applications
+      - install -Dm644 io.github.riceissa.kakapo-reader.svg -t /app/share/icons/hicolor/scalable/apps
+    sources:
+      - type: dir
+        path: ../src
+        dest: src
+      - type: file
+        path: ../build.sh
+      - type: file
+        path: ../assets/io.github.riceissa.kakapo-reader.svg
+      - type: file
+        path: io.github.riceissa.kakapo-reader.desktop

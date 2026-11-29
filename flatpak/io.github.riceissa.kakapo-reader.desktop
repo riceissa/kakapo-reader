@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Kakapo Reader
+Comment=Read PDF and EPUB documents
+Exec=kakapo-reader %F
+Icon=io.github.riceissa.kakapo-reader
+Terminal=false
+Categories=Office;Viewer;
+MimeType=application/pdf;application/epub+zip;application/vnd.comicbook+zip;application/x-cbz;application/oxps;application/vnd.ms-xpsdocument;application/x-fictionbook+xml;application/x-mobipocket-ebook;
+StartupWMClass=io.github.riceissa.kakapo-reader

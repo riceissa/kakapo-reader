@@ -1,6 +1,8 @@
 // Single instance. #included from main.c.
 //
 // The first reader listens on a Unix socket ($XDG_RUNTIME_DIR/APP_ID.sock).
+// That works in a Flatpak too: every instance of the app sees the same
+// $XDG_RUNTIME_DIR (the host's /run/user/<uid>/.flatpak/APP_ID/xdg-run).
 // A later launch (double-clicking a file, "Open With", the app grid)
 // connects to it instead of starting a second window: it sends the files
 // to open and its Wayland activation token, then exits. The running reader
