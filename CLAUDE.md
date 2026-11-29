@@ -25,7 +25,8 @@ is built from source, linked statically) and installs it for the user;
 share the `.desktop` name, so have only one installed. The sandbox has no
 file access: files come from the file chooser portal (kept across reboots)
 or the file manager (`--file-forwarding`: a new `/run/user/<uid>/doc/<id>`
-path after each logout).
+path after each logout, which is why history.c also matches the portal's
+host path).
 
 The session lives in `$XDG_STATE_HOME/kakapo-reader/session` (default
 `~/.local/state/...`). With no session and no file argument, the reader

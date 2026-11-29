@@ -11,16 +11,28 @@
 // book=<n> is there if the user numbered the book's pages (see toolbar.c):
 // book page = PDF page + n.
 //
+// In a Flatpak, files come through the document portal as
+// /run/user/<uid>/doc/<id>/<name>, and the ones the file manager hands over
+// get a new <id> after every logout. So such a file line is followed by
+//
+//   host <the file's real path, outside the sandbox>
+//
+// (from the portal's xattr), and a file is found by that as well: reopened
+// under a new <id>, it comes back where it was, and its entry takes the new
+// path (the old one is dead).
+//
 // Updated when a document is closed (tab closed, replaced by Ctrl+O, quit)
 // and when one is opened. Tabs restored from the session use the session's
 // positions, which are newer. Keeps the HISTORY_MAX_FILES most recent.
 
+#include <sys/xattr.h>
 #include <time.h>
 
 constexpr int HISTORY_MAX_FILES = 1000;
 
 typedef struct {
     char   *path;
+    char   *host;        // the real path behind a document portal path, or nullptr
     int64_t last_opened; // unix time, milliseconds (seconds tie too easily)
     int     zoom_pct;
     int     page;
@@ -44,9 +56,31 @@ static bool history_path(char *out, size_t size) {
     return n > 0 && (size_t)n < size;
 }
 
-static HistoryEntry *history_find(const char *path) {
+// The real path of a file the document portal handed us (a Flatpak gets
+// /run/user/<uid>/doc/<id>/<name>), into `out`. False for other files.
+static bool portal_host_path(const char *path, char *out, size_t size) {
+    ssize_t n = getxattr(path, "user.document-portal.host-path", out, size - 1);
+    if (n <= 0) return false;
+    out[n] = 0;
+    return out[0] == '/';
+}
+
+static HistoryEntry *history_find_path(const char *path) {
     for (int i = 0; i < history_count; i++) {
         if (strcmp(history[i].path, path) == 0) return &history[i];
+    }
+    return nullptr;
+}
+
+// The entry for path: the same path, or else the same file behind a
+// document portal path.
+static HistoryEntry *history_find(const char *path) {
+    HistoryEntry *h = history_find_path(path);
+    if (h) return h;
+    char host[PATH_MAX];
+    if (!portal_host_path(path, host, sizeof(host))) return nullptr;
+    for (int i = 0; i < history_count; i++) {
+        if (history[i].host && strcmp(history[i].host, host) == 0) return &history[i];
     }
     return nullptr;
 }
@@ -60,8 +94,14 @@ static void history_load(void) {
     if (!f) return; // no history yet
 
     char line[PATH_MAX + 256];
+    bool last_kept = false; // a "host" line belongs to the file line before it
     while (fgets(line, sizeof(line), f)) {
         line[strcspn(line, "\r\n")] = 0;
+        if (strncmp(line, "host /", 6) == 0) {
+            if (last_kept && !history[history_count - 1].host) history[history_count - 1].host = strdup(line + 5);
+            continue;
+        }
+        last_kept = false;
         long long last;
         int zoom_pct, page, sidebar, used = 0;
         float offset, center_x;
@@ -73,7 +113,7 @@ static void history_load(void) {
         int book = 0, used2 = 0;
         bool has_book = sscanf(file, "book=%d %n", &book, &used2) == 1 && used2 > 0;
         if (has_book) file += used2;
-        if (!file[0] || history_find(file)) continue; // keep the first (most recent)
+        if (!file[0] || history_find_path(file)) continue; // keep the first (most recent)
         if (history_count == history_cap) {
             history_cap = history_cap ? history_cap * 2 : 256;
             history = realloc(history, history_cap * sizeof(*history));
@@ -83,6 +123,7 @@ static void history_load(void) {
             .offset = offset, .center_x = center_x, .sidebar_open = sidebar != 0,
             .has_book_offset = has_book, .book_offset = book,
         };
+        last_kept = true;
     }
     fclose(f);
 }
@@ -100,7 +141,10 @@ static void history_save(void) {
 
     qsort(history, history_count, sizeof(*history), compare_history);
     if (history_count > HISTORY_MAX_FILES) {
-        for (int i = HISTORY_MAX_FILES; i < history_count; i++) free(history[i].path);
+        for (int i = HISTORY_MAX_FILES; i < history_count; i++) {
+            free(history[i].path);
+            free(history[i].host);
+        }
         history_count = HISTORY_MAX_FILES;
     }
 
@@ -116,6 +160,7 @@ static void history_save(void) {
         if (h->has_book_offset) snprintf(book, sizeof(book), "book=%d ", h->book_offset);
         fprintf(f, "file %lld %d %d %.2f %.2f sidebar=%d %s%s\n", (long long)h->last_opened, h->zoom_pct, h->page,
                 h->offset, h->center_x, h->sidebar_open ? 1 : 0, book, h->path);
+        if (h->host) fprintf(f, "host %s\n", h->host);
     }
     bool ok = fflush(f) == 0;
     ok = fclose(f) == 0 && ok;
@@ -137,7 +182,13 @@ static void history_remember(const Reader *r) {
         }
         h = &history[history_count++];
         *h = (HistoryEntry){ .path = strdup(r->path) };
+    } else if (strcmp(h->path, r->path) != 0) {
+        free(h->path); // found by its real path: the portal path changed
+        h->path = strdup(r->path);
     }
+    char host[PATH_MAX];
+    free(h->host);
+    h->host = portal_host_path(r->path, host, sizeof(host)) ? strdup(host) : nullptr;
     int page = reader_current_page(r);
     struct timespec now;
     clock_gettime(CLOCK_REALTIME, &now);
