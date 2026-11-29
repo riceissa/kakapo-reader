@@ -36,6 +36,9 @@ typedef struct {
     uint32_t accent;       // folders, focus borders, active tab marker
     uint32_t selected;     // selected rows / text in boxes
     uint32_t scroll_track, scroll_thumb, scroll_hover, scroll_drag;
+    uint32_t text_selection;        // selected text on pages: light, drawn over it this
+    uint8_t  text_selection_alpha;  // opaque (0-255); dark, the background it gets (the
+                                    // text turns white; see reader_draw_selection)
     uint32_t paper, ink;   // dark theme page recoloring (unused in light)
 } Theme;
 
@@ -55,6 +58,8 @@ static const Theme THEME_LIGHT = {
     .scroll_thumb = 0xB4B4B4,
     .scroll_hover = 0x969696,
     .scroll_drag  = 0x787878,
+    .text_selection       = 0x286EFF,
+    .text_selection_alpha = 80,
 };
 
 static const Theme THEME_DARK = {
@@ -73,6 +78,8 @@ static const Theme THEME_DARK = {
     .scroll_thumb = 0x5F5F5F,
     .scroll_hover = 0x878787,
     .scroll_drag  = 0xAAAAAA,
+    .text_selection       = 0x4B64A5, // red high enough that the text reaches white
+    .text_selection_alpha = 255,      // (unused)
     .paper        = 0x1E1E1E, // mostly black, not quite
     .ink          = 0xD2D0CC, // off-white, slightly warm
 };

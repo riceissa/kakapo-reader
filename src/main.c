@@ -693,6 +693,13 @@ static bool reader_selection_on_page(Reader *r, int i, fz_point *a, fz_point *b)
     return true;
 }
 
+// Selected text is highlighted per line. In the light theme, a translucent
+// blue goes over it. In the dark theme the page runs from theme.paper (the
+// background) to theme.ink (the text), as theme_recolor_pixmap made it;
+// there the selection remaps that range so the background becomes
+// theme.text_selection and the text pure white, like selected text in
+// other dark apps. That's out = k * page + offset per channel: a multiply
+// (SDL_BLENDMODE_MOD) then an add (SDL_BLENDMODE_ADD).
 static void reader_draw_selection(Reader *r, SDL_Renderer *renderer, int i, float page_x, float page_y) {
     fz_point a, b;
     if (!reader_selection_on_page(r, i, &a, &b)) return;
@@ -700,20 +707,54 @@ static void reader_draw_selection(Reader *r, SDL_Renderer *renderer, int i, floa
     if (!stext) return;
 
     static fz_quad quads[MAX_HIGHLIGHT_QUADS];
+    static SDL_Rect rects[MAX_HIGHLIGHT_QUADS];
     int n = fz_highlight_selection(r->ctx, stext, a, b, quads, MAX_HIGHLIGHT_QUADS);
 
+    // Whole pixels, with overlaps trimmed off (lines set tightly can
+    // overlap), so no pixel is highlighted twice: the dark theme's remap
+    // would brighten it again.
     fz_rect bounds = r->page_bounds[i];
-    SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
-    SDL_SetRenderDrawColor(renderer, 40, 110, 255, 80);
+    int count = 0;
     for (int q = 0; q < n; q++) {
         fz_rect qr = fz_rect_from_quad(quads[q]);
-        SDL_FRect rect = {
-            .x = page_x + (qr.x0 - bounds.x0) * r->scale,
-            .y = page_y + (qr.y0 - bounds.y0) * r->scale,
-            .w = (qr.x1 - qr.x0) * r->scale,
-            .h = (qr.y1 - qr.y0) * r->scale,
-        };
-        SDL_RenderFillRectF(renderer, &rect);
+        int x0 = (int)SDL_roundf(page_x + (qr.x0 - bounds.x0) * r->scale);
+        int y0 = (int)SDL_roundf(page_y + (qr.y0 - bounds.y0) * r->scale);
+        int x1 = (int)SDL_roundf(page_x + (qr.x1 - bounds.x0) * r->scale);
+        int y1 = (int)SDL_roundf(page_y + (qr.y1 - bounds.y0) * r->scale);
+        for (int k = 0; k < count && y0 < y1; k++) {
+            SDL_Rect e = rects[k];
+            if (x0 >= e.x + e.w || x1 <= e.x || y0 >= e.y + e.h || y1 <= e.y) continue;
+            if (y0 >= e.y) y0 = e.y + e.h;  // top overlaps the one above: start below it
+            else           y1 = e.y;        // bottom overlaps the one below: stop above it
+        }
+        if (x1 > x0 && y1 > y0) rects[count++] = (SDL_Rect){ x0, y0, x1 - x0, y1 - y0 };
+    }
+    if (count == 0) return;
+
+    uint32_t c = theme.text_selection;
+    int sel[3] = { (c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF };
+    if (!theme.dark) {
+        SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
+        SDL_SetRenderDrawColor(renderer, sel[0], sel[1], sel[2], theme.text_selection_alpha);
+        SDL_RenderFillRects(renderer, rects, count);
+    } else {
+        // Per channel: paper -> sel and ink -> 255. k can't go over 1 (a
+        // multiply only darkens), which just leaves the text a bit short of white.
+        int paper[3] = { (theme.paper >> 16) & 0xFF, (theme.paper >> 8) & 0xFF, theme.paper & 0xFF };
+        int ink[3]   = { (theme.ink >> 16) & 0xFF,   (theme.ink >> 8) & 0xFF,   theme.ink & 0xFF };
+        float k[3];
+        int offset[3];
+        for (int ch = 0; ch < 3; ch++) {
+            k[ch] = ink[ch] > paper[ch] ? SDL_min(1.0f, (float)(255 - sel[ch]) / (float)(ink[ch] - paper[ch])) : 1.0f;
+            offset[ch] = SDL_clamp((int)SDL_roundf((float)sel[ch] - k[ch] * (float)paper[ch]), 0, 255);
+        }
+        SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_MOD);
+        SDL_SetRenderDrawColor(renderer, (Uint8)SDL_roundf(k[0] * 255.0f), (Uint8)SDL_roundf(k[1] * 255.0f),
+                               (Uint8)SDL_roundf(k[2] * 255.0f), 255);
+        SDL_RenderFillRects(renderer, rects, count);
+        SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_ADD);
+        SDL_SetRenderDrawColor(renderer, offset[0], offset[1], offset[2], 255);
+        SDL_RenderFillRects(renderer, rects, count);
     }
     SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_NONE);
 }
