@@ -185,17 +185,29 @@ static void theme_sync_title_bar(bool dark) {
 // figures keep their hue instead of flipping to the opposite color.
 static void theme_recolor_pixmap(fz_pixmap *pix) {
     if (!theme.dark || pix->n < 3) return;
+    // What each gray level becomes, per channel, worked out once rather
+    // than per pixel: a page has millions of pixels, and this runs for
+    // every page rendered (each tab switch, zoom, scroll to a new page).
     int paper[3] = { (theme.paper >> 16) & 0xFF, (theme.paper >> 8) & 0xFF, theme.paper & 0xFF };
     int ink[3]   = { (theme.ink >> 16) & 0xFF,   (theme.ink >> 8) & 0xFF,   theme.ink & 0xFF };
+    unsigned char base[3][256];
+    for (int c = 0; c < 3; c++) {
+        for (int lum = 0; lum < 256; lum++) base[c][lum] = (unsigned char)(ink[c] + (paper[c] - ink[c]) * lum / 255);
+    }
     for (int y = 0; y < pix->h; y++) {
         unsigned char *p = pix->samples + y * pix->stride;
         for (int x = 0; x < pix->w; x++, p += pix->n) {
             int r = p[0], g = p[1], b = p[2];
+            if (r == g && g == b) {
+                // Gray, like most of a page: its luminance is r itself.
+                p[0] = base[0][r];
+                p[1] = base[1][r];
+                p[2] = base[2][r];
+                continue;
+            }
             int lum = (r * 77 + g * 150 + b * 29) >> 8; // 0..255
             for (int c = 0; c < 3; c++) {
-                int base = ink[c] + (paper[c] - ink[c]) * lum / 255;
-                int chroma = p[c] - lum;
-                int v = base + chroma;
+                int v = base[c][lum] + (p[c] - lum);
                 p[c] = (unsigned char)(v < 0 ? 0 : v > 255 ? 255 : v);
             }
         }
