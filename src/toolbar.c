@@ -194,6 +194,11 @@ static bool toolbar_handle_event(Toolbar *t, Reader *r, const SDL_Event *e, int 
     bool shift = e->key.mod & SDL_KMOD_SHIFT;
     char *text = search ? r->search.query : t->number_text;
 
+    // Pressing Ctrl itself arrives with the Ctrl modifier already set: it
+    // isn't a shortcut, so keep the field (or Ctrl+V etc. would never work).
+    if (key == SDLK_LCTRL || key == SDLK_RCTRL || key == SDLK_LSHIFT || key == SDLK_RSHIFT ||
+        key == SDLK_LGUI  || key == SDLK_RGUI) return true;
+
     if (ctrl) {
         if (search && key == SDLK_V) {
             char *clip = SDL_GetClipboardText();
