@@ -13,10 +13,10 @@
 // Jumps are recorded per pane, so Alt+Left / Alt+Right, the mouse's
 // back/forward buttons and the toolbar's arrows go back and forth like a
 // browser. Recorded: links, table of contents, page box, Home/End,
-// scrollbar moves of more than half a screen, search (only the spot a
-// search started from, not every match stepped through), and opening
-// another document in the pane (Ctrl+O, Ctrl+R). Plain scrolling isn't
-// recorded.
+// scrollbar moves of more than half a screen, marks (M or the toolbar's
+// anchor: just records where we are), search (only the spot a search
+// started from, not every match stepped through), and opening another
+// document in the pane (Ctrl+O, Ctrl+R). Plain scrolling isn't recorded.
 //
 // Like vim's jumplist, one history covers all the documents the pane has
 // shown: going back past where a document was opened reopens the one
@@ -133,6 +133,12 @@ static void reader_remember(Reader *r, ViewPos v) {
 static void reader_jump(Reader *r, float y) {
     if (SDL_fabsf(y - r->scroll_y) >= 0.5f) reader_remember(r, reader_view_pos(r));
     r->scroll_y = y;
+}
+
+// Mark where we are (M, the toolbar's anchor): record it like a jump, so
+// Back comes here after reading on.
+static void reader_mark(Reader *r) {
+    reader_remember(r, reader_view_pos(r));
 }
 
 // Where Back (dir < 0) or Forward would go, or nullptr if nowhere. Entries

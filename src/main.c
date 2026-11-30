@@ -20,6 +20,8 @@
 //   Alt+Left / Alt+Right      back / forward through jumps, also to the document this pane
 //                             showed before Ctrl+O / Ctrl+R (like vim's jumplist; also
 //                             the mouse's back/forward buttons and the toolbar arrows)
+//   M, toolbar anchor         mark this spot: record it in the back/forward history, so
+//                             Alt+Left comes back here after reading on
 //   Ctrl+C                    copy selected text, lines joined into paragraphs (see copy_text.c)
 //   Ctrl+Shift+C              copy selected text line for line, as on the page
 //   Left/Right                previous/next page (snaps to the top of it)
@@ -117,7 +119,7 @@ constexpr float WHEEL_STEP_PX  = 80.0f;  // one mouse wheel notch, in logical pi
                                          // (scaled up on HiDPI so it feels the same)
 constexpr int   PAGE_CACHE_SLOTS = 8;   // rendered pages kept as textures
 constexpr int   TOOLTIP_DELAY_MS = 500; // how long the mouse rests on something before its tooltip shows
-constexpr int   NOTICE_MS = 1500;       // how long a notice (e.g. the new document theme) stays up
+constexpr int   NOTICE_MS = 2500;       // how long a notice (e.g. the new document theme) stays up
 
 // Screen pixels per point at 100% zoom (on a normal-density display):
 // a point is 1/72 inch and desktop "logical" pixels are 1/96 inch.
@@ -1810,6 +1812,7 @@ int main(int argc, char **argv) {
                                                   : reader->has_book_offset ? "Book page (Enter on an empty box forgets the numbering)"
                                                   : "Book page: type the page number printed on this page" };
                 }
+                tips[n++] = (Tip){ tl.mark, "Mark this spot for Back (M)" };
                 if (toolbar.focus != TOOLBAR_FIELD_PAGE) tips[n++] = (Tip){ tl.page_box, reader->is_pdf ? "PDF page" : "Page" };
                 tips[n++] = (Tip){ tl.zoom_out, "Zoom out (-, Ctrl+-)" };
                 if (toolbar.focus != TOOLBAR_FIELD_ZOOM) tips[n++] = (Tip){ tl.zoom_box, "Zoom (Ctrl+0 for 100%)" };
@@ -1834,6 +1837,7 @@ int main(int argc, char **argv) {
                       : point_in_frect(abs_mx, abs_my, tl.back)    && reader_history_peek(reader, -1) ? TOOLBAR_BUTTON_BACK
                       : point_in_frect(abs_mx, abs_my, tl.forward) && reader_history_peek(reader, +1) ? TOOLBAR_BUTTON_FORWARD
                       : !reader->doc                                   ? TOOLBAR_BUTTON_NONE
+                      : point_in_frect(abs_mx, abs_my, tl.mark)        ? TOOLBAR_BUTTON_MARK
                       : point_in_frect(abs_mx, abs_my, tl.search_prev) ? TOOLBAR_BUTTON_PREV
                       : point_in_frect(abs_mx, abs_my, tl.search_next) ? TOOLBAR_BUTTON_NEXT
                       : point_in_frect(abs_mx, abs_my, tl.zoom_out)    ? TOOLBAR_BUTTON_ZOOM_OUT
@@ -2143,6 +2147,12 @@ int main(int argc, char **argv) {
                     if (!reader->doc) break;
                     if (point_in_frect(bx, by, tl.back))    { reader_history_go(reader, -1); break; }
                     if (point_in_frect(bx, by, tl.forward)) { reader_history_go(reader, +1); break; }
+                    if (point_in_frect(bx, by, tl.mark))    {
+                        reader_mark(reader);
+                        snprintf(notice_text, sizeof(notice_text), "Marked: Back (Alt+Left) returns here");
+                        notice_until = SDL_GetTicks() + NOTICE_MS;
+                        break;
+                    }
                     if (on_prev || on_next) {
                         search_move(reader, on_prev ? -1 : 1);
                         toolbar.replace_on_type = false;
@@ -2405,6 +2415,12 @@ int main(int argc, char **argv) {
                 case SDLK_PAGEUP:                    reader->scroll_y -= screen; break;
                 case SDLK_RIGHT: if (reader->doc) reader_goto_page(reader, reader_current_page(reader) + 1); break;
                 case SDLK_LEFT:  if (reader->doc) reader_goto_page(reader, reader_current_page(reader) - 1); break;
+                case SDLK_M:
+                    if (!reader->doc) break;
+                    reader_mark(reader);
+                    snprintf(notice_text, sizeof(notice_text), "Marked: Back (Alt+Left) returns here");
+                    notice_until = SDL_GetTicks() + NOTICE_MS;
+                    break;
                 case SDLK_HOME: reader_jump(reader, 0.0f); break;
                 case SDLK_END:  reader_jump(reader, SDL_max(0.0f, reader->doc_h - (float)view_h / reader->scale)); break;
                 }

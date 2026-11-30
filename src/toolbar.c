@@ -2,7 +2,9 @@
 //
 // Far left: sidebar button (toggles the table of contents, like F12), then
 // back / forward arrows (like Alt+Left / Alt+Right; see links.c), dim when
-// there's nowhere to go.
+// there's nowhere to go. Then the mark button, an anchor (like M): it
+// records where we are in that back/forward history, so after reading on,
+// Back returns here.
 //
 // Left: page number box ("[ 12 ] / 207"). Click it, type a page number,
 // Enter to jump there.
@@ -41,6 +43,7 @@ enum toolbar_button : int {
     TOOLBAR_BUTTON_NONE,
     TOOLBAR_BUTTON_BACK,
     TOOLBAR_BUTTON_FORWARD,
+    TOOLBAR_BUTTON_MARK,
     TOOLBAR_BUTTON_PREV, // previous match
     TOOLBAR_BUTTON_NEXT, // next match
     TOOLBAR_BUTTON_ZOOM_OUT,
@@ -71,7 +74,7 @@ typedef struct {
 
 typedef struct {
     SDL_FRect sidebar_button;
-    SDL_FRect back, forward;
+    SDL_FRect back, forward, mark;
     SDL_FRect book_box; // zero size when there's none
     SDL_FRect page_box;
     SDL_FRect zoom_out, zoom_box, zoom_in;
@@ -100,7 +103,8 @@ static ToolbarLayout toolbar_layout(int out_w, float y, float pr, int page_count
     float x = l.sidebar_button.x + l.sidebar_button.w + SDL_roundf(6.0f * pr);
     l.back    = (SDL_FRect){ x, y + inset, h, h };
     l.forward = (SDL_FRect){ x + h + SDL_roundf(2.0f * pr), y + inset, h, h };
-    x = l.forward.x + l.forward.w + SDL_roundf(10.0f * pr);
+    l.mark    = (SDL_FRect){ l.forward.x + h + SDL_roundf(2.0f * pr), y + inset, h, h };
+    x = l.mark.x + l.mark.w + SDL_roundf(10.0f * pr);
     if (book_box) {
         l.book_box = (SDL_FRect){ x, y + inset, SDL_roundf(56.0f * pr), h };
         x += l.book_box.w + SDL_roundf(6.0f * pr);
@@ -441,6 +445,7 @@ static void toolbar_render(Toolbar *t, SDL_Renderer *renderer, int w, int h, flo
             case TOOLBAR_BUTTON_NONE: break;
             case TOOLBAR_BUTTON_BACK:     b = l.back; break;
             case TOOLBAR_BUTTON_FORWARD:  b = l.forward; break;
+            case TOOLBAR_BUTTON_MARK:     b = l.mark; break;
             case TOOLBAR_BUTTON_PREV:     b = l.search_prev; break;
             case TOOLBAR_BUTTON_NEXT:     b = l.search_next; break;
             case TOOLBAR_BUTTON_ZOOM_OUT: b = l.zoom_out; break;
@@ -462,6 +467,34 @@ static void toolbar_render(Toolbar *t, SDL_Renderer *renderer, int w, int h, flo
                 float tip = k == 0 ? cx - arm : cx + arm, dir = k == 0 ? 1.0f : -1.0f; // dir: from the tip inward
                 ui_stroke(dev, (fz_point[]){ { cx - arm, cy }, { cx + arm, cy } }, 2, stroke, color);
                 ui_stroke(dev, (fz_point[]){ { tip + dir * head, cy - head }, { tip, cy }, { tip + dir * head, cy + head } }, 3, stroke, color);
+            }
+        }
+        {
+            // Mark: an anchor (ring, stock, shank, and the arms curving up
+            // to barbed flukes), dim without a document.
+            SDL_FRect b = l.mark;
+            uint32_t color = has_doc ? theme.text : theme.dim;
+            float stroke = 1.5f * pr, u = pr; // u: one logical pixel
+            float cx = b.x + b.w / 2.0f, cy = b.y + b.h / 2.0f;
+            fz_point ring[13];
+            for (int i = 0; i < 13; i++) {
+                float a = (float)i * 2.0f * SDL_PI_F / 12.0f;
+                ring[i] = (fz_point){ cx + 1.8f * u * SDL_cosf(a), cy - 5.5f * u + 1.8f * u * SDL_sinf(a) };
+            }
+            ui_stroke(dev, ring, 13, stroke, color);
+            ui_stroke(dev, (fz_point[]){ { cx - 3.5f * u, cy - 1.5f * u }, { cx + 3.5f * u, cy - 1.5f * u } }, 2, stroke, color);
+            ui_stroke(dev, (fz_point[]){ { cx, cy - 3.7f * u }, { cx, cy + 6.5f * u } }, 2, stroke, color);
+            float arm = 5.5f * u, acy = cy + 1.0f * u;
+            fz_point arc[13];
+            for (int i = 0; i < 13; i++) {
+                float a = (float)i * SDL_PI_F / 12.0f;
+                arc[i] = (fz_point){ cx + arm * SDL_cosf(a), acy + arm * SDL_sinf(a) };
+            }
+            ui_stroke(dev, arc, 13, stroke, color);
+            for (int k = -1; k <= 1; k += 2) {
+                float fx = cx + (float)k * arm;
+                ui_stroke(dev, (fz_point[]){ { fx - 1.8f * u, acy + 1.8f * u }, { fx, acy - 0.3f * u }, { fx + 1.8f * u, acy + 1.8f * u } },
+                          3, stroke, color);
             }
         }
         {
