@@ -29,14 +29,20 @@ typedef struct {
     bool    active;
     Reader *r;
 
+    // Everything here lives while the overlay is open; props_end releases
+    // the arenas.
+    Arena strings; // field values, font names and infos
+
     const char *field_key[PROPS_MAX_FIELDS];
     char       *field_value[PROPS_MAX_FIELDS];
     int         field_count;
 
+    Arena      font_arena; // holds fonts
     PropsFont *fonts;
-    int        font_count, font_cap;
+    int        font_count;
+    Arena      seen_arena; // holds seen
     int       *seen; // PDF objects (fonts, forms) already looked at
-    int        seen_count, seen_cap;
+    int        seen_count;
     int        scanned; // pages scanned for fonts so far
 
     float scroll; // first visible line (whole lines)
@@ -49,7 +55,7 @@ typedef struct {
 static void props_add_field(Properties *p, const char *key, const char *value) {
     if (!value || !value[0] || p->field_count == PROPS_MAX_FIELDS) return;
     p->field_key[p->field_count] = key;
-    p->field_value[p->field_count] = strdup(value);
+    p->field_value[p->field_count] = arena_strdup(&p->strings, value);
     p->field_count++;
 }
 
@@ -74,11 +80,9 @@ static void props_add_font(Properties *p, const char *name, const char *info) {
     for (int i = 0; i < p->font_count; i++) {
         if (strcmp(p->fonts[i].name, name) == 0 && strcmp(p->fonts[i].info, info) == 0) return;
     }
-    if (p->font_count == p->font_cap) {
-        p->font_cap = p->font_cap ? p->font_cap * 2 : 32;
-        p->fonts = realloc(p->fonts, p->font_cap * sizeof(*p->fonts));
-    }
-    p->fonts[p->font_count++] = (PropsFont){ strdup(name), strdup(info) };
+    PropsFont *f = arena_append(&p->font_arena, sizeof(*f));
+    p->font_count++;
+    *f = (PropsFont){ arena_strdup(&p->strings, name), arena_strdup(&p->strings, info) };
     p->dirty = true;
 }
 
@@ -87,11 +91,9 @@ static void props_add_font(Properties *p, const char *name, const char *info) {
 static bool props_seen(Properties *p, int num) {
     if (num <= 0) return false;
     for (int i = 0; i < p->seen_count; i++) if (p->seen[i] == num) return true;
-    if (p->seen_count == p->seen_cap) {
-        p->seen_cap = p->seen_cap ? p->seen_cap * 2 : 64;
-        p->seen = realloc(p->seen, p->seen_cap * sizeof(*p->seen));
-    }
-    p->seen[p->seen_count++] = num;
+    int *slot = arena_append(&p->seen_arena, sizeof(*slot));
+    *slot = num;
+    p->seen_count++;
     return false;
 }
 
@@ -226,13 +228,9 @@ static void props_step(Properties *p) {
 }
 
 static void props_end(Properties *p) {
-    for (int i = 0; i < p->field_count; i++) free(p->field_value[i]);
-    for (int i = 0; i < p->font_count; i++) {
-        free(p->fonts[i].name);
-        free(p->fonts[i].info);
-    }
-    free(p->fonts);
-    free(p->seen);
+    arena_release(&p->strings);
+    arena_release(&p->font_arena);
+    arena_release(&p->seen_arena);
     SDL_Texture *texture = p->texture;
     int tex_w = p->tex_w, tex_h = p->tex_h;
     *p = (Properties){ .texture = texture, .tex_w = tex_w, .tex_h = tex_h };
@@ -244,6 +242,8 @@ static void props_begin(Properties *p, Reader *r) {
     p->active = true;
     p->dirty = true;
     p->r = r;
+    p->fonts = arena_append(&p->font_arena, 0); // both grow as they're appended to
+    p->seen  = arena_append(&p->seen_arena, 0);
     fz_context *ctx = r->ctx;
 
     const char *slash = strrchr(r->path, '/');

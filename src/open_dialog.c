@@ -50,11 +50,14 @@ typedef struct {
     // Listing of the folder part of the input, re-read only when it changes.
     char      listed_dir[PATH_MAX];
     bool      listed_ok;
+    Arena     entry_arena; // holds entries, emptied for each listing
     DirEntry *entries;
-    int       entry_count, entry_cap;
+    int       entry_count;
 
-    // Indices into entries that match the filter, and which one is selected.
-    int *matches;
+    // Indices into entries (or recent) that match the filter, and which
+    // one is selected. Remade on every change to the input.
+    Arena match_arena; // holds matches
+    int  *matches;
     int  match_count;
     int  selected;
     int  list_scroll; // first visible match
@@ -65,6 +68,7 @@ typedef struct {
 
     // Recent mode: a list of paths (copies) instead of a folder listing.
     bool   recent_mode;
+    Arena  recent_arena; // holds recent and the paths, emptied when it's remade
     char **recent;
     int    recent_count;
     char   doc_path[PATH_MAX]; // the document the dialog was opened from, for switching modes
@@ -96,6 +100,8 @@ static int compare_entries(const void *a, const void *b) {
 // Read `dir` into d->entries: sub-folders and documents mupdf recognizes.
 static void open_dialog_list_dir(OpenDialog *d, const char *dir) {
     snprintf(d->listed_dir, sizeof(d->listed_dir), "%s", dir);
+    arena_reset(&d->entry_arena);
+    d->entries = arena_append(&d->entry_arena, 0); // grows as entries are appended
     d->entry_count = 0;
     d->listed_ok = false;
 
@@ -113,12 +119,8 @@ static void open_dialog_list_dir(OpenDialog *d, const char *dir) {
         bool is_dir = path_is_dir(full); // follows symlinks, unlike d_type
         if (!is_dir && !fz_recognize_document(ui.ctx, de->d_name)) continue;
 
-        if (d->entry_count == d->entry_cap) {
-            d->entry_cap = d->entry_cap ? d->entry_cap * 2 : 256;
-            d->entries = realloc(d->entries, d->entry_cap * sizeof(*d->entries));
-            d->matches = realloc(d->matches, d->entry_cap * sizeof(*d->matches));
-        }
-        DirEntry *e = &d->entries[d->entry_count++];
+        DirEntry *e = arena_append(&d->entry_arena, sizeof(*e));
+        d->entry_count++;
         snprintf(e->name, sizeof(e->name), "%s", de->d_name);
         e->is_dir = is_dir;
     }
@@ -133,8 +135,10 @@ static void open_dialog_refresh(OpenDialog *d) {
     d->list_scroll = 0;
     d->match_count = 0;
     d->error[0] = 0;
+    arena_reset(&d->match_arena);
 
     if (d->recent_mode) {
+        d->matches = arena_push(&d->match_arena, d->recent_count * sizeof(*d->matches));
         for (int i = 0; i < d->recent_count; i++) {
             if (contains_ignoring_case(d->recent[i], d->input)) d->matches[d->match_count++] = i;
         }
@@ -161,6 +165,7 @@ static void open_dialog_refresh(OpenDialog *d) {
     dir[dir_len] = 0;
     if (!d->listed_ok || strcmp(dir, d->listed_dir) != 0) open_dialog_list_dir(d, dir);
 
+    d->matches = arena_push(&d->match_arena, d->entry_count * sizeof(*d->matches));
     const char *query = d->input + dir_len;
     bool show_hidden = query[0] == '.';
     for (int i = 0; i < d->entry_count; i++) {
@@ -212,15 +217,10 @@ static void open_dialog_begin(OpenDialog *d, const char *current_doc_path) {
 static void open_dialog_begin_recent(OpenDialog *d, const char *current_doc_path, const char **paths, int count) {
     ui_init();
     if (current_doc_path != d->doc_path) snprintf(d->doc_path, sizeof(d->doc_path), "%s", current_doc_path);
-    for (int i = 0; i < d->recent_count; i++) free(d->recent[i]);
-    d->recent = realloc(d->recent, SDL_max(1, count) * sizeof(*d->recent));
-    for (int i = 0; i < count; i++) d->recent[i] = strdup(paths[i]);
+    arena_reset(&d->recent_arena);
+    d->recent = arena_push(&d->recent_arena, count * sizeof(*d->recent));
+    for (int i = 0; i < count; i++) d->recent[i] = arena_strdup(&d->recent_arena, paths[i]);
     d->recent_count = count;
-    if (count > d->entry_cap) {
-        d->entry_cap = count;
-        d->entries = realloc(d->entries, d->entry_cap * sizeof(*d->entries));
-        d->matches = realloc(d->matches, d->entry_cap * sizeof(*d->matches));
-    }
     d->recent_mode = true;
     open_dialog_set_input(d, "");
     d->active = true;
