@@ -139,7 +139,9 @@ typedef struct {
 } PageTexture;
 
 // Text search results for one document (see search.c). Hits are in page
-// order; each is one or more quads (a match can wrap across lines).
+// order; each is one or more quads (a match can wrap across lines). Each
+// array fills an arena of its own, so it grows in place as the scan finds
+// more, and a new search resets them.
 typedef struct {
     int   page;
     int   first_quad, quad_count; // into Search.quads
@@ -151,10 +153,12 @@ typedef struct {
     bool visible;      // highlights shown (Esc in the search box hides them)
     int  scanned;      // pages searched so far; the scan runs a few pages per frame
 
+    Arena      hit_arena;  // holds hits
     SearchHit *hits;
-    int        hit_count, hit_cap;
+    int        hit_count;
+    Arena      quad_arena; // holds quads
     fz_quad   *quads;
-    int        quad_count, quad_cap;
+    int        quad_count;
 
     int   current;     // index into hits, or -1
     int   pending;     // waiting for the scan: +1 next, -1 previous, 2 first at/after pending_y
@@ -950,8 +954,8 @@ static void reader_close(Reader *r) {
     if (r->ctx && r->links) {
         for (int i = 0; i < r->page_count; i++) fz_drop_link(r->ctx, r->links[i]);
     }
-    free(r->search.hits);
-    free(r->search.quads);
+    arena_release(&r->search.hit_arena);
+    arena_release(&r->search.quad_arena);
     arena_release(&r->arena);
     *r = (Reader){};
 }

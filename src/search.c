@@ -19,6 +19,8 @@ static bool search_scanning(const Reader *r) {
 }
 
 static void search_reset(Search *s) {
+    arena_reset(&s->hit_arena);
+    arena_reset(&s->quad_arena);
     s->hit_count = 0;
     s->quad_count = 0;
     s->scanned = 0;
@@ -50,22 +52,18 @@ static int search_collect_hit(fz_context *ctx, void *opaque, int num_quads, fz_q
     Search *s = &c->r->search;
     if (num_quads <= 0) return 0;
 
-    if (s->quad_count + num_quads > s->quad_cap) {
-        s->quad_cap = SDL_max(s->quad_cap * 2, s->quad_count + num_quads + 256);
-        s->quads = realloc(s->quads, s->quad_cap * sizeof(*s->quads));
-    }
-    if (s->hit_count == s->hit_cap) {
-        s->hit_cap = s->hit_cap ? s->hit_cap * 2 : 256;
-        s->hits = realloc(s->hits, s->hit_cap * sizeof(*s->hits));
-    }
-
+    fz_quad *dst = arena_append(&s->quad_arena, num_quads * sizeof(*dst));
+    s->quads = (fz_quad *)s->quad_arena.base;
     float top = quads[0].ul.y;
     for (int q = 0; q < num_quads; q++) {
-        s->quads[s->quad_count + q] = quads[q];
+        dst[q] = quads[q];
         top = SDL_min(top, fz_rect_from_quad(quads[q]).y0);
     }
     fz_rect bounds = c->r->page_bounds[c->page];
-    s->hits[s->hit_count++] = (SearchHit){
+    SearchHit *hit = arena_append(&s->hit_arena, sizeof(*hit));
+    s->hits = (SearchHit *)s->hit_arena.base;
+    s->hit_count++;
+    *hit = (SearchHit){
         .page       = c->page,
         .first_quad = s->quad_count,
         .quad_count = num_quads,

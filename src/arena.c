@@ -19,9 +19,9 @@ typedef struct {
     size_t committed;
 } Arena;
 
-// `size` zeroed bytes. Out of memory is fatal, as a failed malloc would be
-// sooner or later anyway.
-static void *arena_push(Arena *a, size_t size) {
+// `size` zeroed bytes at offset `start`. Out of memory is fatal, as a
+// failed malloc would be sooner or later anyway.
+static void *arena_push_at(Arena *a, size_t start, size_t size) {
     if (!a->base) {
         void *p = mmap(nullptr, ARENA_RESERVE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         if (p == MAP_FAILED) {
@@ -30,7 +30,6 @@ static void *arena_push(Arena *a, size_t size) {
         }
         a->base = p;
     }
-    size_t start = (a->used + ARENA_ALIGN - 1) & ~(ARENA_ALIGN - 1);
     if (size > ARENA_RESERVE - start) {
         fprintf(stderr, "fatal: arena full\n");
         abort();
@@ -45,13 +44,30 @@ static void *arena_push(Arena *a, size_t size) {
         a->committed = commit;
     }
     a->used = end;
-    memset(a->base + start, 0, size); // new pages are zero already; this keeps it true if memory is ever reused
+    memset(a->base + start, 0, size); // reused after arena_reset, so not zero already
     return a->base + start;
+}
+
+// `size` zeroed bytes, aligned for any type.
+static void *arena_push(Arena *a, size_t size) {
+    return arena_push_at(a, (a->used + ARENA_ALIGN - 1) & ~(ARENA_ALIGN - 1), size);
+}
+
+// For an arena that holds one array and nothing else: `size` more zeroed
+// bytes right after the last ones, with no alignment padding, so the array
+// stays in one piece at a->base and never moves as it grows.
+static void *arena_append(Arena *a, size_t size) {
+    return arena_push_at(a, a->used, size);
 }
 
 static char *arena_strdup(Arena *a, const char *s) {
     size_t n = strlen(s) + 1;
     return memcpy(arena_push(a, n), s, n);
+}
+
+// Empty the arena to fill it again. Its memory stays committed for reuse.
+static void arena_reset(Arena *a) {
+    a->used = 0;
 }
 
 // Give back everything; the arena is empty (and zeroed) again after.
