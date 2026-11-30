@@ -5,7 +5,7 @@
 // size, so resizing the window never rescales the page.
 //
 // Keys:
-//   Up/Down                   scroll a little
+//   Up/Down, J/K              scroll a little
 //   Mouse wheel               scroll the pane under the mouse (WHEEL_STEP_PX per notch)
 //   Shift+wheel               scroll sideways (when zoomed in)
 //   + / Ctrl++                zoom in (= / Ctrl+= too)
@@ -26,8 +26,8 @@
 //   Ctrl+Shift+C              copy selected text line for line, as on the page
 //   Right click               menu: copy or search for the selection, open or copy a link,
 //                             back / forward, mark, close this pane or the others (see menu.c)
-//   Left/Right                previous/next page (snaps to the top of it)
-//   PageUp/PageDown, Space    scroll by a screenful
+//   Left/Right, H/L           previous/next page (snaps to the top of it)
+//   PageDown/PageUp           scroll by a screenful (also Space / Shift+Space)
 //   Home/End                  start/end of document
 //   Ctrl+O                    open another file in this tab (see open_dialog.c; in a
 //                             Flatpak, the system file picker: see file_picker.c)
@@ -49,9 +49,9 @@
 //   Click page box            type a page number in the toolbar, Enter to go
 //   Click book page box       (PDFs) the same with the book's own page numbers;
 //                             first tell it which book page this is (see toolbar.c)
-//   Ctrl+F, click search box  search (as you type); Enter/Shift+Enter next/previous
+//   Ctrl+F, /, search box     search (as you type); Enter/Shift+Enter next/previous
 //   Ctrl+G / Ctrl+Shift+G     next/previous search match (also F3 / Shift+F3, and
-//                             the arrow buttons right of the search box)
+//                             N / Shift+N, and the arrow buttons right of the search box)
 //   F12, toolbar button       toggle the table of contents sidebar (per pane)
 //   I                         switch the document theme between light and dark (the
 //                             toolbar menu also has Auto, and the interface theme; see theme.c)
@@ -2526,6 +2526,14 @@ int main(int argc, char **argv) {
                     if (reader->doc && key == SDLK_RIGHT) reader_history_go(reader, +1);
                     break;
                 }
+                // / searches, as in vim and Firefox. By the typed character
+                // (e.key.key has Shift applied), so it works where / needs
+                // Shift (Shift+7 on German keyboards).
+                if (e.key.key == SDLK_SLASH && reader->doc) {
+                    toolbar_begin_search_edit(&toolbar, reader);
+                    toolbar.skip_text = "/"; // the text event this key is about to send
+                    break;
+                }
                 switch (key) {
                 case SDLK_F3: search_move(reader, (e.key.mod & SDL_KMOD_SHIFT) ? -1 : 1); break;
                 case SDLK_F12: reader->sidebar_open = !reader->sidebar_open; break;
@@ -2545,12 +2553,16 @@ int main(int argc, char **argv) {
                 case SDLK_MINUS: case SDLK_KP_MINUS:
                     if (reader->doc) reader_set_zoom(reader, zoom_step(reader->zoom, -1), view_h);
                     break;
-                case SDLK_DOWN: reader->scroll_y += step; break;
-                case SDLK_UP:   reader->scroll_y -= step; break;
-                case SDLK_PAGEDOWN: case SDLK_SPACE: reader->scroll_y += screen; break;
-                case SDLK_PAGEUP:                    reader->scroll_y -= screen; break;
-                case SDLK_RIGHT: if (reader->doc) reader_goto_page(reader, reader_current_page(reader) + 1); break;
-                case SDLK_LEFT:  if (reader->doc) reader_goto_page(reader, reader_current_page(reader) - 1); break;
+                // J/K and H/L are vim's Down/Up and Left/Right; N / Shift+N
+                // are next / previous match.
+                case SDLK_DOWN: case SDLK_J: reader->scroll_y += step; break;
+                case SDLK_UP:   case SDLK_K: reader->scroll_y -= step; break;
+                case SDLK_N: search_move(reader, (e.key.mod & SDL_KMOD_SHIFT) ? -1 : 1); break;
+                case SDLK_PAGEDOWN: reader->scroll_y += screen; break;
+                case SDLK_PAGEUP:   reader->scroll_y -= screen; break;
+                case SDLK_SPACE: reader->scroll_y += (e.key.mod & SDL_KMOD_SHIFT) ? -screen : screen; break;
+                case SDLK_RIGHT: case SDLK_L: if (reader->doc) reader_goto_page(reader, reader_current_page(reader) + 1); break;
+                case SDLK_LEFT:  case SDLK_H: if (reader->doc) reader_goto_page(reader, reader_current_page(reader) - 1); break;
                 case SDLK_M:
                     if (!reader->doc) break;
                     reader_mark(reader);

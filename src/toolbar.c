@@ -22,11 +22,11 @@
 // The buttons step through ZOOM_LEVELS like Ctrl+- / Ctrl++; click the box,
 // type a percentage (ZOOM_MIN to ZOOM_MAX) and press Enter to zoom to it.
 //
-// Right: search box. Click it or press Ctrl+F and type; matches are found
-// as you type. Enter / Shift+Enter in the box, or Ctrl+G / Ctrl+Shift+G
-// and F3 / Shift+F3 anywhere, or the up / down buttons right of the box,
-// go to the previous / next match. Esc leaves the box and hides the
-// highlights.
+// Right: search box. Click it or press Ctrl+F or / and type; matches are
+// found as you type. Enter / Shift+Enter in the box, Ctrl+G / Ctrl+Shift+G
+// and F3 / Shift+F3 anywhere, N / Shift+N outside the box, or the up /
+// down buttons right of the box go to the next / previous match. Esc
+// leaves the box and hides the highlights.
 //
 // Far right: the menu button (see menu.c).
 //
@@ -66,6 +66,8 @@ typedef struct {
                           // search text lives in the active Reader's Search
     enum toolbar_button hover; // set by main from the mouse position
     bool menu_open;            // the menu button shows pressed
+    const char *skip_text;     // the box was opened by typing this (/): drop its text
+                               // event, which arrives after the key that opened it
 
     SDL_Texture *texture;
     int tex_w, tex_h;
@@ -181,7 +183,10 @@ static bool toolbar_handle_event(Toolbar *t, Reader *r, const SDL_Event *e, int 
     if (!r->doc) { toolbar_end_edit(t); return false; }
     bool search = t->focus == TOOLBAR_FIELD_SEARCH;
 
+    const char *skip = t->skip_text;
+    t->skip_text = nullptr;
     if (e->type == SDL_EVENT_TEXT_INPUT) {
+        if (skip && strcmp(e->text.text, skip) == 0) return true;
         if (search) {
             toolbar_search_insert(t, r, e->text.text);
         } else {
