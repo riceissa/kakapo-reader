@@ -7,11 +7,19 @@
 // with xdg-open. Other schemes (file:, javascript:, ...) are ignored so a
 // document can't make us launch arbitrary things.
 //
-// Jumps are recorded per tab, so Alt+Left / Alt+Right and the mouse's
-// back/forward buttons go back and forth like a browser. Recorded: links,
-// table of contents, page box, Home/End, scrollbar moves of more than half
-// a screen, and search (only the spot a search started from, not every
-// match stepped through). Plain scrolling isn't recorded.
+// Jumps are recorded per pane, so Alt+Left / Alt+Right, the mouse's
+// back/forward buttons and the toolbar's arrows go back and forth like a
+// browser. Recorded: links, table of contents, page box, Home/End,
+// scrollbar moves of more than half a screen, search (only the spot a
+// search started from, not every match stepped through), and opening
+// another document in the pane (Ctrl+O, Ctrl+R). Plain scrolling isn't
+// recorded.
+//
+// Like vim's jumplist, one history covers all the documents the pane has
+// shown: going back past where a document was opened reopens the one
+// before it, at the spot it was left. Documents aren't kept open while
+// they're only in the history. One that can no longer be opened (moved,
+// deleted) is dropped from it. The history isn't saved in the session.
 
 #include <spawn.h>
 #include <sys/wait.h>
@@ -101,11 +109,11 @@ static void history_push(ViewPos *stack, int *count, ViewPos v) {
 }
 
 static ViewPos reader_view_pos(const Reader *r) {
-    return (ViewPos){ r->scroll_y, r->center_x };
+    return (ViewPos){ intern_path(r->path), r->scroll_y, r->center_x };
 }
 
 static bool view_pos_equal(ViewPos a, ViewPos b) {
-    return SDL_fabsf(a.scroll_y - b.scroll_y) < 0.5f && SDL_fabsf(a.center_x - b.center_x) < 0.5f;
+    return a.path == b.path && SDL_fabsf(a.scroll_y - b.scroll_y) < 0.5f && SDL_fabsf(a.center_x - b.center_x) < 0.5f;
 }
 
 // Record v (normally where we are now, before moving) for Back. A new
@@ -124,19 +132,44 @@ static void reader_jump(Reader *r, float y) {
     r->scroll_y = y;
 }
 
+// Where Back (dir < 0) or Forward would go, or nullptr if nowhere. Entries
+// that are where we already are (e.g. Home pressed at the top) don't count.
+static const ViewPos *reader_history_peek(const Reader *r, int dir) {
+    const ViewPos *from = dir < 0 ? r->back : r->forward;
+    int count = dir < 0 ? r->back_count : r->forward_count;
+    ViewPos here = reader_view_pos(r);
+    for (int i = count - 1; i >= 0; i--) {
+        if (!view_pos_equal(from[i], here)) return &from[i];
+    }
+    return nullptr;
+}
+
+// Go back (dir < 0) or forward. An entry in another document opens that
+// document here; if it can't be opened, the entry is dropped and the next
+// one tried.
 static void reader_history_go(Reader *r, int dir) {
     ViewPos *from = dir < 0 ? r->back : r->forward;
     int *from_count = dir < 0 ? &r->back_count : &r->forward_count;
     ViewPos *to = dir < 0 ? r->forward : r->back;
     int *to_count = dir < 0 ? &r->forward_count : &r->back_count;
-    // Skip entries that are where we already are (e.g. Home pressed at the top).
     ViewPos here = reader_view_pos(r);
-    while (*from_count > 0 && view_pos_equal(from[*from_count - 1], here)) (*from_count)--;
-    if (*from_count == 0) return;
-    history_push(to, to_count, here);
-    ViewPos v = from[--(*from_count)];
-    r->scroll_y = v.scroll_y;
-    r->center_x = v.center_x;
+    while (*from_count > 0) {
+        ViewPos v = from[--(*from_count)];
+        if (view_pos_equal(v, here)) continue;
+        if (v.path != here.path) {
+            // (The history is carried over to the new document, so from
+            // and to still point at it.)
+            char err[600];
+            if (!reader_switch_document(r, v.path, err, sizeof(err))) {
+                fprintf(stderr, "warning: dropped '%s' from back/forward: %s\n", v.path, err);
+                continue;
+            }
+        }
+        history_push(to, to_count, here);
+        r->scroll_y = v.scroll_y;
+        r->center_x = v.center_x;
+        return;
+    }
 }
 
 // Follow a link: jump, or open it outside.

@@ -1,6 +1,8 @@
 // Toolbar under the tab bar. #included from main.c (after search.c).
 //
-// Far left: sidebar button (toggles the table of contents, like F12).
+// Far left: sidebar button (toggles the table of contents, like F12), then
+// back / forward arrows (like Alt+Left / Alt+Right; see links.c), dim when
+// there's nowhere to go.
 //
 // Left: page number box ("[ 12 ] / 207"). Click it, type a page number,
 // Enter to jump there.
@@ -37,6 +39,8 @@ constexpr float TOOLBAR_SEARCH_W_PX = 240.0f; // logical pixels
 // Toolbar buttons that light up under the mouse.
 enum toolbar_button : int {
     TOOLBAR_BUTTON_NONE,
+    TOOLBAR_BUTTON_BACK,
+    TOOLBAR_BUTTON_FORWARD,
     TOOLBAR_BUTTON_PREV, // previous match
     TOOLBAR_BUTTON_NEXT, // next match
     TOOLBAR_BUTTON_ZOOM_OUT,
@@ -67,6 +71,7 @@ typedef struct {
 
 typedef struct {
     SDL_FRect sidebar_button;
+    SDL_FRect back, forward;
     SDL_FRect book_box; // zero size when there's none
     SDL_FRect page_box;
     SDL_FRect zoom_out, zoom_box, zoom_in;
@@ -92,7 +97,10 @@ static ToolbarLayout toolbar_layout(int out_w, float y, float pr, int page_count
     float h     = SDL_roundf(TOOLBAR_H_PX * pr) - 2.0f * inset;
     ToolbarLayout l = {};
     l.sidebar_button = (SDL_FRect){ pad, y + inset, h + SDL_roundf(4.0f * pr), h };
-    float x = l.sidebar_button.x + l.sidebar_button.w + SDL_roundf(10.0f * pr);
+    float x = l.sidebar_button.x + l.sidebar_button.w + SDL_roundf(6.0f * pr);
+    l.back    = (SDL_FRect){ x, y + inset, h, h };
+    l.forward = (SDL_FRect){ x + h + SDL_roundf(2.0f * pr), y + inset, h, h };
+    x = l.forward.x + l.forward.w + SDL_roundf(10.0f * pr);
     if (book_box) {
         l.book_box = (SDL_FRect){ x, y + inset, SDL_roundf(56.0f * pr), h };
         x += l.book_box.w + SDL_roundf(6.0f * pr);
@@ -310,7 +318,8 @@ static void draw_sidebar_icon(fz_pixmap *pix, SDL_FRect b, bool open, float pr, 
     else      pixmap_fill_rect(pix, x + pane, y, line, h, c);
 }
 
-static void toolbar_render(Toolbar *t, SDL_Renderer *renderer, int w, int h, float pr, const Reader *r, bool sidebar_open) {
+static void toolbar_render(Toolbar *t, SDL_Renderer *renderer, int w, int h, float pr, const Reader *r, bool sidebar_open,
+                           bool can_back, bool can_forward) {
     fz_context *ctx = ui.ctx;
     float size = TOOLBAR_FONT_PX * pr;
     int   line = SDL_max(1, (int)pr);
@@ -424,19 +433,37 @@ static void toolbar_render(Toolbar *t, SDL_Renderer *renderer, int w, int h, flo
             if (search_focus && !t->replace_on_type) {
                 pixmap_fill_rect(pix, (int)(query_x + query_w) + line, (int)sel_y, line, (int)sel_h, theme.text);
             }
-            if (t->hover != TOOLBAR_BUTTON_NONE && t->hover != TOOLBAR_BUTTON_MENU) {
-                SDL_FRect b = t->hover == TOOLBAR_BUTTON_PREV     ? l.search_prev
-                            : t->hover == TOOLBAR_BUTTON_NEXT     ? l.search_next
-                            : t->hover == TOOLBAR_BUTTON_ZOOM_OUT ? l.zoom_out : l.zoom_in;
-                pixmap_fill_rect(pix, (int)b.x, (int)b.y, (int)b.w, (int)b.h, theme.selected);
-            }
         }
-        if (t->hover == TOOLBAR_BUTTON_MENU || t->menu_open) {
-            SDL_FRect b = l.menu_button;
-            pixmap_fill_rect(pix, (int)b.x, (int)b.y, (int)b.w, (int)b.h, theme.selected);
+        {
+            // The button under the mouse (main only sets hover for live ones).
+            SDL_FRect b = {};
+            switch (t->hover) {
+            case TOOLBAR_BUTTON_NONE: break;
+            case TOOLBAR_BUTTON_BACK:     b = l.back; break;
+            case TOOLBAR_BUTTON_FORWARD:  b = l.forward; break;
+            case TOOLBAR_BUTTON_PREV:     b = l.search_prev; break;
+            case TOOLBAR_BUTTON_NEXT:     b = l.search_next; break;
+            case TOOLBAR_BUTTON_ZOOM_OUT: b = l.zoom_out; break;
+            case TOOLBAR_BUTTON_ZOOM_IN:  b = l.zoom_in; break;
+            case TOOLBAR_BUTTON_MENU:     b = l.menu_button; break;
+            }
+            if (t->menu_open) b = l.menu_button;
+            if (b.w > 0.0f) pixmap_fill_rect(pix, (int)b.x, (int)b.y, (int)b.w, (int)b.h, theme.selected);
         }
 
         dev = fz_new_draw_device(ctx, fz_identity, pix);
+        {
+            // Back / forward: arrows, dim when there's nowhere to go.
+            float arm = SDL_roundf(6.0f * pr), head = SDL_roundf(4.0f * pr), stroke = 1.5f * pr;
+            for (int k = 0; k < 2; k++) {
+                SDL_FRect b = k == 0 ? l.back : l.forward;
+                uint32_t color = (k == 0 ? can_back : can_forward) ? theme.text : theme.dim;
+                float cx = b.x + b.w / 2.0f, cy = b.y + b.h / 2.0f;
+                float tip = k == 0 ? cx - arm : cx + arm, dir = k == 0 ? 1.0f : -1.0f; // dir: from the tip inward
+                ui_stroke(dev, (fz_point[]){ { cx - arm, cy }, { cx + arm, cy } }, 2, stroke, color);
+                ui_stroke(dev, (fz_point[]){ { tip + dir * head, cy - head }, { tip, cy }, { tip + dir * head, cy + head } }, 3, stroke, color);
+            }
+        }
         {
             // Menu: three lines.
             SDL_FRect b = l.menu_button;
@@ -509,14 +536,15 @@ static void toolbar_draw(Toolbar *t, SDL_Renderer *renderer, int out_w, int y, f
 
     // Redraw only when something shown changed.
     const Search *s = &r->search;
+    bool can_back = reader_history_peek(r, -1), can_forward = reader_history_peek(r, +1);
     char key[sizeof(t->drawn)];
-    snprintf(key, sizeof(key), "%p %d %d %d %d %.3f %d %d %d %d %d %s %d %d|%d %d %d %d %d %d %s", (void *)r->doc, (int)t->hover + 100 * t->menu_open, sidebar_open, out_w, h, pr,
+    snprintf(key, sizeof(key), "%d %d %p %d %d %d %d %.3f %d %d %d %d %d %s %d %d|%d %d %d %d %d %d %s", can_back, can_forward, (void *)r->doc, (int)t->hover + 100 * t->menu_open, sidebar_open, out_w, h, pr,
              r->doc ? reader_current_page(r) : -1, r->page_count, zoom_percent(r->zoom), (int)t->focus,
              t->replace_on_type, t->number_text, r->has_book_offset, r->book_offset,
              s->visible, s->scanned, s->hit_count, s->current, r->page_count ? s->scanned * 100 / r->page_count : 0,
              (int)strlen(s->query), s->query);
     if (strcmp(key, t->drawn) != 0 || !t->texture) {
-        toolbar_render(t, renderer, out_w, h, pr, r, sidebar_open);
+        toolbar_render(t, renderer, out_w, h, pr, r, sidebar_open, can_back, can_forward);
         memcpy(t->drawn, key, sizeof(key));
     }
     if (!t->texture) return;

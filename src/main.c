@@ -15,7 +15,9 @@
 //   Left-drag                 select text (can span pages)
 //   Double / triple click     select a word / line (drag to extend by words / lines)
 //   Click a link              follow it (web links open in the browser)
-//   Alt+Left / Alt+Right      back / forward through jumps (also mouse back/forward buttons)
+//   Alt+Left / Alt+Right      back / forward through jumps, also to the document this pane
+//                             showed before Ctrl+O / Ctrl+R (like vim's jumplist; also
+//                             the mouse's back/forward buttons and the toolbar arrows)
 //   Ctrl+C                    copy selected text, lines joined into paragraphs (see copy_text.c)
 //   Ctrl+Shift+C              copy selected text line for line, as on the page
 //   Left/Right                previous/next page (snaps to the top of it)
@@ -181,11 +183,29 @@ enum select_mode : int {
     SELECT_LINES = FZ_SELECT_LINES,
 };
 
-// A view position remembered for Back/Forward.
+// A view position remembered for Back/Forward: a spot in a document. The
+// path is interned (see intern_path), so entries copy freely and compare
+// by pointer.
 constexpr int HISTORY_MAX = 64;
 typedef struct {
+    const char *path;
     float scroll_y, center_x;
 } ViewPos;
+
+// One copy of each path for ViewPos, kept until exit (there's one per
+// document opened, so it stays small).
+static const char *intern_path(const char *path) {
+    static char **paths;
+    static int count, cap;
+    for (int i = 0; i < count; i++) {
+        if (strcmp(paths[i], path) == 0) return paths[i];
+    }
+    if (count == cap) {
+        cap = cap ? 2 * cap : 16;
+        paths = realloc(paths, cap * sizeof(*paths));
+    }
+    return paths[count++] = strdup(path);
+}
 
 // A position on a page, in that page's coordinate space (points).
 typedef struct {
@@ -259,7 +279,9 @@ typedef struct {
     bool   has_book_offset;
     int    book_offset;
 
-    // Back/forward history of jumps (links, table of contents, page box).
+    // Back/forward history of jumps (links, table of contents, page box,
+    // opening another document here; see links.c). It belongs to the pane,
+    // so it stays when the document is replaced.
     ViewPos back[HISTORY_MAX];
     int     back_count;
     ViewPos forward[HISTORY_MAX];
@@ -937,8 +959,9 @@ static void reader_close(Reader *r) {
     *r = (Reader){};
 }
 
-// Replace the open document with `path`, keeping the view settings. If the
-// new file can't be opened, the current one stays and `err` says why.
+// Replace the open document with `path`, keeping the view settings and
+// back/forward history. If the new file can't be opened, the current one
+// stays and `err` says why.
 [[nodiscard]] static bool reader_replace(Reader *r, const char *path, char *err, size_t err_size) {
     Reader fresh = {};
     if (!reader_open(&fresh, path)) {
@@ -950,6 +973,10 @@ static void reader_close(Reader *r) {
     fresh.scale            = r->scale;
     fresh.pixel_ratio      = r->pixel_ratio;
     fresh.max_texture_size = r->max_texture_size;
+    memcpy(fresh.back, r->back, sizeof(r->back));
+    memcpy(fresh.forward, r->forward, sizeof(r->forward));
+    fresh.back_count    = r->back_count;
+    fresh.forward_count = r->forward_count;
     reader_close(r);
     *r = fresh;
     return true;
@@ -1000,6 +1027,7 @@ static int reader_find_book_page(const Reader *r, const char *text) {
 }
 
 static void book_offset_changed(const Reader *r); // after the tabs
+[[nodiscard]] static bool reader_switch_document(Reader *r, const char *path, char *err, size_t err_size);
 
 #include "ui.c"
 #include "open_dialog.c"
@@ -1408,15 +1436,25 @@ static bool tabs_open_path(const char *path) {
     return true;
 }
 
-// Open `path` in r, replacing its document, and keep the file history
-// (where the old one was left, where the new one was read up to). On
-// failure r is unchanged and err says why.
-[[nodiscard]] static bool reader_open_here(Reader *r, const char *path, char *err, size_t err_size) {
+// Replace r's document with `path`, and keep the file history (where the
+// old one was left, where the new one was read up to). On failure r is
+// unchanged and err says why.
+[[nodiscard]] static bool reader_switch_document(Reader *r, const char *path, char *err, size_t err_size) {
     if (r->doc) history_remember(r); // the document being replaced
     if (!reader_replace(r, path, err, err_size)) return false;
     printf("opened '%s' (%d pages)\n", r->path, r->page_count);
     history_restore(r);
     history_save();
+    return true;
+}
+
+// Open `path` in r (Ctrl+O, Ctrl+R), replacing its document. That's a
+// jump: Back returns to where we were in the old one.
+[[nodiscard]] static bool reader_open_here(Reader *r, const char *path, char *err, size_t err_size) {
+    bool had_doc = r->doc != nullptr;
+    ViewPos before = had_doc ? reader_view_pos(r) : (ViewPos){};
+    if (!reader_switch_document(r, path, err, err_size)) return false;
+    if (had_doc) reader_remember(r, before);
     return true;
 }
 
@@ -1726,6 +1764,20 @@ int main(int argc, char **argv) {
             Tip tips[16];
             int n = 0;
             tips[n++] = (Tip){ tl.sidebar_button, "Table of contents (F12)" };
+            // Back / forward say which document they go to, if it's another one.
+            static char back_tip[PATH_MAX + 64], forward_tip[PATH_MAX + 64];
+            for (int k = 0; k < 2; k++) {
+                const ViewPos *to = reader_history_peek(reader, k == 0 ? -1 : +1);
+                char *buf = k == 0 ? back_tip : forward_tip;
+                const char *what = k == 0 ? "Back" : "Forward", *key = k == 0 ? "Alt+Left" : "Alt+Right";
+                if (to && strcmp(to->path, reader->path) != 0) {
+                    const char *slash = strrchr(to->path, '/');
+                    snprintf(buf, sizeof(back_tip), "%s to %s (%s)", what, slash ? slash + 1 : to->path, key);
+                } else {
+                    snprintf(buf, sizeof(back_tip), "%s (%s)", what, key);
+                }
+                tips[n++] = (Tip){ k == 0 ? tl.back : tl.forward, buf };
+            }
             tips[n++] = (Tip){ tl.menu_button, "Menu" };
             if (hover_close >= 0) {
                 tips[n++] = (Tip){ tab_close_rect(out_w, pixel_ratio, tab_count, hover_close), "Close tab (or middle-click it)" };
@@ -1757,6 +1809,8 @@ int main(int argc, char **argv) {
 
         toolbar.hover = !buttons_live                          ? TOOLBAR_BUTTON_NONE
                       : point_in_frect(abs_mx, abs_my, tl.menu_button) ? TOOLBAR_BUTTON_MENU
+                      : point_in_frect(abs_mx, abs_my, tl.back)    && reader_history_peek(reader, -1) ? TOOLBAR_BUTTON_BACK
+                      : point_in_frect(abs_mx, abs_my, tl.forward) && reader_history_peek(reader, +1) ? TOOLBAR_BUTTON_FORWARD
                       : !reader->doc                                   ? TOOLBAR_BUTTON_NONE
                       : point_in_frect(abs_mx, abs_my, tl.search_prev) ? TOOLBAR_BUTTON_PREV
                       : point_in_frect(abs_mx, abs_my, tl.search_next) ? TOOLBAR_BUTTON_NEXT
@@ -1868,6 +1922,8 @@ int main(int argc, char **argv) {
             fg = pane_geometry(focus, win.sidebar_w, pixel_ratio);
             tl = toolbar_layout(out_w, (float)tab_h, pixel_ratio, reader->page_count, reader->is_pdf);
             int tabs_before = tab_count, active_before = active_tab;
+            const Reader *reader_before = reader;
+            const fz_document *doc_before = reader->doc;
             int panes_before = pane_count(tab->root);
             float step   = (float)SCROLL_STEP_PX / reader->scale;
             float screen = 0.9f * (float)fg.view.h / reader->scale;
@@ -2059,6 +2115,8 @@ int main(int argc, char **argv) {
                     if (point_in_frect(bx, by, tl.sidebar_button)) { reader->sidebar_open = !reader->sidebar_open; break; }
                     if (point_in_frect(bx, by, tl.menu_button)) { menu.open = true; break; }
                     if (!reader->doc) break;
+                    if (point_in_frect(bx, by, tl.back))    { reader_history_go(reader, -1); break; }
+                    if (point_in_frect(bx, by, tl.forward)) { reader_history_go(reader, +1); break; }
                     if (on_prev || on_next) {
                         search_move(reader, on_prev ? -1 : 1);
                         toolbar.replace_on_type = false;
@@ -2302,10 +2360,12 @@ int main(int argc, char **argv) {
             } break;
             }
 
-            // Switched tabs, or split or closed a pane: drags and edits in
-            // progress belonged to what was there (and may be gone).
+            // Switched tabs, split or closed a pane, or the pane got another
+            // document: drags and edits in progress belonged to what was
+            // there (and may be gone).
             if (tab_count > 0 && (tab_count != tabs_before || active_tab != active_before ||
-                                  pane_count(tabs[active_tab].root) != panes_before)) {
+                                  pane_count(tabs[active_tab].root) != panes_before ||
+                                  (tabs[active_tab].focus->reader == reader_before && reader_before->doc != doc_before))) {
                 tab_bar.dirty = true;
                 for (int i = 0; i < tab_count; i++) {
                     for (Pane *p = pane_first_leaf(tabs[i].root); p; p = pane_next_leaf(p)) p->reader->selecting = false;
