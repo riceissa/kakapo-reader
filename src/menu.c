@@ -14,7 +14,8 @@
 // text: copy it (joined into paragraphs or line for line, as Ctrl+C /
 // Ctrl+Shift+C) or search for it. On a link: open it, open it in a new
 // split (internal links, as Ctrl+click / Ctrl+Shift+click) or copy its
-// address (web links). Then always: Back, Forward and Mark. A right
+// address (web links). Then always: Back, Forward and Mark. Last, in a
+// tab split into panes: close this pane, or all the others. A right
 // click outside the selection clears it first, as in a browser.
 
 constexpr float MENU_FONT_PX = 13.0f; // logical pixels
@@ -34,6 +35,7 @@ enum menu_item : int {
     MENU_COPY_CLEAN, MENU_COPY_RAW, MENU_SEARCH_SELECTION,
     MENU_LINK_OPEN, MENU_LINK_SPLIT_V, MENU_LINK_SPLIT_H, MENU_LINK_COPY,
     MENU_BACK, MENU_FORWARD, MENU_MARK,
+    MENU_PANE_CLOSE, MENU_PANE_CLOSE_OTHERS,
 };
 
 enum menu_row_kind : int {
@@ -103,8 +105,10 @@ static void menu_open_toolbar(Menu *m, bool has_doc) {
 
 // Open the right-click menu at (x, y) for reader r. `selected`: the text
 // right-clicked is selected (its clean copy, for the search entry's
-// label); link: the link right-clicked, or nullptr.
-static void menu_open_context(Menu *m, float x, float y, Reader *r, const char *selected, fz_link *link) {
+// label); link: the link right-clicked, or nullptr; split: r's tab has
+// other panes.
+static void menu_open_context(Menu *m, float x, float y, Reader *r, const char *selected, fz_link *link,
+                              bool split) {
     m->row_count = 0;
     if (selected) {
         // "Search for “first few words…”", on one line.
@@ -144,6 +148,11 @@ static void menu_open_context(Menu *m, float x, float y, Reader *r, const char *
     menu_add(m, MENU_ROW_ITEM, MENU_BACK,    "Back",           "Alt+Left",  !reader_history_peek(r, -1));
     menu_add(m, MENU_ROW_ITEM, MENU_FORWARD, "Forward",        "Alt+Right", !reader_history_peek(r, +1));
     menu_add(m, MENU_ROW_ITEM, MENU_MARK,    "Mark this spot", "M",         false);
+    if (split) {
+        menu_add_separator(m);
+        menu_add(m, MENU_ROW_ITEM, MENU_PANE_CLOSE,        "Close this pane",        "Ctrl+W", false);
+        menu_add(m, MENU_ROW_ITEM, MENU_PANE_CLOSE_OTHERS, "Close all other panes", "",       false);
+    }
     m->for_toolbar = false;
     m->x = x;
     m->y = y;

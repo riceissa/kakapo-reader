@@ -25,7 +25,7 @@
 //   Ctrl+C                    copy selected text, lines joined into paragraphs (see copy_text.c)
 //   Ctrl+Shift+C              copy selected text line for line, as on the page
 //   Right click               menu: copy or search for the selection, open or copy a link,
-//                             back / forward, mark (see menu.c)
+//                             back / forward, mark, close this pane or the others (see menu.c)
 //   Left/Right                previous/next page (snaps to the top of it)
 //   PageUp/PageDown, Space    scroll by a screenful
 //   Home/End                  start/end of document
@@ -1347,6 +1347,23 @@ static bool tab_close_pane(Tab *t) {
     return true;
 }
 
+// Close all of t's panes but the focused one, which then fills the tab.
+static void tab_close_other_panes(Tab *t) {
+    Pane *keep = t->focus;
+    if (!keep->parent) return;
+    // Going up: free the other side of each split, then the split itself
+    // (keep takes its place).
+    while (keep->parent) {
+        Pane *parent = keep->parent;
+        pane_free(parent->child[parent->child[0] == keep ? 1 : 0]);
+        keep->parent = parent->parent;
+        if (!parent->parent) t->root = keep;
+        else parent->parent->child[parent->parent->child[0] == parent ? 0 : 1] = keep;
+        free(parent);
+    }
+    history_save();
+}
+
 static void mru_touch(int i) {
     int at = 0;
     while (at < tab_count - 1 && mru[at] != i) at++;
@@ -2219,6 +2236,8 @@ int main(int argc, char **argv) {
                             snprintf(notice_text, sizeof(notice_text), "Marked: Back (Alt+Left) returns here");
                             notice_until = SDL_GetTicks() + NOTICE_MS;
                             break;
+                        case MENU_PANE_CLOSE:        tab_close_pane(tab); break;
+                        case MENU_PANE_CLOSE_OTHERS: tab_close_other_panes(tab); break;
                         default: break;
                         }
                         break;
@@ -2367,7 +2386,7 @@ int main(int argc, char **argv) {
                     char *selected = reader->has_selection ? reader_selection_text(reader, false) : nullptr;
                     if (selected && !selected[0]) { free(selected); selected = nullptr; }
                     fz_link *link = on_page ? reader_link_at(reader, pos) : nullptr;
-                    menu_open_context(&menu, bx, by, reader, selected, link);
+                    menu_open_context(&menu, bx, by, reader, selected, link, tab->root->split != SPLIT_NONE);
                     free(selected);
                     break;
                 }
