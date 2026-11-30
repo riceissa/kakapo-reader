@@ -34,6 +34,14 @@ starts with a blank tab and the Ctrl+O open dialog.
 
 The sample documents are local test files only. Never commit them.
 
+## Workflow
+
+Claude implements and tests a change but doesn't commit it. The user
+checks the work first, and Claude commits only once they say so, one
+approval per change (an OK to commit one change doesn't cover the next).
+Commits of Claude's work have Claude as the author and the user as the
+committer: `git commit --author="Claude <model name> <noreply@anthropic.com>"`.
+
 ## Design decisions
 
 - EPUBs (and other reflowable formats) are laid out once at a fixed page
