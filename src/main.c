@@ -24,6 +24,8 @@
 //                             Alt+Left comes back here after reading on
 //   Ctrl+C                    copy selected text, lines joined into paragraphs (see copy_text.c)
 //   Ctrl+Shift+C              copy selected text line for line, as on the page
+//   Right click               menu: copy or search for the selection, open or copy a link,
+//                             back / forward, mark (see menu.c)
 //   Left/Right                previous/next page (snaps to the top of it)
 //   PageUp/PageDown, Space    scroll by a screenful
 //   Home/End                  start/end of document
@@ -803,6 +805,16 @@ static bool reader_selection_on_page(Reader *r, int i, fz_point *a, fz_point *b)
     return true;
 }
 
+// The selection's highlight on page i, as it's drawn.
+// Returns the number of quads (0 if the selection isn't on page i).
+static int reader_selection_quads(Reader *r, int i, fz_quad *quads, int max) {
+    fz_point a, b;
+    if (!reader_selection_on_page(r, i, &a, &b)) return 0;
+    fz_stext_page *stext = reader_get_stext(r, i);
+    if (!stext) return 0;
+    return fz_highlight_selection(r->ctx, stext, a, b, quads, max);
+}
+
 // Selected text is highlighted per line. In the light document theme, a
 // translucent blue goes over it. In the dark one the page runs from
 // doc_theme.paper (the background) to doc_theme.ink (the text), as
@@ -812,14 +824,9 @@ static bool reader_selection_on_page(Reader *r, int i, fz_point *a, fz_point *b)
 // offset per channel: a multiply (SDL_BLENDMODE_MOD) then an add
 // (SDL_BLENDMODE_ADD).
 static void reader_draw_selection(Reader *r, SDL_Renderer *renderer, int i, float page_x, float page_y) {
-    fz_point a, b;
-    if (!reader_selection_on_page(r, i, &a, &b)) return;
-    fz_stext_page *stext = reader_get_stext(r, i);
-    if (!stext) return;
-
     static fz_quad quads[MAX_HIGHLIGHT_QUADS];
     static SDL_Rect rects[MAX_HIGHLIGHT_QUADS];
-    int n = fz_highlight_selection(r->ctx, stext, a, b, quads, MAX_HIGHLIGHT_QUADS);
+    int n = reader_selection_quads(r, i, quads, MAX_HIGHLIGHT_QUADS);
 
     // Whole pixels, with overlaps trimmed off (lines set tightly can
     // overlap), so no pixel is highlighted twice: the dark theme's remap
@@ -874,19 +881,21 @@ static void reader_draw_selection(Reader *r, SDL_Renderer *renderer, int i, floa
 
 #include "copy_text.c"
 
-// Put the selected text on the clipboard: with lines joined into
-// paragraphs (see copy_text.c), or with raw set, line for line as on the
-// page. Pages are joined with a newline.
-static void reader_copy_selection(Reader *r, bool raw) {
-    if (!r->has_selection) return;
+// The selected text: with lines joined into paragraphs (see copy_text.c),
+// or with raw set, line for line as on the page. Pages are joined with a
+// newline. malloc'd; nullptr if nothing is selected or on an error.
+static char *reader_selection_text(Reader *r, bool raw) {
+    if (!r->has_selection) return nullptr;
     int first = SDL_min(r->sel_anchor.page, r->sel_head.page);
     int last  = SDL_max(r->sel_anchor.page, r->sel_head.page);
 
     fz_context *ctx = r->ctx;
     fz_buffer *buf = nullptr;
     char *text = nullptr;
+    char *result = nullptr;
     fz_var(buf);
     fz_var(text);
+    fz_var(result);
     fz_try(ctx) {
         buf = fz_new_buffer(ctx, 1024);
         for (int i = first; i <= last; i++) {
@@ -903,19 +912,49 @@ static void reader_copy_selection(Reader *r, bool raw) {
             fz_free(ctx, text);
             text = nullptr;
         }
-        const char *all = fz_string_from_buffer(ctx, buf);
-        if (!SDL_SetClipboardText(all)) {
-            fprintf(stderr, "error: could not set clipboard: %s\n", SDL_GetError());
-        }
+        result = strdup(fz_string_from_buffer(ctx, buf));
     }
     fz_always(ctx) {
         fz_free(ctx, text);
         fz_drop_buffer(ctx, buf);
     }
     fz_catch(ctx) {
-        fprintf(stderr, "error: could not copy selection: %s\n", fz_caught_message(ctx));
+        fprintf(stderr, "error: could not get the selected text: %s\n", fz_caught_message(ctx));
         fz_ignore_error(ctx); // reported above; tells mupdf it's handled
     }
+    return result;
+}
+
+// Put the selected text on the clipboard (see reader_selection_text).
+static void reader_copy_selection(Reader *r, bool raw) {
+    char *text = reader_selection_text(r, raw);
+    if (!text) return;
+    if (!SDL_SetClipboardText(text)) {
+        fprintf(stderr, "error: could not set clipboard: %s\n", SDL_GetError());
+    }
+    free(text);
+}
+
+// Whether pos is on the selection's highlight.
+static bool reader_selection_contains(Reader *r, TextPos pos) {
+    static fz_quad quads[MAX_HIGHLIGHT_QUADS];
+    int n = reader_selection_quads(r, pos.page, quads, MAX_HIGHLIGHT_QUADS);
+    for (int q = 0; q < n; q++) {
+        if (fz_is_point_inside_quad(pos.p, quads[q])) return true;
+    }
+    return false;
+}
+
+// The top of the selection's first line, as strip y (or the anchor's y if
+// nothing is highlighted). A search for the selected text starting here
+// finds the selection itself first.
+static float reader_selection_top(Reader *r) {
+    TextPos first = r->sel_head.page < r->sel_anchor.page ? r->sel_head : r->sel_anchor;
+    static fz_quad quads[MAX_HIGHLIGHT_QUADS];
+    int n = reader_selection_quads(r, first.page, quads, MAX_HIGHLIGHT_QUADS);
+    float top = n > 0 ? fz_rect_from_quad(quads[0]).y0 : first.p.y;
+    for (int q = 1; q < n; q++) top = SDL_min(top, fz_rect_from_quad(quads[q]).y0);
+    return r->page_top[first.page] + (top - r->page_bounds[first.page].y0);
 }
 
 static void search_draw_page(Reader *r, SDL_Renderer *renderer, int i, float page_x, float page_y); // search.c
@@ -1273,6 +1312,20 @@ static bool tab_split(Tab *t, enum split how, int divider, float min_size) {
     *p = (Pane){ .parent = p->parent, .split = how, .child = { first, second }, .ratio = 0.5f, .rect = p->rect };
     t->focus = second;
     return true;
+}
+
+// Open internal link l (in t's focused pane) in a new split (as tab_split
+// makes) with just the destination there: no sidebar. If the link goes
+// nowhere or the pane is too small to split, follow it here.
+static void tab_follow_link_in_split(Tab *t, fz_link *l, enum split how, int divider, float min_size) {
+    Reader *r = t->focus->reader;
+    float y = fz_is_external_link(r->ctx, l->uri) ? -1.0f : reader_link_target(r, l, nullptr);
+    if (y >= 0.0f && tab_split(t, how, divider, min_size)) {
+        t->focus->reader->sidebar_open = false;
+        reader_jump(t->focus->reader, y);
+    } else {
+        reader_follow_link(r, l);
+    }
 }
 
 // Close t's focused pane; the pane beside it takes its place (and focus).
@@ -1844,9 +1897,9 @@ int main(int argc, char **argv) {
                       : point_in_frect(abs_mx, abs_my, tl.zoom_in)     ? TOOLBAR_BUTTON_ZOOM_IN
                       : TOOLBAR_BUTTON_NONE;
 
-        SDL_FRect menu_at = menu_rect(tl.menu_button, pixel_ratio);
-        menu.hover = menu.open ? menu_item_at(menu_at, pixel_ratio, abs_mx, abs_my) : -1;
-        toolbar.menu_open = menu.open;
+        SDL_FRect menu_at = menu_rect(&menu, tl.menu_button, out_w, out_h, pixel_ratio);
+        menu.hover = menu.open ? menu_item_at(&menu, menu_at, pixel_ratio, abs_mx, abs_my) : MENU_NONE;
+        toolbar.menu_open = menu.open && menu.for_toolbar;
 
         // Fonts for the properties overlay, a few pages at a time.
         props_step(&props);
@@ -1932,7 +1985,7 @@ int main(int argc, char **argv) {
             int bottom = g.view.y + pad + (int)SDL_roundf(22.0f * pixel_ratio); // status_label_draw's height
             status_label_draw(&notice, renderer, notice_text, g.view.x + pad, bottom, g.view.w - 2 * pad, pixel_ratio);
         }
-        if (menu.open) menu_draw(&menu, renderer, menu_at, pixel_ratio, reader->doc != nullptr);
+        if (menu.open) menu_draw(&menu, renderer, menu_at, pixel_ratio);
         if (props.active) props_draw(&props, renderer, out_w, out_h, pixel_ratio);
         if (open_dialog.active) open_dialog_draw(&open_dialog, renderer, out_w, out_h, pixel_ratio);
         SDL_RenderPresent(renderer);
@@ -2093,26 +2146,83 @@ int main(int argc, char **argv) {
                     if (!point_in_rect(bx, by, props_layout(&props, out_w, out_h, pixel_ratio).panel)) props_end(&props);
                     break;
                 }
-                // The open menu: a click runs an entry, or (anywhere else,
-                // the menu button too) just closes it.
+                // The open menu: a left click runs an entry. A click
+                // anywhere else (the menu button too) closes it; a right
+                // click there goes on to open the right-click menu, if
+                // it's on a document.
                 if (menu.open) {
-                    enum menu_item item = menu_item_at(menu_at, pixel_ratio, bx, by);
-                    // A heading or separator leaves it open.
-                    if (e.button.button == SDL_BUTTON_LEFT && item == MENU_NONE && point_in_frect(bx, by, menu_at)) break;
+                    bool on_menu = point_in_frect(bx, by, menu_at);
+                    enum menu_item item = menu_item_at(&menu, menu_at, pixel_ratio, bx, by);
+                    // A heading, separator or dimmed entry leaves it open.
+                    if (on_menu && (e.button.button != SDL_BUTTON_LEFT || !menu_item_enabled(&menu, item))) break;
                     menu.open = false;
-                    if (e.button.button != SDL_BUTTON_LEFT || !menu_item_enabled(item, reader->doc != nullptr)) break;
-                    if (item == MENU_PROPERTIES) props_begin(&props, reader);
-                    if (item >= MENU_UI_AUTO && item <= MENU_UI_DARK) {
-                        theme_ui_mode = (enum theme_mode)(item - MENU_UI_AUTO);
-                        settings_save();
-                        theme_check = true;
+                    if (!on_menu && e.button.button != SDL_BUTTON_RIGHT) break;
+                    if (on_menu) {
+                        if (item == MENU_PROPERTIES && reader->doc) props_begin(&props, reader);
+                        if (item >= MENU_UI_AUTO && item <= MENU_UI_DARK) {
+                            theme_ui_mode = (enum theme_mode)(item - MENU_UI_AUTO);
+                            settings_save();
+                            theme_check = true;
+                        }
+                        if (item >= MENU_DOC_AUTO && item <= MENU_DOC_DARK) {
+                            theme_doc_mode = (enum theme_mode)(item - MENU_DOC_AUTO);
+                            settings_save();
+                            theme_check = true;
+                        }
+                        // The right-click menu's entries act on the pane it was
+                        // opened in (focused by the right click), if it still
+                        // shows that document.
+                        if (item >= MENU_COPY_CLEAN && (menu.reader != reader || reader->doc != menu.doc)) break;
+                        switch (item) {
+                        case MENU_COPY_CLEAN: reader_copy_selection(reader, false); break;
+                        case MENU_COPY_RAW:   reader_copy_selection(reader, true); break;
+                        case MENU_SEARCH_SELECTION: {
+                            // The selection on one line, in the search box,
+                            // starting from the selection itself: Enter goes
+                            // on to the next match.
+                            char *text = reader_selection_text(reader, false);
+                            if (!text) break;
+                            char q[sizeof(reader->search.query)];
+                            int n = 0;
+                            bool space = false;
+                            for (const char *c = text; *c; ) {
+                                int rune;
+                                int len = fz_chartorune(&rune, c);
+                                c += len;
+                                if (rune == ' ' || rune == '\n' || rune == '\t' || rune == '\r') { space = n > 0; continue; }
+                                if (n + space + len >= (int)sizeof(q)) break;
+                                if (space) q[n++] = ' ';
+                                space = false;
+                                memcpy(q + n, c - len, (size_t)len);
+                                n += len;
+                            }
+                            q[n] = 0;
+                            free(text);
+                            toolbar_begin_search_edit(&toolbar, reader);
+                            search_set_query(reader, q, reader_selection_top(reader));
+                            toolbar.replace_on_type = true; // typing starts a new search
+                        } break;
+                        case MENU_LINK_OPEN: reader_follow_link(reader, menu.link); break;
+                        case MENU_LINK_SPLIT_V: case MENU_LINK_SPLIT_H:
+                            tab_follow_link_in_split(tab, menu.link, item == MENU_LINK_SPLIT_H ? SPLIT_H : SPLIT_V,
+                                                     divider, pane_min);
+                            break;
+                        case MENU_LINK_COPY:
+                            if (!SDL_SetClipboardText(menu.link->uri)) {
+                                fprintf(stderr, "error: could not set clipboard: %s\n", SDL_GetError());
+                            }
+                            break;
+                        case MENU_BACK:    reader_history_go(reader, -1); break;
+                        case MENU_FORWARD: reader_history_go(reader, +1); break;
+                        case MENU_MARK:
+                            reader_mark(reader);
+                            snprintf(notice_text, sizeof(notice_text), "Marked: Back (Alt+Left) returns here");
+                            notice_until = SDL_GetTicks() + NOTICE_MS;
+                            break;
+                        default: break;
+                        }
+                        break;
                     }
-                    if (item >= MENU_DOC_AUTO && item <= MENU_DOC_DARK) {
-                        theme_doc_mode = (enum theme_mode)(item - MENU_DOC_AUTO);
-                        settings_save();
-                        theme_check = true;
-                    }
-                    break;
                 }
 
                 // Mouse back/forward buttons.
@@ -2143,7 +2253,7 @@ int main(int argc, char **argv) {
                     // Toolbar.
                     if (e.button.button != SDL_BUTTON_LEFT) break;
                     if (point_in_frect(bx, by, tl.sidebar_button)) { reader->sidebar_open = !reader->sidebar_open; break; }
-                    if (point_in_frect(bx, by, tl.menu_button)) { menu.open = true; break; }
+                    if (point_in_frect(bx, by, tl.menu_button)) { menu_open_toolbar(&menu, reader->doc != nullptr); break; }
                     if (!reader->doc) break;
                     if (point_in_frect(bx, by, tl.back))    { reader_history_go(reader, -1); break; }
                     if (point_in_frect(bx, by, tl.forward)) { reader_history_go(reader, +1); break; }
@@ -2246,6 +2356,21 @@ int main(int argc, char **argv) {
                     SDL_CaptureMouse(true);
                     break;
                 }
+                if (e.button.button == SDL_BUTTON_RIGHT && reader->doc && !reader->selecting) {
+                    // The right-click menu (see menu.c). Outside the
+                    // selection, the selection goes first, as in a browser.
+                    bool on_page = false;
+                    TextPos pos = reader_hit_test(reader, bx - (float)fg.view.x, by - (float)fg.view.y, fg.view.w, &on_page);
+                    if (reader->has_selection && !(on_page && reader_selection_contains(reader, pos))) {
+                        reader->has_selection = false;
+                    }
+                    char *selected = reader->has_selection ? reader_selection_text(reader, false) : nullptr;
+                    if (selected && !selected[0]) { free(selected); selected = nullptr; }
+                    fz_link *link = on_page ? reader_link_at(reader, pos) : nullptr;
+                    menu_open_context(&menu, bx, by, reader, selected, link);
+                    free(selected);
+                    break;
+                }
                 if (e.button.button == SDL_BUTTON_LEFT && reader->doc) {
                     bool on_page = false;
                     TextPos pos = reader_hit_test(reader, bx - (float)fg.view.x, by - (float)fg.view.y, fg.view.w, &on_page);
@@ -2299,20 +2424,12 @@ int main(int argc, char **argv) {
                         reader->sel_anchor.p.y == reader->sel_head.p.y) {
                         reader->has_selection = false;
                         if (pressed_link && reader_link_at(reader, reader->sel_head) == pressed_link) {
-                            // Ctrl+click an internal link: its destination in a new
-                            // pane, as Ctrl+Enter (Ctrl+Shift: below) and then
-                            // following it there would, but with the sidebar
-                            // closed. If the pane is too small to split, follow
-                            // it here.
+                            // Ctrl+click: its destination in a new pane to the
+                            // right (Ctrl+Shift: below).
                             SDL_Keymod mod = SDL_GetModState();
-                            float y = -1.0f;
-                            if ((mod & SDL_KMOD_CTRL) && !fz_is_external_link(reader->ctx, pressed_link->uri)) {
-                                y = reader_link_target(reader, pressed_link, nullptr);
-                            }
-                            if (y >= 0.0f && tab_split(tab, (mod & SDL_KMOD_SHIFT) ? SPLIT_H : SPLIT_V, divider, pane_min)) {
-                                // Just the destination there, without the sidebar.
-                                tab->focus->reader->sidebar_open = false;
-                                reader_jump(tab->focus->reader, y);
+                            if (mod & SDL_KMOD_CTRL) {
+                                tab_follow_link_in_split(tab, pressed_link, (mod & SDL_KMOD_SHIFT) ? SPLIT_H : SPLIT_V,
+                                                         divider, pane_min);
                             } else {
                                 reader_follow_link(reader, pressed_link);
                             }
@@ -2445,6 +2562,7 @@ int main(int argc, char **argv) {
                 toolbar_end_edit(&toolbar);
                 pressed_link = nullptr;
                 described_link = nullptr;
+                if (!menu.for_toolbar) menu.open = false; // it was about what was there
             }
         } while (SDL_PollEvent(&e));
 

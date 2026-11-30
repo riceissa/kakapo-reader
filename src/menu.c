@@ -1,21 +1,39 @@
-// The toolbar's menu (the ≡ button at its right end). #included from
-// main.c (after toolbar.c).
+// Menus: the toolbar's (the ≡ button at its right end) and the document's
+// right-click menu. #included from main.c (after toolbar.c).
 //
-// Click the button to open it, click an entry to run it; Esc or a click
-// anywhere else closes it. Entries that need a document are dimmed in a
-// tab without one. The theme entries are two radio groups under headings
-// (see theme.c); main.c applies a pick.
+// One menu is open at a time. Click an entry to run it; Esc, any other
+// key or a click anywhere else closes it (a right click elsewhere in a
+// document opens the right-click menu there instead). Dimmed entries
+// can't be picked now. main.c fills in the rows when it opens a menu,
+// and runs a pick.
+//
+// The toolbar menu has document properties and the theme entries, two
+// radio groups under headings (see theme.c).
+//
+// The right-click menu depends on what's under the mouse. On selected
+// text: copy it (joined into paragraphs or line for line, as Ctrl+C /
+// Ctrl+Shift+C) or search for it. On a link: open it, open it in a new
+// split (internal links, as Ctrl+click / Ctrl+Shift+click) or copy its
+// address (web links). Then always: Back, Forward and Mark. A right
+// click outside the selection clears it first, as in a browser.
 
 constexpr float MENU_FONT_PX = 13.0f; // logical pixels
 constexpr float MENU_ROW_PX  = 28.0f; // logical pixels
 constexpr float MENU_SEP_PX  = 9.0f;  // logical pixels, a separator row
 constexpr float MENU_INDENT_PX = 22.0f; // logical pixels, radio entries' labels
+constexpr int   MENU_MAX_ROWS = 24;
+constexpr int   MENU_SEARCH_LABEL_CHARS = 30; // of the selection shown in "Search for ..."
 
 enum menu_item : int {
     MENU_NONE = -1,
+    // Toolbar menu.
     MENU_PROPERTIES,
     MENU_UI_AUTO, MENU_UI_LIGHT, MENU_UI_DARK,    // in theme_mode order
     MENU_DOC_AUTO, MENU_DOC_LIGHT, MENU_DOC_DARK, // same
+    // Right-click menu.
+    MENU_COPY_CLEAN, MENU_COPY_RAW, MENU_SEARCH_SELECTION,
+    MENU_LINK_OPEN, MENU_LINK_SPLIT_V, MENU_LINK_SPLIT_H, MENU_LINK_COPY,
+    MENU_BACK, MENU_FORWARD, MENU_MARK,
 };
 
 enum menu_row_kind : int {
@@ -25,38 +43,124 @@ enum menu_row_kind : int {
     MENU_ROW_SEPARATOR,
 };
 
-static const struct {
+typedef struct {
     enum menu_row_kind kind;
-    enum menu_item     item;  // for ITEM and RADIO
+    enum menu_item     item;     // for ITEM and RADIO
     const char        *label;
-    const char        *keys;  // shortcut, shown dimmed on the right
-} MENU_ROWS[] = {
-    { MENU_ROW_ITEM,      MENU_PROPERTIES, "Document properties", "Ctrl+D" },
-    { MENU_ROW_SEPARATOR, MENU_NONE,       "",                    "" },
-    { MENU_ROW_HEADING,   MENU_NONE,       "Interface theme",     "" },
-    { MENU_ROW_RADIO,     MENU_UI_AUTO,    "Auto",                "" },
-    { MENU_ROW_RADIO,     MENU_UI_LIGHT,   "Light",               "" },
-    { MENU_ROW_RADIO,     MENU_UI_DARK,    "Dark",                "" },
-    { MENU_ROW_SEPARATOR, MENU_NONE,       "",                    "" },
-    { MENU_ROW_HEADING,   MENU_NONE,       "Document theme",      "I" },
-    { MENU_ROW_RADIO,     MENU_DOC_AUTO,   "Auto",                "" },
-    { MENU_ROW_RADIO,     MENU_DOC_LIGHT,  "Light",               "" },
-    { MENU_ROW_RADIO,     MENU_DOC_DARK,   "Dark",                "" },
-};
-constexpr int MENU_ROW_COUNT = (int)SDL_arraysize(MENU_ROWS);
+    const char        *keys;     // shortcut, shown dimmed on the right
+    bool               disabled; // dimmed, can't be picked
+} MenuRow;
 
 typedef struct {
     bool open;
+    bool for_toolbar;     // the toolbar's menu (else the right-click menu)
+    float x, y;           // right-click menu: where it was opened, output pixels
+    MenuRow rows[MENU_MAX_ROWS];
+    int row_count;
+    unsigned version;     // bumped when rows change, so it's drawn again
     enum menu_item hover; // entry under the mouse, or MENU_NONE
+
+    // What the right-click menu is about: the pane's reader (and its
+    // document then, in case the pane got another one), and the link
+    // right-clicked, if any.
+    Reader *reader;
+    const fz_document *doc;
+    fz_link *link;
+    char search_label[128];
 
     SDL_Texture *texture;
     int  tex_w, tex_h;
     char drawn[64];
 } Menu;
 
+static void menu_add(Menu *m, enum menu_row_kind kind, enum menu_item item, const char *label, const char *keys,
+                     bool disabled) {
+    if (m->row_count == MENU_MAX_ROWS) return;
+    m->rows[m->row_count++] = (MenuRow){ kind, item, label, keys, disabled };
+}
+
+static void menu_add_separator(Menu *m) {
+    menu_add(m, MENU_ROW_SEPARATOR, MENU_NONE, "", "", false);
+}
+
+static void menu_open_toolbar(Menu *m, bool has_doc) {
+    m->row_count = 0;
+    menu_add(m, MENU_ROW_ITEM,    MENU_PROPERTIES, "Document properties", "Ctrl+D", !has_doc);
+    menu_add_separator(m);
+    menu_add(m, MENU_ROW_HEADING, MENU_NONE,       "Interface theme",     "",       false);
+    menu_add(m, MENU_ROW_RADIO,   MENU_UI_AUTO,    "Auto",                "",       false);
+    menu_add(m, MENU_ROW_RADIO,   MENU_UI_LIGHT,   "Light",               "",       false);
+    menu_add(m, MENU_ROW_RADIO,   MENU_UI_DARK,    "Dark",                "",       false);
+    menu_add_separator(m);
+    menu_add(m, MENU_ROW_HEADING, MENU_NONE,       "Document theme",      "I",      false);
+    menu_add(m, MENU_ROW_RADIO,   MENU_DOC_AUTO,   "Auto",                "",       false);
+    menu_add(m, MENU_ROW_RADIO,   MENU_DOC_LIGHT,  "Light",               "",       false);
+    menu_add(m, MENU_ROW_RADIO,   MENU_DOC_DARK,   "Dark",                "",       false);
+    m->for_toolbar = true;
+    m->open = true;
+    m->version++;
+}
+
+// Open the right-click menu at (x, y) for reader r. `selected`: the text
+// right-clicked is selected (its clean copy, for the search entry's
+// label); link: the link right-clicked, or nullptr.
+static void menu_open_context(Menu *m, float x, float y, Reader *r, const char *selected, fz_link *link) {
+    m->row_count = 0;
+    if (selected) {
+        // "Search for “first few words…”", on one line.
+        char quoted[96];
+        int n = 0, chars = 0;
+        bool space = false, cut = false;
+        for (const char *s = selected; *s; ) {
+            int c;
+            int len = fz_chartorune(&c, s);
+            s += len;
+            if (c == ' ' || c == '\n' || c == '\t' || c == '\r') { space = n > 0; continue; }
+            if (chars + space >= MENU_SEARCH_LABEL_CHARS || n + len + 2 >= (int)sizeof(quoted)) { cut = true; break; }
+            if (space) { quoted[n++] = ' '; chars++; space = false; }
+            memcpy(quoted + n, s - len, (size_t)len);
+            n += len;
+            chars++;
+        }
+        quoted[n] = 0;
+        snprintf(m->search_label, sizeof(m->search_label), "Search for “%s%s”", quoted, cut ? "…" : "");
+        menu_add(m, MENU_ROW_ITEM, MENU_COPY_CLEAN,       "Copy clean text", "Ctrl+C",       false);
+        menu_add(m, MENU_ROW_ITEM, MENU_COPY_RAW,         "Copy raw text",   "Ctrl+Shift+C", false);
+        menu_add(m, MENU_ROW_ITEM, MENU_SEARCH_SELECTION, m->search_label,   "",             false);
+        menu_add_separator(m);
+    }
+    if (link) {
+        if (fz_is_external_link(r->ctx, link->uri)) {
+            menu_add(m, MENU_ROW_ITEM, MENU_LINK_OPEN, "Open link in browser", "", !link_is_openable(link->uri));
+            menu_add(m, MENU_ROW_ITEM, MENU_LINK_COPY, "Copy link address",    "", false);
+        } else {
+            bool resolves = reader_link_target(r, link, nullptr) >= 0.0f;
+            menu_add(m, MENU_ROW_ITEM, MENU_LINK_OPEN,    "Open link",                  "",                 !resolves);
+            menu_add(m, MENU_ROW_ITEM, MENU_LINK_SPLIT_V, "Open in split to the right", "Ctrl+click",       !resolves);
+            menu_add(m, MENU_ROW_ITEM, MENU_LINK_SPLIT_H, "Open in split below",        "Ctrl+Shift+click", !resolves);
+        }
+        menu_add_separator(m);
+    }
+    menu_add(m, MENU_ROW_ITEM, MENU_BACK,    "Back",           "Alt+Left",  !reader_history_peek(r, -1));
+    menu_add(m, MENU_ROW_ITEM, MENU_FORWARD, "Forward",        "Alt+Right", !reader_history_peek(r, +1));
+    menu_add(m, MENU_ROW_ITEM, MENU_MARK,    "Mark this spot", "M",         false);
+    m->for_toolbar = false;
+    m->x = x;
+    m->y = y;
+    m->reader = r;
+    m->doc = r->doc;
+    m->link = link;
+    m->open = true;
+    m->version++;
+}
+
 // Whether `item` can be picked now.
-static bool menu_item_enabled(enum menu_item item, bool has_doc) {
-    return item != MENU_NONE && (item != MENU_PROPERTIES || has_doc);
+static bool menu_item_enabled(const Menu *m, enum menu_item item) {
+    if (item == MENU_NONE) return false;
+    for (int i = 0; i < m->row_count; i++) {
+        if (m->rows[i].item == item) return !m->rows[i].disabled;
+    }
+    return false;
 }
 
 // Whether radio entry `item` is the current choice.
@@ -66,33 +170,44 @@ static bool menu_item_checked(enum menu_item item) {
     return false;
 }
 
-static float menu_row_h(int i, float pr) {
-    return SDL_roundf((MENU_ROWS[i].kind == MENU_ROW_SEPARATOR ? MENU_SEP_PX : MENU_ROW_PX) * pr);
+static float menu_row_h(const Menu *m, int i, float pr) {
+    return SDL_roundf((m->rows[i].kind == MENU_ROW_SEPARATOR ? MENU_SEP_PX : MENU_ROW_PX) * pr);
 }
 
-// Where the open menu is, in output pixels: under `button`, its right
-// edge lined up with the button's.
-static SDL_FRect menu_rect(SDL_FRect button, float pr) {
+// Where the open menu is, in output pixels. The toolbar's is under
+// `button`, its right edge lined up with the button's. The right-click
+// menu's top-left corner is where it was opened, unless it would go past
+// the window's right or bottom edge (out_w, out_h): then it opens to the
+// left of or above that point instead.
+static SDL_FRect menu_rect(const Menu *m, SDL_FRect button, int out_w, int out_h, float pr) {
     float size = MENU_FONT_PX * pr, pad = SDL_roundf(12.0f * pr);
     float w = 0.0f, h = 2.0f * SDL_roundf(4.0f * pr);
-    for (int i = 0; i < MENU_ROW_COUNT; i++) {
-        float indent = MENU_ROWS[i].kind == MENU_ROW_RADIO ? SDL_roundf(MENU_INDENT_PX * pr) : 0.0f;
-        float row = indent + ui_text_width(MENU_ROWS[i].label, -1, size) + SDL_roundf(32.0f * pr) +
-                    ui_text_width(MENU_ROWS[i].keys, -1, size);
+    for (int i = 0; i < m->row_count; i++) {
+        float indent = m->rows[i].kind == MENU_ROW_RADIO ? SDL_roundf(MENU_INDENT_PX * pr) : 0.0f;
+        float row = indent + ui_text_width(m->rows[i].label, -1, size) + SDL_roundf(32.0f * pr) +
+                    ui_text_width(m->rows[i].keys, -1, size);
         w = SDL_max(w, row);
-        h += menu_row_h(i, pr);
+        h += menu_row_h(m, i, pr);
     }
     w = SDL_ceilf(w + 2.0f * pad);
-    return (SDL_FRect){ button.x + button.w - w, button.y + button.h + SDL_roundf(4.0f * pr), w, h };
+    if (m->for_toolbar) {
+        return (SDL_FRect){ button.x + button.w - w, button.y + button.h + SDL_roundf(4.0f * pr), w, h };
+    }
+    float x = m->x, y = m->y;
+    if (x + w > (float)out_w) x -= w;
+    if (y + h > (float)out_h) y -= h;
+    x = SDL_max(0.0f, SDL_min(x, (float)out_w - w));
+    y = SDL_max(0.0f, SDL_min(y, (float)out_h - h));
+    return (SDL_FRect){ SDL_roundf(x), SDL_roundf(y), w, h };
 }
 
 // The entry at (x, y), or MENU_NONE (also on a heading or separator).
-static enum menu_item menu_item_at(SDL_FRect rect, float pr, float x, float y) {
+static enum menu_item menu_item_at(const Menu *m, SDL_FRect rect, float pr, float x, float y) {
     if (x < rect.x || x >= rect.x + rect.w) return MENU_NONE;
     float top = rect.y + SDL_roundf(4.0f * pr);
-    for (int i = 0; i < MENU_ROW_COUNT; i++) {
-        float h = menu_row_h(i, pr);
-        if (y >= top && y < top + h) return MENU_ROWS[i].item;
+    for (int i = 0; i < m->row_count; i++) {
+        float h = menu_row_h(m, i, pr);
+        if (y >= top && y < top + h) return m->rows[i].item;
         top += h;
     }
     return MENU_NONE;
@@ -112,7 +227,7 @@ static void menu_draw_radio(fz_device *dev, float cx, float cy, float pr, bool c
     if (checked) ui_stroke(dev, dot, N + 1, 0.5f * r, theme.accent); // a disc of radius r / 2
 }
 
-static void menu_render(Menu *m, SDL_Renderer *renderer, int w, int h, float pr, bool has_doc) {
+static void menu_render(Menu *m, SDL_Renderer *renderer, int w, int h, float pr) {
     fz_context *ctx = ui.ctx;
     float size   = MENU_FONT_PX * pr;
     float pad    = SDL_roundf(12.0f * pr);
@@ -128,34 +243,35 @@ static void menu_render(Menu *m, SDL_Renderer *renderer, int w, int h, float pr,
         pixmap_fill_rect(pix, 0, 0, w, h, theme.border);
         pixmap_fill_rect(pix, line, line, w - 2 * line, h - 2 * line, theme.panel);
         float top = SDL_roundf(4.0f * pr);
-        for (int i = 0; i < MENU_ROW_COUNT; i++) {
-            float row_h = menu_row_h(i, pr);
-            if (MENU_ROWS[i].kind == MENU_ROW_SEPARATOR) {
+        for (int i = 0; i < m->row_count; i++) {
+            float row_h = menu_row_h(m, i, pr);
+            if (m->rows[i].kind == MENU_ROW_SEPARATOR) {
                 pixmap_fill_rect(pix, line, (int)(top + row_h / 2.0f), w - 2 * line, line, theme.border);
-            } else if (MENU_ROWS[i].item == m->hover && menu_item_enabled(m->hover, has_doc)) {
+            } else if (m->rows[i].item == m->hover && menu_item_enabled(m, m->hover)) {
                 pixmap_fill_rect(pix, line, (int)top, w - 2 * line, (int)row_h, theme.selected);
             }
             top += row_h;
         }
         dev = fz_new_draw_device(ctx, fz_identity, pix);
         top = SDL_roundf(4.0f * pr);
-        for (int i = 0; i < MENU_ROW_COUNT; i++) {
-            float row_h = menu_row_h(i, pr);
+        for (int i = 0; i < m->row_count; i++) {
+            const MenuRow *row = &m->rows[i];
+            float row_h = menu_row_h(m, i, pr);
             float baseline = top + row_h * 0.5f + size * 0.35f;
             float x = pad;
             uint32_t color = theme.text;
-            switch (MENU_ROWS[i].kind) {
+            switch (row->kind) {
             case MENU_ROW_SEPARATOR: break;
             case MENU_ROW_HEADING:   color = theme.dim; break;
-            case MENU_ROW_ITEM:      color = menu_item_enabled(MENU_ROWS[i].item, has_doc) ? theme.text : theme.dim; break;
+            case MENU_ROW_ITEM:      color = row->disabled ? theme.dim : theme.text; break;
             case MENU_ROW_RADIO:
-                menu_draw_radio(dev, pad + 5.5f * pr, top + row_h * 0.5f, pr, menu_item_checked(MENU_ROWS[i].item));
+                menu_draw_radio(dev, pad + 5.5f * pr, top + row_h * 0.5f, pr, menu_item_checked(row->item));
                 x += indent;
                 break;
             }
-            ui_draw_text(dev, MENU_ROWS[i].label, -1, x, baseline, size, color);
-            float keys_w = ui_text_width(MENU_ROWS[i].keys, -1, size);
-            ui_draw_text(dev, MENU_ROWS[i].keys, -1, (float)w - pad - keys_w, baseline, size, theme.dim);
+            ui_draw_text(dev, row->label, -1, x, baseline, size, color);
+            float keys_w = ui_text_width(row->keys, -1, size);
+            ui_draw_text(dev, row->keys, -1, (float)w - pad - keys_w, baseline, size, theme.dim);
             top += row_h;
         }
         fz_close_device(ctx, dev);
@@ -171,14 +287,14 @@ static void menu_render(Menu *m, SDL_Renderer *renderer, int w, int h, float pr,
     }
 }
 
-static void menu_draw(Menu *m, SDL_Renderer *renderer, SDL_FRect rect, float pr, bool has_doc) {
+static void menu_draw(Menu *m, SDL_Renderer *renderer, SDL_FRect rect, float pr) {
     int w = (int)rect.w, h = (int)rect.h;
     if (w < 1 || h < 1) return;
     char key[sizeof(m->drawn)];
-    snprintf(key, sizeof(key), "%d %d %d %.3f %d %d %d %d", w, h, m->hover, pr, has_doc, theme.dark,
+    snprintf(key, sizeof(key), "%d %d %d %.3f %u %d %d %d", w, h, m->hover, pr, m->version, theme.dark,
              theme_ui_mode, theme_doc_mode);
     if (strcmp(key, m->drawn) != 0 || !m->texture) {
-        menu_render(m, renderer, w, h, pr, has_doc);
+        menu_render(m, renderer, w, h, pr);
         memcpy(m->drawn, key, sizeof(key));
     }
     if (!m->texture) return;
