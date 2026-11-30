@@ -41,13 +41,17 @@ static int sidebar_width(float width, int out_w, float pr) {
     return (int)SDL_roundf(sidebar_clamp_width(width, (int)((float)out_w / pr)) * pr);
 }
 
-static void outline_append(Reader *r, fz_outline *o, int depth, int parent, int *cap) {
+// How many entries the outline tree `o` has, subtrees included.
+static int outline_size(fz_outline *o) {
+    int n = 0;
+    for (; o; o = o->next) n += 1 + outline_size(o->down);
+    return n;
+}
+
+// Append `o` and its subtrees to r->outline, which has room for them.
+static void outline_append(Reader *r, fz_outline *o, int depth, int parent) {
     fz_context *ctx = r->ctx;
     for (; o; o = o->next) {
-        if (r->outline_count == *cap) {
-            *cap = *cap ? *cap * 2 : 64;
-            r->outline = realloc(r->outline, *cap * sizeof(*r->outline));
-        }
         int i = r->outline_count++;
 
         // PDFs give the page directly; EPUBs give a link to resolve.
@@ -67,14 +71,14 @@ static void outline_append(Reader *r, fz_outline *o, int depth, int parent, int 
         }
 
         r->outline[i] = (OutlineItem){
-            .title  = strdup(o->title ? o->title : ""),
+            .title  = arena_strdup(&r->arena, o->title ? o->title : ""),
             .depth  = depth,
             .parent = parent,
             .page   = page,
             .y      = strip_y,
             .open   = o->is_open,
         };
-        outline_append(r, o->down, depth + 1, i, cap);
+        outline_append(r, o->down, depth + 1, i);
         r->outline[i].end = r->outline_count;
     }
 }
@@ -95,8 +99,8 @@ static void outline_load(Reader *r) {
     fz_var(root);
     fz_try(ctx) {
         root = fz_load_outline(ctx, r->doc);
-        int cap = 0;
-        outline_append(r, root, 0, -1, &cap);
+        r->outline = arena_push(&r->arena, outline_size(root) * sizeof(*r->outline));
+        outline_append(r, root, 0, -1);
     }
     fz_always(ctx) {
         fz_drop_outline(ctx, root);
@@ -105,7 +109,7 @@ static void outline_load(Reader *r) {
         fprintf(stderr, "warning: could not load table of contents: %s\n", fz_caught_message(ctx));
         fz_ignore_error(ctx); // reported above; tells mupdf it's handled
     }
-    r->outline_visible = malloc(SDL_max(1, r->outline_count) * sizeof(int));
+    r->outline_visible = arena_push(&r->arena, r->outline_count * sizeof(*r->outline_visible));
     outline_update_visible(r);
 }
 

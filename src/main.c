@@ -92,6 +92,7 @@ static bool in_flatpak(void) {
     return access("/.flatpak-info", F_OK) == 0;
 }
 
+#include "arena.c"
 #include "theme.c" // early: page rendering recolors for the dark theme
 
 // The app's identity on the desktop. APP_ID must match the .desktop file's
@@ -219,6 +220,12 @@ typedef struct {
     int page_count;
     char path[PATH_MAX];
     char error[512]; // why reader_open failed
+
+    // Everything below that lives exactly as long as the document (page
+    // arrays, page labels, the table of contents) comes from here, and
+    // reader_close frees it in one go. (Not the mupdf objects those arrays
+    // point to: mupdf has its own allocator, so those are dropped one by one.)
+    Arena arena;
 
     // Layout, in document points (1/72 inch), computed once on open.
     fz_rect *page_bounds; // [page_count]
@@ -348,11 +355,12 @@ static fz_rect measure_page(fz_context *ctx, fz_document *doc, int i) {
         return false;
     }
 
-    r->page_bounds = calloc(r->page_count, sizeof(*r->page_bounds));
-    r->page_top    = calloc(r->page_count, sizeof(*r->page_top));
-    r->stext       = calloc(r->page_count, sizeof(*r->stext));
-    r->links       = calloc(r->page_count, sizeof(*r->links));
-    r->links_loaded = calloc(r->page_count, sizeof(*r->links_loaded));
+    Arena *a = &r->arena;
+    r->page_bounds  = arena_push(a, r->page_count * sizeof(*r->page_bounds));
+    r->page_top     = arena_push(a, r->page_count * sizeof(*r->page_top));
+    r->stext        = arena_push(a, r->page_count * sizeof(*r->stext));
+    r->links        = arena_push(a, r->page_count * sizeof(*r->links));
+    r->links_loaded = arena_push(a, r->page_count * sizeof(*r->links_loaded));
 
     // Measure every page so we know where each one sits in the strip.
     float y = 0.0f;
@@ -373,11 +381,11 @@ static fz_rect measure_page(fz_context *ctx, fz_document *doc, int i) {
     r->is_pdf = pdf != nullptr;
     fz_try(ctx) {
         if (pdf && pdf_dict_getp(ctx, pdf_trailer(ctx, pdf), "Root/PageLabels")) {
-            r->page_labels = calloc(r->page_count, sizeof(*r->page_labels));
+            r->page_labels = arena_push(a, r->page_count * sizeof(*r->page_labels));
             for (int i = 0; i < r->page_count; i++) {
                 char label[64] = "";
                 pdf_page_label(ctx, pdf, i, label, sizeof(label));
-                r->page_labels[i] = strdup(label);
+                r->page_labels[i] = arena_strdup(a, label);
             }
         }
     }
@@ -939,23 +947,12 @@ static void reader_close(Reader *r) {
         fz_drop_document(r->ctx, r->doc);
         fz_drop_context(r->ctx);
     }
-    free(r->page_bounds);
-    free(r->page_top);
-    free(r->stext);
     if (r->ctx && r->links) {
         for (int i = 0; i < r->page_count; i++) fz_drop_link(r->ctx, r->links[i]);
     }
-    free(r->links);
-    free(r->links_loaded);
     free(r->search.hits);
     free(r->search.quads);
-    for (int i = 0; i < r->outline_count; i++) free(r->outline[i].title);
-    free(r->outline);
-    free(r->outline_visible);
-    if (r->page_labels) {
-        for (int i = 0; i < r->page_count; i++) free(r->page_labels[i]);
-        free(r->page_labels);
-    }
+    arena_release(&r->arena);
     *r = (Reader){};
 }
 
