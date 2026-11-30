@@ -15,6 +15,8 @@
 //   Left-drag                 select text (can span pages)
 //   Double / triple click     select a word / line (drag to extend by words / lines)
 //   Click a link              follow it (web links open in the browser)
+//   Ctrl+click a link         open where it goes in a new pane to the right
+//   Ctrl+Shift+click a link   the same, in a new pane below
 //   Alt+Left / Alt+Right      back / forward through jumps, also to the document this pane
 //                             showed before Ctrl+O / Ctrl+R (like vim's jumplist; also
 //                             the mouse's back/forward buttons and the toolbar arrows)
@@ -1602,6 +1604,7 @@ int main(int argc, char **argv) {
     SDL_FRect tip_at = {};         // what the mouse is on that has a tooltip (w = 0: nothing)
     Uint64 tip_since = 0;          // since when; the tooltip shows TOOLTIP_DELAY_MS later
     fz_link *described_link = nullptr; // link whose description is in link_text
+    enum split described_split = SPLIT_NONE; // and the split a click would make then
     char link_text[1024] = "";
     fz_link *pressed_link = nullptr;   // link under a left button press, followed on release
     SDL_Cursor *cursor_shown = nullptr;
@@ -1751,9 +1754,17 @@ int main(int argc, char **argv) {
                 over_text = reader_text_at(hover->reader, pos);
             }
         }
-        if (hover_link != described_link) {
+        // Holding Ctrl (and Shift) changes what a click does: say so.
+        SDL_Keymod mods = SDL_GetModState();
+        enum split link_split = !(mods & SDL_KMOD_CTRL) ? SPLIT_NONE : (mods & SDL_KMOD_SHIFT) ? SPLIT_H : SPLIT_V;
+        if (hover_link != described_link || link_split != described_split) {
             described_link = hover_link;
-            if (hover_link) link_description(hover->reader, hover_link, link_text, sizeof(link_text));
+            described_split = link_split;
+            if (hover_link) {
+                const char *note = link_split == SPLIT_V ? "  (open in vertical split)"
+                                 : link_split == SPLIT_H ? "  (open in horizontal split)" : "";
+                link_description(hover->reader, hover_link, note, link_text, sizeof(link_text));
+            }
         }
         // Buttons that light up under the mouse: tab close buttons, and
         // previous / next match.
@@ -2278,7 +2289,23 @@ int main(int argc, char **argv) {
                         reader->sel_anchor.p.y == reader->sel_head.p.y) {
                         reader->has_selection = false;
                         if (pressed_link && reader_link_at(reader, reader->sel_head) == pressed_link) {
-                            reader_follow_link(reader, pressed_link);
+                            // Ctrl+click an internal link: its destination in a new
+                            // pane, as Ctrl+Enter (Ctrl+Shift: below) and then
+                            // following it there would, but with the sidebar
+                            // closed. If the pane is too small to split, follow
+                            // it here.
+                            SDL_Keymod mod = SDL_GetModState();
+                            float y = -1.0f;
+                            if ((mod & SDL_KMOD_CTRL) && !fz_is_external_link(reader->ctx, pressed_link->uri)) {
+                                y = reader_link_target(reader, pressed_link, nullptr);
+                            }
+                            if (y >= 0.0f && tab_split(tab, (mod & SDL_KMOD_SHIFT) ? SPLIT_H : SPLIT_V, divider, pane_min)) {
+                                // Just the destination there, without the sidebar.
+                                tab->focus->reader->sidebar_open = false;
+                                reader_jump(tab->focus->reader, y);
+                            } else {
+                                reader_follow_link(reader, pressed_link);
+                            }
                         }
                     }
                 }

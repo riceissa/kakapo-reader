@@ -6,6 +6,9 @@
 // internal links jump within the document; http(s) and mailto links open
 // with xdg-open. Other schemes (file:, javascript:, ...) are ignored so a
 // document can't make us launch arbitrary things.
+// Ctrl+click on an internal link splits the pane (Ctrl+Shift+click: below)
+// and follows it in the new pane (sidebar closed), leaving this one where
+// it was. While Ctrl is held, the status label says which split it opens.
 //
 // Jumps are recorded per pane, so Alt+Left / Alt+Right, the mouse's
 // back/forward buttons and the toolbar's arrows go back and forth like a
@@ -183,14 +186,15 @@ static void reader_follow_link(Reader *r, const fz_link *l) {
     if (y >= 0.0f) reader_jump(r, y);
 }
 
-// What the status label says for a link.
-static void link_description(Reader *r, const fz_link *l, char *out, size_t size) {
+// What the status label says for a link. `note` follows an internal link's
+// page: what a click does now, if not the usual (e.g. with Ctrl held).
+static void link_description(Reader *r, const fz_link *l, const char *note, char *out, size_t size) {
     if (fz_is_external_link(r->ctx, l->uri)) {
         snprintf(out, size, "%s%s", l->uri, link_is_openable(l->uri) ? "" : "  (won't open)");
         return;
     }
     int page = -1;
-    if (reader_link_target(r, l, &page) >= 0.0f) snprintf(out, size, "Page %d", page + 1);
+    if (reader_link_target(r, l, &page) >= 0.0f) snprintf(out, size, "Page %d%s", page + 1, note);
     else snprintf(out, size, "Broken link");
 }
 
