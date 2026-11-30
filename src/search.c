@@ -21,6 +21,8 @@ static bool search_scanning(const Reader *r) {
 static void search_reset(Search *s) {
     arena_reset(&s->hit_arena);
     arena_reset(&s->quad_arena);
+    s->hits  = arena_append(&s->hit_arena, 0); // both grow as hits are appended
+    s->quads = arena_append(&s->quad_arena, 0);
     s->hit_count = 0;
     s->quad_count = 0;
     s->scanned = 0;
@@ -53,7 +55,6 @@ static int search_collect_hit(fz_context *ctx, void *opaque, int num_quads, fz_q
     if (num_quads <= 0) return 0;
 
     fz_quad *dst = arena_append(&s->quad_arena, num_quads * sizeof(*dst));
-    s->quads = (fz_quad *)s->quad_arena.base;
     float top = quads[0].ul.y;
     for (int q = 0; q < num_quads; q++) {
         dst[q] = quads[q];
@@ -61,7 +62,6 @@ static int search_collect_hit(fz_context *ctx, void *opaque, int num_quads, fz_q
     }
     fz_rect bounds = c->r->page_bounds[c->page];
     SearchHit *hit = arena_append(&s->hit_arena, sizeof(*hit));
-    s->hits = (SearchHit *)s->hit_arena.base;
     s->hit_count++;
     *hit = (SearchHit){
         .page       = c->page,
