@@ -1,11 +1,18 @@
 // Light/dark theme. #included from main.c (before ui.c).
 //
-// Follows the desktop's light/dark preference, which SDL reads from the
-// Settings portal (GNOME's color-scheme: 'prefer-dark' is dark, 'default'
-// and 'prefer-light' are light). The portal works the same inside a
-// Flatpak sandbox. Set READER_THEME=dark or READER_THEME=light to
-// override; it's read each time the theme is, so a test can change it and
-// push SDL_EVENT_SYSTEM_THEME_CHANGED to switch live.
+// Two settings, each Auto, Light or Dark (the toolbar menu; saved by
+// settings.c): one for the interface (`theme`: toolbar, tabs, sidebar,
+// dialogs, the background between pages, the title bar) and one for the
+// pages (`doc_theme`: page recoloring and the text selection), so a
+// document that looks wrong dark can stay light. Auto follows the
+// desktop's light/dark preference, for each on its own.
+//
+// The desktop's preference SDL reads from the Settings portal (GNOME's
+// color-scheme: 'prefer-dark' is dark, 'default' and 'prefer-light' are
+// light). The portal works the same inside a Flatpak sandbox. Set
+// READER_THEME=dark or READER_THEME=light to stand in for it; it's read
+// each time the theme is, so a test can change it and push
+// SDL_EVENT_SYSTEM_THEME_CHANGED to switch live.
 //
 // Changes: SDL sends SDL_EVENT_SYSTEM_THEME_CHANGED, but while we sleep in
 // SDL_WaitEvent it only looks at D-Bus every 3 seconds. So a thread of
@@ -20,14 +27,20 @@
 // (the same thing Emacs 31's pure GTK build does), reaching the GTK the
 // plugin already loaded with dlopen(RTLD_NOLOAD). No GTK, no effect.
 //
-// In a Flatpak that wasn't enough. Ubuntu's dark style also switches the
-// GTK theme to Yaru-dark (or Yaru-<accent>-dark), which GTK in the
-// sandbox reads from the portal. But a sandbox only has the GTK themes
-// installed as Flatpak extensions (org.gtk.Gtk3theme.*), usually just the
-// light one, and for a missing theme GTK falls back to plain Adwaita,
-// dropping the dark preference: a light title bar. So there we pick the
-// nearest installed theme ourselves (theme_gtk_pick): Yaru-dark becomes
-// Yaru, which with the dark preference is dark too.
+// That isn't enough: Ubuntu's dark style also switches the GTK theme to
+// Yaru-dark (or Yaru-<accent>-dark), which is dark with or without the
+// preference. So we set the GTK theme too (theme_gtk_pick): for a light
+// interface on a dark desktop, Yaru-dark becomes Yaru. Setting it
+// ourselves also means the title bar changes when we hear of the
+// desktop's change, not a second or two later when GTK does.
+//
+// In a Flatpak GTK reads the theme from the portal, but a sandbox only
+// has the GTK themes installed as Flatpak extensions
+// (org.gtk.Gtk3theme.*), usually just the light one, and for a missing
+// theme GTK falls back to plain Adwaita, dropping the dark preference: a
+// light title bar. So there we pick the nearest installed theme: for a
+// dark interface too, Yaru-dark becomes Yaru, which with the dark
+// preference is dark.
 //
 // The plugin also draws the cursor over the title bar, in the desktop's
 // cursor theme, which Ubuntu's libdecor reads from the Settings portal.
@@ -36,7 +49,7 @@
 // built-in cursor. So in a Flatpak we read them from the portal and set
 // those before SDL_Init, which starts libdecor (theme_cursor_for_title_bar).
 //
-// In the dark theme pages are recolored after rendering: white paper
+// In the dark document theme pages are recolored after rendering: white paper
 // becomes a soft near-black and black ink a soft off-white (not a plain
 // inversion, which is harshly contrasted), keeping the hue of colored
 // content.
@@ -106,24 +119,45 @@ static const Theme THEME_DARK = {
     .ink          = 0xD2D0CC, // off-white, slightly warm
 };
 
-static Theme theme = THEME_LIGHT;
+enum theme_mode : int {
+    THEME_MODE_AUTO, // the desktop's preference
+    THEME_MODE_LIGHT,
+    THEME_MODE_DARK,
+};
 
-static void theme_set(bool dark) {
-    theme = dark ? THEME_DARK : THEME_LIGHT;
-}
+static enum theme_mode theme_ui_mode  = THEME_MODE_AUTO;
+static enum theme_mode theme_doc_mode = THEME_MODE_AUTO;
+
+static Theme theme     = THEME_LIGHT; // the interface
+static Theme doc_theme = THEME_LIGHT; // the pages
 
 // The portal's color-scheme as our listener last heard it (0 no
 // preference, 1 prefer dark, 2 prefer light), or -1 before any change.
 static atomic_int theme_portal_scheme = -1;
 
-// Whether the theme should be dark now: READER_THEME if set, else the
+// Whether the desktop prefers dark now: READER_THEME if set, else the
 // desktop's preference (light if there's none). Call after SDL_Init.
-static bool theme_want_dark(void) {
+static bool theme_system_dark(void) {
     const char *forced = getenv("READER_THEME");
     if (forced && forced[0]) return strcmp(forced, "dark") == 0;
     int scheme = atomic_load(&theme_portal_scheme);
     if (scheme >= 0) return scheme == 1;
     return SDL_GetSystemTheme() == SDL_SYSTEM_THEME_DARK;
+}
+
+typedef struct {
+    bool ui, doc; // which of the two changed
+} ThemeChange;
+
+// Point `theme` and `doc_theme` at what the modes and the desktop say now.
+static ThemeChange theme_update(void) {
+    bool system = theme_system_dark();
+    bool ui  = theme_ui_mode  == THEME_MODE_AUTO ? system : theme_ui_mode  == THEME_MODE_DARK;
+    bool doc = theme_doc_mode == THEME_MODE_AUTO ? system : theme_doc_mode == THEME_MODE_DARK;
+    ThemeChange c = { .ui = ui != theme.dark, .doc = doc != doc_theme.dark };
+    theme     = ui  ? THEME_DARK : THEME_LIGHT;
+    doc_theme = doc ? THEME_DARK : THEME_LIGHT;
+    return c;
 }
 
 // The few libdbus functions we need. Its types are opaque pointers here,
@@ -320,11 +354,21 @@ static bool theme_gtk_exists(const char *name) {
     return false;
 }
 
-// The installed GTK theme nearest to name, into out: name itself, else
-// without a "-dark" ending (Yaru-blue-dark: Yaru-blue), else up to the
-// first '-' (Yaru), else Adwaita. The dark preference supplies the dark.
-static void theme_gtk_pick(const char *name, char *out, size_t size) {
+// The GTK theme for the title bar, into out, from the desktop's (name).
+// For a light one, name without a "-dark" ending (Yaru-dark: Yaru) if
+// that's installed: the desktop's dark style picks a dark theme, which
+// stays dark even without the dark preference. Then, if that isn't
+// installed (a Flatpak), the nearest one that is: without a "-dark"
+// ending (Yaru-blue-dark: Yaru-blue), else up to the first '-' (Yaru),
+// else Adwaita. The dark preference supplies the dark.
+static void theme_gtk_pick(const char *name, bool dark, char *out, size_t size) {
     snprintf(out, size, "%s", name);
+    size_t n = strlen(out);
+    if (!dark && n > 5 && strcmp(out + n - 5, "-dark") == 0) {
+        out[n - 5] = 0;
+        if (theme_gtk_exists(out)) return;
+        out[n - 5] = '-';
+    }
     if (theme_gtk_exists(out)) return;
     size_t len = strlen(out);
     if (len > 5 && strcmp(out + len - 5, "-dark") == 0) {
@@ -354,16 +398,21 @@ static void theme_sync_title_bar(bool dark) {
     if (settings && object_set) {
         object_set(settings, "gtk-application-prefer-dark-theme", dark ? 1 : 0, (char *)nullptr);
     }
-    // In a Flatpak, replace a missing theme (see the top of the file).
-    // Every time, and set by us (which outranks the desktop's value), so
-    // a theme change GTK hears of after this can't undo it. First drop
-    // our last choice to see the desktop's current theme again.
-    if (settings && object_set && object_get && reset_property && g_free && in_flatpak()) {
+    // The theme itself (theme_gtk_pick): the light variant of a dark
+    // one for a light interface, and in a Flatpak an installed one (see
+    // the top of the file). Every time, and set by us (which outranks the
+    // desktop's value), so a theme change GTK hears of after this can't
+    // undo it: the interface can be set lighter or darker than the
+    // desktop, and GTK hears of the desktop's changes a second or two
+    // after we do. First drop our last choice to see the desktop's
+    // theme again (perhaps not yet its newest: either way the light or
+    // dark variant comes out of the same family).
+    if (settings && object_set && object_get && reset_property && g_free) {
         reset_property(settings, "gtk-theme-name");
         char *name = nullptr;
         object_get(settings, "gtk-theme-name", &name, (char *)nullptr);
         char pick[256];
-        theme_gtk_pick(name ? name : "Adwaita", pick, sizeof pick);
+        theme_gtk_pick(name ? name : "Adwaita", dark, pick, sizeof pick);
         object_set(settings, "gtk-theme-name", pick, (char *)nullptr);
         g_free(name);
     }
@@ -375,12 +424,12 @@ static void theme_sync_title_bar(bool dark) {
 // pixels); its difference from gray is added back on, so colored text and
 // figures keep their hue instead of flipping to the opposite color.
 static void theme_recolor_pixmap(fz_pixmap *pix) {
-    if (!theme.dark || pix->n < 3) return;
+    if (!doc_theme.dark || pix->n < 3) return;
     // What each gray level becomes, per channel, worked out once rather
     // than per pixel: a page has millions of pixels, and this runs for
     // every page rendered (each tab switch, zoom, scroll to a new page).
-    int paper[3] = { (theme.paper >> 16) & 0xFF, (theme.paper >> 8) & 0xFF, theme.paper & 0xFF };
-    int ink[3]   = { (theme.ink >> 16) & 0xFF,   (theme.ink >> 8) & 0xFF,   theme.ink & 0xFF };
+    int paper[3] = { (doc_theme.paper >> 16) & 0xFF, (doc_theme.paper >> 8) & 0xFF, doc_theme.paper & 0xFF };
+    int ink[3]   = { (doc_theme.ink >> 16) & 0xFF,   (doc_theme.ink >> 8) & 0xFF,   doc_theme.ink & 0xFF };
     unsigned char base[3][256];
     for (int c = 0; c < 3; c++) {
         for (int lum = 0; lum < 256; lum++) base[c][lum] = (unsigned char)(ink[c] + (paper[c] - ink[c]) * lum / 255);

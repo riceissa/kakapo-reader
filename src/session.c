@@ -34,16 +34,18 @@
 constexpr char SESSION_DIR[]        = "kakapo-reader";
 constexpr char SESSION_LEGACY_DIR[] = "document-reader"; // the app's name before
 
-// Fills `out` with the session file path in folder `name` under the state
-// directory (and creates the folder if `create`).
-static bool session_path_in(const char *name, char *out, size_t size, bool create) {
+// Fills `out` with the path of `file` in folder `name` under an XDG base
+// directory: $<env> (if absolute), else ~/<fallback>. Creates the folder
+// if `create`. Also used by settings.c.
+static bool xdg_path(const char *env, const char *fallback, const char *name, const char *file,
+                     char *out, size_t size, bool create) {
     char dir[PATH_MAX];
-    const char *state = getenv("XDG_STATE_HOME");
-    const char *home  = getenv("HOME");
-    if (state && state[0] == '/') {
-        snprintf(dir, sizeof(dir), "%s", state);
+    const char *base = getenv(env);
+    const char *home = getenv("HOME");
+    if (base && base[0] == '/') {
+        snprintf(dir, sizeof(dir), "%s", base);
     } else if (home && home[0]) {
-        snprintf(dir, sizeof(dir), "%s/.local/state", home);
+        snprintf(dir, sizeof(dir), "%s/%s", home, fallback);
     } else {
         return false;
     }
@@ -62,8 +64,13 @@ static bool session_path_in(const char *name, char *out, size_t size, bool creat
             }
         }
     }
-    int n = snprintf(out, size, "%.*s/%s/session", (int)(PATH_MAX - 64), dir, name);
+    int n = snprintf(out, size, "%.*s/%s/%s", (int)(PATH_MAX - 64), dir, name, file);
     return n > 0 && (size_t)n < size;
+}
+
+// The session file path in folder `name` under the state directory.
+static bool session_path_in(const char *name, char *out, size_t size, bool create) {
+    return xdg_path("XDG_STATE_HOME", ".local/state", name, "session", out, size, create);
 }
 
 static bool session_path(char *out, size_t size, bool create) {

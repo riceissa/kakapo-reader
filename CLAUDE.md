@@ -92,8 +92,8 @@ To test the real event loop (tabs, dialogs, session), run `reader_main`
 on the main thread and push `SDL_EVENT_KEY_DOWN`/`SDL_EVENT_TEXT_INPUT`
 events with `SDL_PushEvent` from a second thread. Key events need a
 `scancode`: shortcuts are read from it (`event_key`). Always set
-`XDG_STATE_HOME` to a scratch folder so tests never overwrite the user's
-real session file, and `XDG_RUNTIME_DIR` to a short scratch folder (e.g.
+`XDG_STATE_HOME` and `XDG_CONFIG_HOME` to scratch folders so tests never
+overwrite the user's real session and settings files, and `XDG_RUNTIME_DIR` to a short scratch folder (e.g.
 `build/test-run`; a socket path must fit in 108 bytes) so a test reader
 never hands its files to the user's running reader (single instance, see
 single_instance.c).
@@ -105,7 +105,9 @@ afterwards). Stop it by the PID from `flatpak ps --columns=child-pid,application
 (that's bwrap; `kill -TERM` its child, the reader, so it saves). Never
 `pkill` by name: that hits the user's own reader too.
 
-The theme follows GNOME's `color-scheme` (via SDL and the Settings
-portal). Never change that setting from a test (it changes the user's
-desktop). Use `READER_THEME=dark|light` to force a theme. To test live
-switching, change `READER_THEME` and push `SDL_EVENT_SYSTEM_THEME_CHANGED`.
+The interface and document themes are each Auto, Light or Dark (saved in
+`$XDG_CONFIG_HOME/kakapo-reader/settings`); Auto follows GNOME's
+`color-scheme` (via SDL and the Settings portal). Never change that
+setting from a test (it changes the user's desktop). Use
+`READER_THEME=dark|light` to stand in for it. To test live switching,
+change `READER_THEME` and push `SDL_EVENT_SYSTEM_THEME_CHANGED`.

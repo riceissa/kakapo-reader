@@ -47,6 +47,8 @@
 //   Ctrl+G / Ctrl+Shift+G     next/previous search match (also F3 / Shift+F3, and
 //                             the arrow buttons right of the search box)
 //   F12, toolbar button       toggle the table of contents sidebar (per pane)
+//   I                         switch the document theme between light and dark (the
+//                             toolbar menu also has Auto, and the interface theme; see theme.c)
 //   Drag the sidebar's edge   resize it (one width for all panes)
 //   Ctrl+D, toolbar menu      document properties: file, metadata, fonts (see properties.c)
 //   Ctrl+Q                    quit (tabs, panes and positions are saved; see session.c)
@@ -113,6 +115,7 @@ constexpr float WHEEL_STEP_PX  = 80.0f;  // one mouse wheel notch, in logical pi
                                          // (scaled up on HiDPI so it feels the same)
 constexpr int   PAGE_CACHE_SLOTS = 8;   // rendered pages kept as textures
 constexpr int   TOOLTIP_DELAY_MS = 500; // how long the mouse rests on something before its tooltip shows
+constexpr int   NOTICE_MS = 1500;       // how long a notice (e.g. the new document theme) stays up
 
 // Screen pixels per point at 100% zoom (on a normal-density display):
 // a point is 1/72 inch and desktop "logical" pixels are 1/96 inch.
@@ -796,13 +799,14 @@ static bool reader_selection_on_page(Reader *r, int i, fz_point *a, fz_point *b)
     return true;
 }
 
-// Selected text is highlighted per line. In the light theme, a translucent
-// blue goes over it. In the dark theme the page runs from theme.paper (the
-// background) to theme.ink (the text), as theme_recolor_pixmap made it;
-// there the selection remaps that range so the background becomes
-// theme.text_selection and the text pure white, like selected text in
-// other dark apps. That's out = k * page + offset per channel: a multiply
-// (SDL_BLENDMODE_MOD) then an add (SDL_BLENDMODE_ADD).
+// Selected text is highlighted per line. In the light document theme, a
+// translucent blue goes over it. In the dark one the page runs from
+// doc_theme.paper (the background) to doc_theme.ink (the text), as
+// theme_recolor_pixmap made it; there the selection remaps that range so
+// the background becomes doc_theme.text_selection and the text pure
+// white, like selected text in other dark apps. That's out = k * page +
+// offset per channel: a multiply (SDL_BLENDMODE_MOD) then an add
+// (SDL_BLENDMODE_ADD).
 static void reader_draw_selection(Reader *r, SDL_Renderer *renderer, int i, float page_x, float page_y) {
     fz_point a, b;
     if (!reader_selection_on_page(r, i, &a, &b)) return;
@@ -836,17 +840,17 @@ static void reader_draw_selection(Reader *r, SDL_Renderer *renderer, int i, floa
     static SDL_FRect frects[MAX_HIGHLIGHT_QUADS];
     for (int q = 0; q < count; q++) frects[q] = frect(rects[q]);
 
-    uint32_t c = theme.text_selection;
+    uint32_t c = doc_theme.text_selection;
     int sel[3] = { (c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF };
-    if (!theme.dark) {
+    if (!doc_theme.dark) {
         SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
-        SDL_SetRenderDrawColor(renderer, sel[0], sel[1], sel[2], theme.text_selection_alpha);
+        SDL_SetRenderDrawColor(renderer, sel[0], sel[1], sel[2], doc_theme.text_selection_alpha);
         SDL_RenderFillRects(renderer, frects, count);
     } else {
         // Per channel: paper -> sel and ink -> 255. k can't go over 1 (a
         // multiply only darkens), which just leaves the text a bit short of white.
-        int paper[3] = { (theme.paper >> 16) & 0xFF, (theme.paper >> 8) & 0xFF, theme.paper & 0xFF };
-        int ink[3]   = { (theme.ink >> 16) & 0xFF,   (theme.ink >> 8) & 0xFF,   theme.ink & 0xFF };
+        int paper[3] = { (doc_theme.paper >> 16) & 0xFF, (doc_theme.paper >> 8) & 0xFF, doc_theme.paper & 0xFF };
+        int ink[3]   = { (doc_theme.ink >> 16) & 0xFF,   (doc_theme.ink >> 8) & 0xFF,   doc_theme.ink & 0xFF };
         float k[3];
         int offset[3];
         for (int ch = 0; ch < 3; ch++) {
@@ -1401,6 +1405,7 @@ static const char *tab_title(const Reader *r) {
 }
 
 #include "session.c"
+#include "settings.c"
 #include "history.c"
 
 // Open `path` in a new tab and switch to it, or just switch to it if it's
@@ -1507,7 +1512,8 @@ int main(int argc, char **argv) {
         SDL_Quit();
         return single_instance_forward(argc, argv) ? 0 : 1;
     }
-    theme_set(theme_want_dark()); // and follow changes: SDL_EVENT_SYSTEM_THEME_CHANGED
+    settings_load();
+    theme_update(); // and follow changes: SDL_EVENT_SYSTEM_THEME_CHANGED
     theme_listen();
     FILE_PICKER_EVENT = SDL_RegisterEvents(1);
     bool use_picker = file_picker_wanted(); // the system picker instead of the overlay (see file_picker.c)
@@ -1589,6 +1595,10 @@ int main(int argc, char **argv) {
     SDL_Cursor *cursor_hand = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_POINTER);
     StatusLabel status_label = {};
     StatusLabel tooltip = {};      // under a toolbar box the mouse rests on
+    StatusLabel notice = {};       // a short message at the focused pane's top-left (I)
+    char notice_text[64] = "";
+    Uint64 notice_until = 0;       // shown until then (SDL_GetTicks)
+    bool theme_check = false;      // look at the theme again after these events
     SDL_FRect tip_at = {};         // what the mouse is on that has a tooltip (w = 0: nothing)
     Uint64 tip_since = 0;          // since when; the tooltip shows TOOLTIP_DELAY_MS later
     fz_link *described_link = nullptr; // link whose description is in link_text
@@ -1900,6 +1910,13 @@ int main(int argc, char **argv) {
             int bottom = (int)(tip_under.y + tip_under.h) + (int)SDL_roundf(26.0f * pixel_ratio);
             status_label_draw(&tooltip, renderer, tip_text, x, bottom, out_w - x - pad, pixel_ratio);
         }
+        Uint64 now = SDL_GetTicks();
+        if (now < notice_until) {
+            PaneGeometry g = pane_geometry(focus, win.sidebar_w, pixel_ratio);
+            int pad = (int)SDL_roundf(8.0f * pixel_ratio);
+            int bottom = g.view.y + pad + (int)SDL_roundf(22.0f * pixel_ratio); // status_label_draw's height
+            status_label_draw(&notice, renderer, notice_text, g.view.x + pad, bottom, g.view.w - 2 * pad, pixel_ratio);
+        }
         if (menu.open) menu_draw(&menu, renderer, menu_at, pixel_ratio, reader->doc != nullptr);
         if (props.active) props_draw(&props, renderer, out_w, out_h, pixel_ratio);
         if (open_dialog.active) open_dialog_draw(&open_dialog, renderer, out_w, out_h, pixel_ratio);
@@ -1909,9 +1926,16 @@ int main(int argc, char **argv) {
         // spin. Holding a key scrolls continuously via the OS key repeat.
         // The exception is a running search, which needs frames to progress.
         SDL_Event e;
-        // And a tooltip about to show needs a frame when its time comes.
+        // And a tooltip about to show, or a notice about to go, needs a
+        // frame when its time comes.
+        Sint64 wake_ms = -1;
+        if (tip_text && !show_tip) wake_ms = (Sint64)(TOOLTIP_DELAY_MS - tip_age) + 1;
+        if (now < notice_until) {
+            Sint64 left = (Sint64)(notice_until - now) + 1;
+            wake_ms = wake_ms < 0 ? left : SDL_min(wake_ms, left);
+        }
         bool have_event = scanning ? SDL_PollEvent(&e)
-                        : tip_text && !show_tip ? SDL_WaitEventTimeout(&e, (int)(TOOLTIP_DELAY_MS - tip_age) + 1)
+                        : wake_ms >= 0 ? SDL_WaitEventTimeout(&e, (Sint32)wake_ms)
                         : wait_event(&e);
         if (have_event) do {
             if (tab_count == 0) break;
@@ -2012,28 +2036,7 @@ int main(int argc, char **argv) {
                     tab_bar.dirty = true;
                 }
                 break;
-            case SDL_EVENT_SYSTEM_THEME_CHANGED:
-                if (theme.dark != theme_want_dark()) {
-                    // Everything drawn ahead of time is in the old colors.
-                    theme_set(!theme.dark);
-                    theme_sync_title_bar(theme.dark);
-                    // libdecor repaints the title bar when the title changes,
-                    // so change it; the real title is set again this frame.
-                    SDL_SetWindowTitle(window, "");
-                    shown_title[0] = 0;
-                    for (int i = 0; i < tab_count; i++) {
-                        for (Pane *p = pane_first_leaf(tabs[i].root); p; p = pane_next_leaf(p)) {
-                            reader_invalidate_cache(p->reader);
-                            p->sidebar.drawn[0] = 0;
-                        }
-                    }
-                    tab_bar.dirty = true;
-                    toolbar.drawn[0] = 0;
-                    menu.drawn[0] = 0;
-                    props.dirty = true;
-                    open_dialog.dirty = true;
-                }
-                break;
+            case SDL_EVENT_SYSTEM_THEME_CHANGED: theme_check = true; break;
             case SDL_EVENT_MOUSE_WHEEL: {
                 if (props.active) {
                     float dy = e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y;
@@ -2078,10 +2081,21 @@ int main(int argc, char **argv) {
                 // The open menu: a click runs an entry, or (anywhere else,
                 // the menu button too) just closes it.
                 if (menu.open) {
-                    int item = menu_item_at(menu_at, pixel_ratio, bx, by);
+                    enum menu_item item = menu_item_at(menu_at, pixel_ratio, bx, by);
+                    // A heading or separator leaves it open.
+                    if (e.button.button == SDL_BUTTON_LEFT && item == MENU_NONE && point_in_frect(bx, by, menu_at)) break;
                     menu.open = false;
-                    if (e.button.button == SDL_BUTTON_LEFT && reader->doc) {
-                        if (item == MENU_PROPERTIES) props_begin(&props, reader);
+                    if (e.button.button != SDL_BUTTON_LEFT || !menu_item_enabled(item, reader->doc != nullptr)) break;
+                    if (item == MENU_PROPERTIES) props_begin(&props, reader);
+                    if (item >= MENU_UI_AUTO && item <= MENU_UI_DARK) {
+                        theme_ui_mode = (enum theme_mode)(item - MENU_UI_AUTO);
+                        settings_save();
+                        theme_check = true;
+                    }
+                    if (item >= MENU_DOC_AUTO && item <= MENU_DOC_DARK) {
+                        theme_doc_mode = (enum theme_mode)(item - MENU_DOC_AUTO);
+                        settings_save();
+                        theme_check = true;
                     }
                     break;
                 }
@@ -2342,6 +2356,15 @@ int main(int argc, char **argv) {
                 switch (key) {
                 case SDLK_F3: search_move(reader, (e.key.mod & SDL_KMOD_SHIFT) ? -1 : 1); break;
                 case SDLK_F12: reader->sidebar_open = !reader->sidebar_open; break;
+                case SDLK_I:
+                    // Light <-> dark (from Auto, the opposite of what it shows).
+                    theme_doc_mode = doc_theme.dark ? THEME_MODE_LIGHT : THEME_MODE_DARK;
+                    settings_save();
+                    theme_check = true;
+                    snprintf(notice_text, sizeof(notice_text), "Document theme: %s",
+                             theme_doc_mode == THEME_MODE_DARK ? "Dark" : "Light");
+                    notice_until = SDL_GetTicks() + NOTICE_MS;
+                    break;
                 // Zoom without Ctrl too. + is Shift+= on most layouts (SDLK_EQUALS).
                 case SDLK_EQUALS: case SDLK_PLUS: case SDLK_KP_PLUS:
                     if (reader->doc) reader_set_zoom(reader, zoom_step(reader->zoom, +1), view_h);
@@ -2381,6 +2404,31 @@ int main(int argc, char **argv) {
                 described_link = nullptr;
             }
         } while (SDL_PollEvent(&e));
+
+        // A theme setting or the desktop's preference changed: whatever was
+        // drawn ahead of time is in the old colors.
+        if (theme_check) {
+            theme_check = false;
+            ThemeChange c = theme_update();
+            if (c.ui) {
+                theme_sync_title_bar(theme.dark);
+                // libdecor repaints the title bar when the title changes,
+                // so change it; the real title is set again next frame.
+                SDL_SetWindowTitle(window, "");
+                shown_title[0] = 0;
+                tab_bar.dirty = true;
+                toolbar.drawn[0] = 0;
+                menu.drawn[0] = 0;
+                props.dirty = true;
+                open_dialog.dirty = true;
+            }
+            for (int i = 0; i < tab_count; i++) {
+                for (Pane *p = pane_first_leaf(tabs[i].root); p; p = pane_next_leaf(p)) {
+                    if (c.doc) reader_invalidate_cache(p->reader);
+                    if (c.ui) p->sidebar.drawn[0] = 0;
+                }
+            }
+        }
     }
 
     single_instance_stop(); // new launches start their own reader from now on
