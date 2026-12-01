@@ -26,6 +26,20 @@ modules:
     buildsystem: simple
     build-commands:
       - make -j$FLATPAK_BUILDER_N_JOBS build=release HAVE_X11=no HAVE_GLUT=no prefix=/app install-libs
+      # The licenses of what MuPDF bundles into the reader (see NOTICE).
+      # flatpak-builder installs MuPDF's own COPYING by itself.
+      - |
+        for f in thirdparty/brotli/LICENSE thirdparty/extract/COPYING \
+                 thirdparty/freetype/LICENSE.TXT thirdparty/freetype/docs/FTL.TXT \
+                 thirdparty/gumbo-parser/COPYING thirdparty/harfbuzz/COPYING \
+                 thirdparty/jbig2dec/LICENSE thirdparty/lcms2/LICENSE \
+                 thirdparty/libjpeg/README thirdparty/mujs/COPYING \
+                 thirdparty/openjpeg/LICENSE thirdparty/zlib/LICENSE \
+                 resources/fonts/droid/NOTICE resources/fonts/han/LICENSE.txt \
+                 resources/fonts/noto/COPYING resources/fonts/sil/OFL.txt \
+                 resources/fonts/urw/OFL.txt; do
+          install -Dm644 "$f" "/app/share/licenses/$FLATPAK_ID/mupdf/${f#*/}"
+        done
     cleanup:
       - /include
       - /lib/*.a
@@ -47,12 +61,18 @@ modules:
       - install -Dm644 io.github.riceissa.kakapo-reader.desktop -t /app/share/applications
       - install -Dm644 io.github.riceissa.kakapo-reader.svg -t /app/share/icons/hicolor/scalable/apps
       - install -Dm644 io.github.riceissa.kakapo-reader.metainfo.xml -t /app/share/metainfo
+      # (flatpak-builder installs LICENSE by itself)
+      - install -Dm644 NOTICE -t /app/share/licenses/$FLATPAK_ID/kakapo-reader
     sources:
       - type: dir
         path: ../src
         dest: src
       - type: file
         path: ../build.sh
+      - type: file
+        path: ../LICENSE
+      - type: file
+        path: ../NOTICE
       - type: file
         path: ../assets/io.github.riceissa.kakapo-reader.svg
       - type: file

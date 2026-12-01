@@ -59,6 +59,9 @@ In the spirit of Casey Muratori / Jonathan Blow / Tsoding:
 - Plain C, one translation unit (`src/main.c`; extra files get `#include`d,
   not compiled separately). No build system beyond `build.sh` calling `cc`.
 - Few dependencies: mupdf, SDL3, libc. Don't add libraries without asking.
+  Licensing: our code is MIT (`LICENSE`); builds are AGPL-3.0-or-later
+  because of mupdf (`NOTICE`). A new dependency, or a change to what the
+  Flatpak bundles, goes in `NOTICE` and the manifest's license list.
 - Only use SDL3 functions available since SDL 3.2.0 (each one's header
   comment says "\since"), so it builds against any SDL3, including the
   Flatpak runtime's (3.2.x in Freedesktop SDK 25.08).
