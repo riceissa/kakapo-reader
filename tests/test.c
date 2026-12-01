@@ -1,0 +1,2599 @@
+// Tests for Kakapo Reader: the real reader, driven like a user would.
+//
+//   ./test.sh              build, make the test documents, run every test
+//   ./test.sh search tab   only the tests whose names contain "search" or "tab"
+//   ./test.sh --list       list the tests
+//
+// One binary (build/kakapo-test) holds the reader (src/main.c is
+// #included, its main renamed reader_main), the test documents
+// (make_docs.c) and the tests. Run without --one, it's the runner: it
+// writes the documents to build/test/docs and runs each test in a process
+// of its own (several at once), with its own state, settings and runtime
+// folders under build/test/out/<test>, so tests can't see each other or
+// touch the user's real session, settings or running reader.
+//
+// A test runs on a second thread. It starts the reader (launch), which
+// runs its real event loop on the main thread, and then pushes the events
+// a user's keyboard and mouse would (key, type, click, drag, wheel, ...).
+// Every input function waits until the reader has handled the events and
+// drawn the result; the reader then waits, parked inside
+// SDL_RenderPresent, while the test looks at its state (reader(), tabs,
+// the session file) and at the frame it drew (pixel()). See step().
+//
+// Some of SDL is stood in for, by macros over the names in src/main.c:
+// the mouse position and modifier keys are the test's (the offscreen
+// video driver has no real mouse), SDL_SetCursor records which cursor is
+// shown, and SDL_RenderPresent is where the reader parks.
+//
+// Links to web pages go to a fake xdg-open, which writes them to
+// build/test/out/<test>/xdg-open.log instead of opening a browser.
+//
+// When a check fails, the test goes on, and the frame at that moment is
+// saved to build/test/out/<test>/fail-<n>.png. screenshot("name") saves
+// one on purpose. The output of each test is in its folder's log.
+//
+// A test that needs the reader started twice (to see what a restart
+// restores) calls next_phase(): the test process starts over from the top
+// with phase one higher, in the same folders.
+
+#define _GNU_SOURCE // nftw, and what main.c wants
+#include <SDL3/SDL.h>
+#include <mupdf/fitz.h>
+#include <mupdf/pdf.h>
+#include <errno.h>
+#include <ftw.h>
+#include <limits.h>
+#include <signal.h>
+#include <spawn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+static SDL_MouseButtonFlags test_GetMouseState(float *x, float *y);
+static SDL_Keymod  test_GetModState(void);
+static SDL_Window *test_GetMouseFocus(void);
+static bool        test_RenderPresent(SDL_Renderer *renderer);
+static SDL_Cursor *test_CreateSystemCursor(SDL_SystemCursor id);
+static bool        test_SetCursor(SDL_Cursor *cursor);
+
+#define SDL_GetMouseState      test_GetMouseState
+#define SDL_GetModState        test_GetModState
+#define SDL_GetMouseFocus      test_GetMouseFocus
+#define SDL_RenderPresent      test_RenderPresent
+#define SDL_CreateSystemCursor test_CreateSystemCursor
+#define SDL_SetCursor          test_SetCursor
+#undef _DEFAULT_SOURCE // main.c defines it again
+#define main reader_main
+#include "../src/main.c"
+#undef main
+#undef SDL_GetMouseState
+#undef SDL_GetModState
+#undef SDL_GetMouseFocus
+#undef SDL_RenderPresent
+#undef SDL_CreateSystemCursor
+#undef SDL_SetCursor
+
+#include "make_docs.c"
+
+constexpr int    STEP_TIMEOUT_MS = 20000; // the reader must handle an input within this
+constexpr int    TEST_TIMEOUT_S  = 120;
+constexpr Uint32 SYNC_EVENT      = SDL_EVENT_LAST - 1; // a user event no one registers
+
+// Window size for every test (the offscreen screen is 1024 x 768).
+constexpr int WINDOW_W = 1000;
+constexpr int WINDOW_H = 740;
+
+static struct {
+    const char *name;  // the test running
+    int  phase;
+    char exe[PATH_MAX];
+    char base[PATH_MAX];  // build/test
+    char docs[PATH_MAX];  // the test documents: build/test/docs
+    char out[PATH_MAX];   // this test's folder
+    char runtime[64];     // its XDG_RUNTIME_DIR, short for the socket path
+
+    // The mouse and modifiers as the reader sees them (logical pixels).
+    float      mouse_x, mouse_y;
+    SDL_Keymod mods;
+    SDL_Cursor *cursors[SDL_SYSTEM_CURSOR_COUNT];
+    SDL_SystemCursor cursor; // shown now
+    float sidebar_w;         // the reader keeps it in main(); geometry() needs it
+
+    // Handshake between the test thread and the reader's main thread.
+    SDL_Semaphore *launch;  // test -> main: start the reader
+    SDL_Semaphore *parked;  // main -> test: parked in present, or the reader quit
+    SDL_Semaphore *resume;  // test -> main: go on
+    SDL_AtomicInt want_park;
+    bool launched, quit;
+    int  argc;
+    char *argv[16];
+    SDL_Renderer *renderer;
+    SDL_Surface  *frame;    // what the reader last drew, XRGB8888
+
+    int failures;
+} T;
+
+// --- Stand-ins for SDL -------------------------------------------------------
+
+static SDL_MouseButtonFlags test_GetMouseState(float *x, float *y) {
+    if (x) *x = T.mouse_x;
+    if (y) *y = T.mouse_y;
+    return 0;
+}
+
+static SDL_Keymod test_GetModState(void) {
+    return T.mods;
+}
+
+static SDL_Window *test_GetMouseFocus(void) {
+    return T.renderer ? SDL_GetRenderWindow(T.renderer) : nullptr;
+}
+
+static SDL_Cursor *test_CreateSystemCursor(SDL_SystemCursor id) {
+    SDL_Cursor *c = SDL_CreateSystemCursor(id);
+    if (!c) c = (SDL_Cursor *)(uintptr_t)(0x1000 + id); // offscreen has no cursors: any unique pointer
+    T.cursors[id] = c;
+    return c;
+}
+
+static bool test_SetCursor(SDL_Cursor *cursor) {
+    for (int i = 0; i < SDL_SYSTEM_CURSOR_COUNT; i++) {
+        if (T.cursors[i] == cursor) T.cursor = (SDL_SystemCursor)i;
+    }
+    if ((uintptr_t)cursor < 0x2000) return true;
+    return SDL_SetCursor(cursor);
+}
+
+// Whether the reader has more to do before what it shows is final.
+static bool reader_busy(void) {
+    if (tab_count == 0) return false;
+    for (Pane *p = pane_first_leaf(tabs[active_tab].root); p; p = pane_next_leaf(p)) {
+        if (search_scanning(p->reader)) return true;
+    }
+    return false;
+}
+
+// Every frame ends here. When the test is waiting (want_park) and the
+// reader has handled everything the test pushed (the sync event that
+// came last is gone from the queue), keep this frame and wait for the
+// test to go on.
+static bool test_RenderPresent(SDL_Renderer *renderer) {
+    T.renderer = renderer;
+    if (SDL_GetAtomicInt(&T.want_park) && !SDL_HasEvent(SYNC_EVENT) && !reader_busy()) {
+        SDL_SetAtomicInt(&T.want_park, 0);
+        SDL_Surface *s = SDL_RenderReadPixels(renderer, nullptr);
+        if (s) {
+            SDL_DestroySurface(T.frame);
+            T.frame = SDL_ConvertSurface(s, SDL_PIXELFORMAT_XRGB8888);
+            SDL_DestroySurface(s);
+        }
+        SDL_SignalSemaphore(T.parked);
+        SDL_WaitSemaphore(T.resume);
+    }
+    return SDL_RenderPresent(renderer);
+}
+
+// --- Checks ------------------------------------------------------------------
+
+static void screenshot(const char *name);
+
+static void fail(const char *file, int line, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    fprintf(stdout, "%s:%d: FAIL: ", file, line);
+    vfprintf(stdout, fmt, ap);
+    fprintf(stdout, "\n");
+    va_end(ap);
+    fflush(stdout);
+    T.failures++;
+    char name[32];
+    snprintf(name, sizeof(name), "fail-%d", T.failures);
+    if (T.frame && !T.quit) screenshot(name);
+}
+
+#define CHECK(cond) \
+    do { if (!(cond)) fail(__FILE__, __LINE__, "%s", #cond); } while (0)
+#define CHECK_INT(a, b) \
+    do { long long a_ = (a), b_ = (b); \
+         if (a_ != b_) fail(__FILE__, __LINE__, "%s is %lld, expected %lld", #a, a_, b_); } while (0)
+#define CHECK_NEAR(a, b, tol) \
+    do { double a_ = (a), b_ = (b); \
+         if (!(fabs(a_ - b_) <= (tol))) fail(__FILE__, __LINE__, "%s is %g, expected %g (+-%g)", #a, a_, b_, (double)(tol)); } while (0)
+#define CHECK_STR(a, b) \
+    do { const char *a_ = (a), *b_ = (b); \
+         if (!a_ || strcmp(a_, b_) != 0) fail(__FILE__, __LINE__, "%s is \"%s\", expected \"%s\"", #a, a_ ? a_ : "(null)", b_); } while (0)
+#define CHECK_CONTAINS(hay, needle) \
+    do { const char *h_ = (hay), *n_ = (needle); \
+         if (!h_ || !strstr(h_, n_)) fail(__FILE__, __LINE__, "%s is \"%s\", expected it to contain \"%s\"", #hay, h_ ? h_ : "(null)", n_); } while (0)
+#define CHECK_LACKS(hay, needle) \
+    do { const char *h_ = (hay), *n_ = (needle); \
+         if (h_ && strstr(h_, n_)) fail(__FILE__, __LINE__, "%s is \"%s\", expected it not to contain \"%s\"", #hay, h_, n_); } while (0)
+
+// Stop the test here: what follows can't work.
+#define REQUIRE(cond) \
+    do { if (!(cond)) { fail(__FILE__, __LINE__, "%s (required, stopping)", #cond); finish(); } } while (0)
+
+[[noreturn]] static void finish(void);
+
+// --- Driving the reader --------------------------------------------------------
+
+// Let the reader handle what was pushed, and wait until it has drawn the
+// result and parked again.
+static void step(void) {
+    if (!T.launched || T.quit) return;
+    SDL_Event e = { .type = SYNC_EVENT };
+    SDL_PushEvent(&e); // before want_park: see test_RenderPresent
+    SDL_SetAtomicInt(&T.want_park, 1);
+    SDL_SignalSemaphore(T.resume);
+    if (!SDL_WaitSemaphoreTimeout(T.parked, STEP_TIMEOUT_MS)) {
+        printf("FAIL: the reader didn't finish handling input within %d ms\n", STEP_TIMEOUT_MS);
+        fflush(stdout);
+        _exit(1);
+    }
+}
+
+// Let the reader run on its own for a while (timers: tooltips, notices).
+static void wait_ms(int ms) {
+    if (!T.launched || T.quit) return;
+    SDL_SignalSemaphore(T.resume);
+    SDL_Delay(ms);
+    // It may be anywhere now; take it back.
+    SDL_Event e = { .type = SYNC_EVENT };
+    SDL_PushEvent(&e);
+    SDL_SetAtomicInt(&T.want_park, 1);
+    if (!SDL_WaitSemaphoreTimeout(T.parked, STEP_TIMEOUT_MS)) {
+        printf("FAIL: the reader didn't come back within %d ms\n", STEP_TIMEOUT_MS);
+        fflush(stdout);
+        _exit(1);
+    }
+}
+
+static SDL_Window *window(void) {
+    return SDL_GetRenderWindow(T.renderer);
+}
+
+static void push(SDL_Event e) {
+    if (e.type >= SDL_EVENT_KEY_DOWN && e.type <= SDL_EVENT_KEY_UP) e.key.windowID = SDL_GetWindowID(window());
+    SDL_PushEvent(&e);
+}
+
+// Start the reader with these files on its command line (a nullptr ends
+// the list), and wait for its first frame.
+#define launch(...) launch_args((const char *[]){ __VA_ARGS__ __VA_OPT__(,) nullptr })
+static void launch_args(const char **files) {
+    T.argc = 0;
+    T.argv[T.argc++] = "kakapo-reader";
+    for (int i = 0; files[i] && T.argc < 15; i++) T.argv[T.argc++] = strdup(files[i]);
+    T.argv[T.argc] = nullptr;
+    SDL_SetAtomicInt(&T.want_park, 1);
+    T.launched = true;
+    SDL_SignalSemaphore(T.launch);
+    if (!SDL_WaitSemaphoreTimeout(T.parked, STEP_TIMEOUT_MS)) {
+        printf("FAIL: the reader didn't start within %d ms\n", STEP_TIMEOUT_MS);
+        _exit(1);
+    }
+}
+
+// Quit the reader (as closing the window does) and wait until it has
+// saved everything.
+static void quit(void) {
+    if (!T.launched || T.quit) return;
+    push((SDL_Event){ .type = SDL_EVENT_QUIT });
+    SDL_SignalSemaphore(T.resume);
+    if (!SDL_WaitSemaphoreTimeout(T.parked, STEP_TIMEOUT_MS)) {
+        printf("FAIL: the reader didn't quit within %d ms\n", STEP_TIMEOUT_MS);
+        _exit(1);
+    }
+}
+
+// The test's XDG_RUNTIME_DIR, in /tmp (see set_up_environment).
+static void remove_runtime_dir(void) {
+    if (!T.runtime[0]) return;
+    char sock[128];
+    snprintf(sock, sizeof(sock), "%s/%s.sock", T.runtime, APP_ID);
+    unlink(sock);
+    rmdir(T.runtime);
+}
+
+// Quit and run the test again from the top, with phase one higher (in
+// the same folders, so what the reader saved is still there).
+[[noreturn]] static void next_phase(void) {
+    quit();
+    if (T.failures > 0) finish();
+    remove_runtime_dir(); // the next phase makes its own
+    char phase[16];
+    snprintf(phase, sizeof(phase), "%d", T.phase + 1);
+    fflush(stdout);
+    execl(T.exe, T.exe, "--one", T.name, "--phase", phase, (char *)nullptr);
+    printf("FAIL: could not restart: %s\n", strerror(errno));
+    _exit(1);
+}
+
+// A key press and release. mods are held during it (Ctrl, Shift, ...).
+static void key_events(SDL_Scancode sc, SDL_Keymod mods) {
+    SDL_Keymod before = T.mods;
+    T.mods = mods;
+    SDL_Event e = { .type = SDL_EVENT_KEY_DOWN };
+    e.key.scancode = sc;
+    e.key.mod = mods;
+    e.key.key = SDL_GetKeyFromScancode(sc, mods, false);
+    e.key.down = true;
+    push(e);
+    e.type = SDL_EVENT_KEY_UP;
+    e.key.down = false;
+    push(e);
+    T.mods = before;
+}
+
+static void key(SDL_Scancode sc, SDL_Keymod mods) {
+    key_events(sc, mods);
+    step();
+}
+
+static void ctrl(SDL_Scancode sc)  { key(sc, SDL_KMOD_LCTRL); }
+static void shift(SDL_Scancode sc) { key(sc, SDL_KMOD_LSHIFT); }
+static void alt(SDL_Scancode sc)   { key(sc, SDL_KMOD_LALT); }
+
+// Type text: for each character, its key (if it has one) and the text
+// it makes, as a real keyboard sends them.
+static void type(const char *text) {
+    for (const char *c = text; *c; ) {
+        int rune;
+        int len = fz_chartorune(&rune, c);
+        SDL_Keymod mod = 0;
+        SDL_Scancode sc = rune < 128 ? SDL_GetScancodeFromKey((SDL_Keycode)rune, &mod) : SDL_SCANCODE_UNKNOWN;
+        SDL_Event e = { .type = SDL_EVENT_KEY_DOWN };
+        if (sc != SDL_SCANCODE_UNKNOWN) {
+            e.key.scancode = sc;
+            e.key.mod = mod;
+            e.key.key = (SDL_Keycode)rune;
+            e.key.down = true;
+            push(e);
+        }
+        char buf[8];
+        memcpy(buf, c, len);
+        buf[len] = 0;
+        SDL_Event t = { .type = SDL_EVENT_TEXT_INPUT };
+        t.text.text = SDL_strdup(buf); // the reader doesn't free it; leaked, like SDL's own
+        push(t);
+        if (sc != SDL_SCANCODE_UNKNOWN) {
+            e.type = SDL_EVENT_KEY_UP;
+            e.key.down = false;
+            push(e);
+        }
+        c += len;
+    }
+    step();
+}
+
+static void mouse_move(float x, float y) {
+    T.mouse_x = x;
+    T.mouse_y = y;
+    SDL_Event e = { .type = SDL_EVENT_MOUSE_MOTION };
+    e.motion.x = x;
+    e.motion.y = y;
+    push(e);
+    step();
+}
+
+static void button_event(bool down, Uint8 button, float x, float y, int clicks) {
+    T.mouse_x = x;
+    T.mouse_y = y;
+    SDL_Event e = { .type = down ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP };
+    e.button.button = button;
+    e.button.down = down;
+    e.button.clicks = (Uint8)clicks;
+    e.button.x = x;
+    e.button.y = y;
+    push(e);
+}
+
+static void click_n(Uint8 button, float x, float y, int clicks) {
+    button_event(true, button, x, y, clicks);
+    button_event(false, button, x, y, clicks);
+    step();
+}
+
+static void click(float x, float y)        { click_n(SDL_BUTTON_LEFT, x, y, 1); }
+static void right_click(float x, float y)  { click_n(SDL_BUTTON_RIGHT, x, y, 1); }
+static void middle_click(float x, float y) { click_n(SDL_BUTTON_MIDDLE, x, y, 1); }
+static void click_at(SDL_FPoint p)         { click(p.x, p.y); }
+static void click_rect(SDL_FRect r)        { click(r.x + r.w / 2.0f, r.y + r.h / 2.0f); }
+
+static void double_click(SDL_FPoint p) {
+    button_event(true, SDL_BUTTON_LEFT, p.x, p.y, 1);
+    button_event(false, SDL_BUTTON_LEFT, p.x, p.y, 1);
+    button_event(true, SDL_BUTTON_LEFT, p.x, p.y, 2);
+    button_event(false, SDL_BUTTON_LEFT, p.x, p.y, 2);
+    step();
+}
+
+static void triple_click(SDL_FPoint p) {
+    for (int k = 1; k <= 3; k++) {
+        button_event(true, SDL_BUTTON_LEFT, p.x, p.y, k);
+        button_event(false, SDL_BUTTON_LEFT, p.x, p.y, k);
+    }
+    step();
+}
+
+// Press at a, move to b in a few steps (a frame each), release there.
+static void drag(SDL_FPoint a, SDL_FPoint b) {
+    button_event(true, SDL_BUTTON_LEFT, a.x, a.y, 1);
+    step();
+    for (int k = 1; k <= 4; k++) {
+        float t = (float)k / 4.0f;
+        mouse_move(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
+    }
+    button_event(false, SDL_BUTTON_LEFT, b.x, b.y, 1);
+    step();
+}
+
+// The mouse wheel at (x, y): dy > 0 is away from you (scrolls up).
+static void wheel(float x, float y, float dx, float dy) {
+    T.mouse_x = x;
+    T.mouse_y = y;
+    SDL_Event e = { .type = SDL_EVENT_MOUSE_WHEEL };
+    e.wheel.x = dx;
+    e.wheel.y = dy;
+    e.wheel.direction = SDL_MOUSEWHEEL_NORMAL;
+    e.wheel.mouse_x = x;
+    e.wheel.mouse_y = y;
+    push(e);
+    step();
+}
+
+// --- Looking at the reader -----------------------------------------------------
+
+static Reader *reader(void) {
+    return tabs[active_tab].focus->reader;
+}
+
+static Tab *tab(void) {
+    return &tabs[active_tab];
+}
+
+static void output_size(int *w, int *h) {
+    SDL_GetRenderOutputSize(T.renderer, w, h);
+}
+
+// Where things are in the focused pane (output pixels; the pixel ratio is 1).
+static PaneGeometry geometry_of(const Pane *p) {
+    return pane_geometry(p, T.sidebar_w, 1.0f);
+}
+
+static PaneGeometry geometry(void) {
+    return geometry_of(tab()->focus);
+}
+
+static ToolbarLayout toolbar(void) {
+    int w, h;
+    output_size(&w, &h);
+    return toolbar_layout(w, (float)tab_bar_height(1.0f), 1.0f, reader()->page_count, reader()->is_pdf);
+}
+
+// The view's height in points (as the reader scrolls it).
+static float view_h_pt(void) {
+    return (float)geometry().view.h / reader()->scale;
+}
+
+// Where a point on page `page` (page space, points) is in the window now,
+// in pane p.
+static SDL_FPoint screen_point_in(const Pane *p, int page, fz_point pt) {
+    const Reader *r = p->reader;
+    PaneGeometry g = geometry_of(p);
+    float strip_x = page_left(r, page) + (pt.x - r->page_bounds[page].x0);
+    float strip_y = r->page_top[page] + (pt.y - r->page_bounds[page].y0);
+    return (SDL_FPoint){ (float)g.view.x + (float)g.view.w / 2.0f + (strip_x - r->center_x) * r->scale,
+                         (float)g.view.y + (strip_y - r->scroll_y) * r->scale };
+}
+
+static SDL_FPoint screen_point(int page, fz_point pt) {
+    return screen_point_in(tab()->focus, page, pt);
+}
+
+// Where `needle` first appears on page `page`, in page space. Fails the
+// test if it's not there.
+static fz_quad find_text_at(const char *file, int line, int page, const char *needle) {
+    Reader *r = reader();
+    fz_quad q[8] = {};
+    int n = 0;
+    fz_stext_page *stext = reader_get_stext(r, page);
+    if (stext) n = fz_search_stext_page(r->ctx, stext, needle, nullptr, q, 8);
+    if (n == 0) fail(file, line, "\"%s\" isn't on page %d", needle, page + 1);
+    if (n > 1) { // a match across lines: from its first quad's start to its last's end
+        q[0].ur = q[n - 1].ur;
+        q[0].lr = q[n - 1].lr;
+    }
+    return q[0];
+}
+#define find_text(page, needle) find_text_at(__FILE__, __LINE__, page, needle)
+
+// The middle of a word (or any text) on screen, in the focused pane.
+#define text_point(page, needle) quad_middle(page, find_text(page, needle))
+static SDL_FPoint quad_middle(int page, fz_quad q) {
+    fz_rect r = fz_rect_from_quad(q);
+    return screen_point(page, (fz_point){ (r.x0 + r.x1) / 2.0f, (r.y0 + r.y1) / 2.0f });
+}
+
+// Just before / after a piece of text, on screen.
+#define text_start(page, needle) quad_start(page, find_text(page, needle))
+#define text_end(page, needle) quad_end(page, find_text(page, needle))
+static SDL_FPoint quad_start(int page, fz_quad q) {
+    fz_rect r = fz_rect_from_quad(q);
+    return screen_point(page, (fz_point){ r.x0 - 1.0f, (r.y0 + r.y1) / 2.0f });
+}
+static SDL_FPoint quad_end(int page, fz_quad q) {
+    fz_rect r = fz_rect_from_quad(q);
+    return screen_point(page, (fz_point){ r.x1 + 1.0f, (r.y0 + r.y1) / 2.0f });
+}
+
+// Scroll (directly, not as a user would) so page y of page `page` is at
+// the top of the view. For getting somewhere before testing something else.
+static void show(int page, float y) {
+    Reader *r = reader();
+    r->scroll_y = r->page_top[page] + y;
+    step();
+}
+
+static int current_page(void) {
+    return reader_current_page(reader());
+}
+
+static const char *window_title(void) {
+    return SDL_GetWindowTitle(window());
+}
+
+// The clipboard's text (a copy that stays until the next call).
+static const char *clipboard(void) {
+    static char *text;
+    SDL_free(text);
+    text = SDL_GetClipboardText();
+    return text;
+}
+
+static void set_clipboard(const char *text) {
+    SDL_SetClipboardText(text);
+}
+
+// The color of a pixel of the last frame, 0xRRGGBB (0 if outside it).
+static uint32_t pixel(float fx, float fy) {
+    int x = (int)fx, y = (int)fy;
+    if (!T.frame || x < 0 || y < 0 || x >= T.frame->w || y >= T.frame->h) return 0;
+    const Uint8 *row = (const Uint8 *)T.frame->pixels + (size_t)y * (size_t)T.frame->pitch;
+    return ((const uint32_t *)row)[x] & 0xFFFFFF;
+}
+
+// Whether two colors are within `tol` of each other in every channel.
+static bool color_near(uint32_t a, uint32_t b, int tol) {
+    for (int s = 0; s < 24; s += 8) {
+        int d = (int)((a >> s) & 0xFF) - (int)((b >> s) & 0xFF);
+        if (d < -tol || d > tol) return false;
+    }
+    return true;
+}
+
+static bool is_dark(uint32_t c)  { return color_near(c, 0x000000, 0x50); }
+
+#define CHECK_COLOR(x, y, rgb) \
+    do { uint32_t c_ = pixel(x, y), w_ = (rgb); \
+         if (!color_near(c_, w_, 2)) fail(__FILE__, __LINE__, "pixel at (%d, %d) is #%06X, expected #%06X", (int)(x), (int)(y), c_, w_); } while (0)
+
+// How many pixels in a rectangle of the last frame `match` says yes to.
+static int count_pixels(SDL_FRect r, bool (*match)(uint32_t)) {
+    int n = 0;
+    for (int y = (int)r.y; y < (int)(r.y + r.h); y++) {
+        for (int x = (int)r.x; x < (int)(r.x + r.w); x++) n += match(pixel((float)x, (float)y));
+    }
+    return n;
+}
+
+// A copy of a rectangle of the last frame, to compare with a later one.
+typedef struct { SDL_FRect r; uint32_t *px; } Patch;
+
+static Patch patch_take(SDL_FRect r) {
+    Patch p = { r, calloc((size_t)(r.w * r.h) + 1, sizeof(uint32_t)) };
+    int i = 0;
+    for (int y = (int)r.y; y < (int)(r.y + r.h); y++) {
+        for (int x = (int)r.x; x < (int)(r.x + r.w); x++) p.px[i++] = pixel((float)x, (float)y);
+    }
+    return p;
+}
+
+// How many pixels changed since the patch was taken.
+static int patch_changed(Patch p) {
+    int i = 0, n = 0;
+    for (int y = (int)p.r.y; y < (int)(p.r.y + p.r.h); y++) {
+        for (int x = (int)p.r.x; x < (int)(p.r.x + p.r.w); x++) n += p.px[i++] != pixel((float)x, (float)y);
+    }
+    return n;
+}
+
+static void screenshot(const char *name) {
+    if (!T.frame) return;
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/%s.png", T.out, name);
+    SDL_Surface *rgb = SDL_ConvertSurface(T.frame, SDL_PIXELFORMAT_RGB24);
+    if (!rgb) return;
+    fz_context *ctx = fz_new_context(nullptr, nullptr, FZ_STORE_DEFAULT);
+    fz_try(ctx) {
+        fz_pixmap *pm = fz_new_pixmap_with_data(ctx, fz_device_rgb(ctx), rgb->w, rgb->h, nullptr, 0, rgb->pitch,
+                                                rgb->pixels);
+        fz_save_pixmap_as_png(ctx, pm, path);
+        fz_drop_pixmap(ctx, pm);
+    }
+    fz_catch(ctx) {
+        printf("note: could not save %s: %s\n", path, fz_caught_message(ctx));
+    }
+    fz_drop_context(ctx);
+    SDL_DestroySurface(rgb);
+    printf("screenshot: %s\n", path);
+}
+
+// --- Files ---------------------------------------------------------------------
+
+static const char *doc(const char *name) {
+    static char paths[8][PATH_MAX];
+    static int next;
+    char *p = paths[next++ % 8];
+    snprintf(p, PATH_MAX, "%s/%s", T.docs, name);
+    return p;
+}
+
+// A file in this test's folder: "state/kakapo-reader/session", ...
+static const char *out_file(const char *name) {
+    static char paths[4][PATH_MAX];
+    static int next;
+    char *p = paths[next++ % 4];
+    snprintf(p, PATH_MAX, "%s/%s", T.out, name);
+    return p;
+}
+
+static const char *session_file(void)  { return out_file("state/kakapo-reader/session"); }
+static const char *history_file(void)  { return out_file("state/kakapo-reader/history"); }
+static const char *settings_file(void) { return out_file("config/kakapo-reader/settings"); }
+
+// A whole file (a copy that stays until the next call), or "" if it can't be read.
+static const char *read_file(const char *path) {
+    static char *text;
+    free(text);
+    text = nullptr;
+    FILE *f = fopen(path, "rb");
+    if (!f) return "";
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    text = calloc((size_t)n + 1, 1);
+    if (fread(text, 1, (size_t)n, f) != (size_t)n) text[0] = 0;
+    fclose(f);
+    return text;
+}
+
+static void write_file(const char *path, const char *text) {
+    char dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s", path);
+    for (char *p = dir + 1; *p; p++) {
+        if (*p == '/') { *p = 0; mkdir(dir, 0755); *p = '/'; }
+    }
+    write_text_file(path, text);
+}
+
+// --- Menus, tabs, the sidebar ----------------------------------------------------
+//
+// The reader keeps its menu in main(), out of reach, so to find an entry
+// these build the same menu (with menu.c's own functions) and ask where
+// it is.
+
+// Pick `item` in the menu that's open, built like `m`.
+static void menu_pick_in(const char *file, int line, Menu *m, enum menu_item item) {
+    int w, h;
+    output_size(&w, &h);
+    SDL_FRect rect = menu_rect(m, toolbar().menu_button, w, h, 1.0f);
+    float y = rect.y + 4.0f;
+    for (int i = 0; i < m->row_count; i++) {
+        float row_h = menu_row_h(m, i, 1.0f);
+        if (m->rows[i].item == item) {
+            if (m->rows[i].disabled) fail(file, line, "menu entry \"%s\" is dimmed", m->rows[i].label);
+            click(rect.x + 30.0f, y + row_h / 2.0f);
+            return;
+        }
+        y += row_h;
+    }
+    fail(file, line, "the menu has no entry %d", (int)item);
+}
+
+// Open the toolbar menu and pick `item`.
+#define toolbar_menu(item) toolbar_menu_at(__FILE__, __LINE__, item)
+static void toolbar_menu_at(const char *file, int line, enum menu_item item) {
+    click_rect(toolbar().menu_button);
+    Menu m = {};
+    menu_open_toolbar(&m, reader()->doc != nullptr);
+    menu_pick_in(file, line, &m, item);
+}
+
+// The right-click menu the reader opens at p (built as main() does).
+static Menu context_menu_at(SDL_FPoint p) {
+    Reader *r = reader();
+    PaneGeometry g = geometry();
+    bool on_page = false;
+    TextPos pos = reader_hit_test(r, p.x - (float)g.view.x, p.y - (float)g.view.y, g.view.w, &on_page);
+    char *selected = r->has_selection ? reader_selection_text(r, false) : nullptr;
+    fz_link *link = on_page ? reader_link_at(r, pos) : nullptr;
+    Menu m = {};
+    menu_open_context(&m, p.x, p.y, r, selected, link, tab()->root->split != SPLIT_NONE);
+    free(selected);
+    return m;
+}
+
+// Right-click at p and pick `item`.
+#define context_menu(p, item) context_menu_pick(__FILE__, __LINE__, p, item)
+static void context_menu_pick(const char *file, int line, SDL_FPoint p, enum menu_item item) {
+    right_click(p.x, p.y);
+    Menu m = context_menu_at(p);
+    menu_pick_in(file, line, &m, item);
+}
+
+// Whether the right-click menu at p would offer `item` (and not dimmed).
+static bool context_menu_has(SDL_FPoint p, enum menu_item item) {
+    Menu m = context_menu_at(p);
+    return menu_item_enabled(&m, item);
+}
+
+// Tab i in the tab bar: its middle, and its close button.
+static SDL_FPoint tab_point(int i) {
+    int w, h;
+    output_size(&w, &h);
+    float tw = tab_width(w, 1.0f, tab_count);
+    return (SDL_FPoint){ ((float)i + 0.4f) * tw, (float)tab_bar_height(1.0f) / 2.0f };
+}
+
+static SDL_FRect tab_close_button(int i) {
+    int w, h;
+    output_size(&w, &h);
+    return tab_close_rect(w, 1.0f, tab_count, i);
+}
+
+static const char *tab_name(int i) {
+    return tab_title(tabs[i].focus->reader);
+}
+
+// The sidebar row showing the outline entry called `title` (on screen),
+// for a click on its title, or on its triangle.
+#define sidebar_row(title) sidebar_row_at(__FILE__, __LINE__, title, false)
+#define sidebar_triangle(title) sidebar_row_at(__FILE__, __LINE__, title, true)
+static SDL_FPoint sidebar_row_at(const char *file, int line, const char *title, bool triangle) {
+    Reader *r = reader();
+    for (int k = 0; k < r->outline_visible_count; k++) {
+        const OutlineItem *it = &r->outline[r->outline_visible[k]];
+        if (strcmp(it->title, title) != 0) continue;
+        float row_h = SIDEBAR_ROW_PX;
+        float y = (float)geometry().view.y + ((float)k - r->outline_scroll + 0.5f) * row_h;
+        float x = triangle ? 6.0f + (float)it->depth * SIDEBAR_INDENT + SIDEBAR_INDENT / 2.0f
+                           : 6.0f + (float)(it->depth + 1) * SIDEBAR_INDENT + 20.0f;
+        return (SDL_FPoint){ (float)tab()->focus->rect.x + x, y };
+    }
+    fail(file, line, "no sidebar row \"%s\"", title);
+    return (SDL_FPoint){};
+}
+
+// Press a key until `cond` holds (at most `max` times).
+#define press_until(cond, sc, mods, max) \
+    do { for (int k_ = 0; k_ < (max) && !(cond); k_++) key(sc, mods); } while (0)
+
+// Poll a file until it contains `needle` (another process writes it).
+static bool wait_for_file_text(const char *path, const char *needle, int ms) {
+    for (int t = 0; t < ms; t += 50) {
+        if (strstr(read_file(path), needle)) return true;
+        SDL_Delay(50);
+    }
+    return false;
+}
+
+// =============================================================================
+// Tests
+// =============================================================================
+
+#define TEST(name) static void test_##name(void)
+
+TEST(opens_pdf_from_command_line) {
+    launch(doc("sample.pdf"));
+    CHECK_INT(tab_count, 1);
+    Reader *r = reader();
+    CHECK_INT(r->page_count, 12);
+    CHECK(r->is_pdf);
+    CHECK_INT(current_page(), 0);
+    CHECK_INT(zoom_percent(r->zoom), 100);
+    CHECK_STR(window_title(), "sample.pdf  [1 / 12]  100%");
+
+    // The page is drawn: white paper, dark text, the gray window around it.
+    PaneGeometry g = geometry();
+    CHECK_COLOR(g.view.x + 5, g.view.y + 300, THEME_LIGHT.window_bg);
+    SDL_FPoint margin = screen_point(0, (fz_point){ 20, 20 });
+    CHECK_COLOR(margin.x, margin.y, 0xFFFFFF);
+    fz_rect heading = fz_rect_from_quad(find_text(0, "Page 1"));
+    SDL_FPoint a = screen_point(0, (fz_point){ heading.x0, heading.y0 });
+    SDL_FPoint b = screen_point(0, (fz_point){ heading.x1, heading.y1 });
+    CHECK(count_pixels((SDL_FRect){ a.x, a.y, b.x - a.x, b.y - a.y }, is_dark) > 50);
+}
+
+// --- Opening -------------------------------------------------------------------
+
+TEST(epub_is_laid_out_once_at_a_fixed_page_size) {
+    launch(doc("book.epub"));
+    Reader *r = reader();
+    CHECK(!r->is_pdf);
+    CHECK_INT(r->page_count, 4);
+    CHECK_NEAR(r->page_bounds[0].x1 - r->page_bounds[0].x0, REFLOW_PAGE_W, 0.5);
+    CHECK_NEAR(r->page_bounds[0].y1 - r->page_bounds[0].y0, REFLOW_PAGE_H, 0.5);
+    // Zooming and resizing the window don't lay it out again.
+    for (int i = 0; i < 3; i++) type("+");
+    SDL_SetWindowSize(window(), 700, 600);
+    step();
+    CHECK_INT(zoom_percent(r->zoom), 150);
+    CHECK_INT(r->page_count, 4);
+    CHECK_NEAR(r->page_bounds[0].x1 - r->page_bounds[0].x0, REFLOW_PAGE_W, 0.5);
+    find_text(0, "Chapter One");
+}
+
+TEST(no_files_and_no_session_start_with_the_open_dialog) {
+    launch();
+    CHECK_INT(tab_count, 1);
+    CHECK(reader()->doc == nullptr);
+    CHECK_STR(window_title(), "New tab");
+    // The dialog has the keyboard: Esc closes it, and its blank tab, which quits.
+    key(SDL_SCANCODE_ESCAPE, 0);
+    CHECK(T.quit);
+}
+
+TEST(files_that_cant_be_opened_are_skipped) {
+    launch(doc("broken.pdf"), doc("missing.pdf"), doc("sample.pdf"));
+    CHECK_INT(tab_count, 1);
+    CHECK_STR(tab_name(0), "sample.pdf");
+}
+
+TEST(opening_an_open_file_again_switches_to_it) {
+    launch(doc("sample.pdf"), doc("labels.pdf"), doc("sample.pdf"));
+    CHECK_INT(tab_count, 2);
+    CHECK_INT(active_tab, 0);
+    CHECK_STR(tab_name(0), "sample.pdf");
+}
+
+// --- Scrolling and moving around -----------------------------------------------
+
+TEST(arrows_and_j_k_scroll_a_little) {
+    launch(doc("sample.pdf"));
+    float step_pt = (float)SCROLL_STEP_PX / reader()->scale;
+    key(SDL_SCANCODE_DOWN, 0);
+    CHECK_NEAR(reader()->scroll_y, step_pt, 0.01);
+    key(SDL_SCANCODE_J, 0);
+    CHECK_NEAR(reader()->scroll_y, 2 * step_pt, 0.01);
+    key(SDL_SCANCODE_UP, 0);
+    CHECK_NEAR(reader()->scroll_y, step_pt, 0.01);
+    key(SDL_SCANCODE_K, 0);
+    CHECK_NEAR(reader()->scroll_y, 0, 0.01);
+    key(SDL_SCANCODE_K, 0); // not past the top
+    CHECK_NEAR(reader()->scroll_y, 0, 0.01);
+}
+
+TEST(page_down_page_up_and_space_scroll_a_screen) {
+    launch(doc("sample.pdf"));
+    float screen = 0.9f * view_h_pt();
+    key(SDL_SCANCODE_PAGEDOWN, 0);
+    CHECK_NEAR(reader()->scroll_y, screen, 0.01);
+    key(SDL_SCANCODE_SPACE, 0);
+    CHECK_NEAR(reader()->scroll_y, 2 * screen, 0.01);
+    shift(SDL_SCANCODE_SPACE);
+    CHECK_NEAR(reader()->scroll_y, screen, 0.01);
+    key(SDL_SCANCODE_PAGEUP, 0);
+    CHECK_NEAR(reader()->scroll_y, 0, 0.01);
+}
+
+TEST(home_and_end_go_to_the_ends) {
+    launch(doc("sample.pdf"));
+    Reader *r = reader();
+    key(SDL_SCANCODE_END, 0);
+    CHECK_NEAR(r->scroll_y, r->doc_h - view_h_pt(), 0.01);
+    CHECK_INT(current_page(), 11);
+    CHECK_STR(window_title(), "sample.pdf  [12 / 12]  100%");
+    key(SDL_SCANCODE_HOME, 0);
+    CHECK_NEAR(r->scroll_y, 0, 0.01);
+}
+
+TEST(left_right_h_l_go_by_page) {
+    launch(doc("sample.pdf"));
+    Reader *r = reader();
+    key(SDL_SCANCODE_RIGHT, 0);
+    CHECK_NEAR(r->scroll_y, r->page_top[1], 0.01);
+    key(SDL_SCANCODE_L, 0);
+    CHECK_NEAR(r->scroll_y, r->page_top[2], 0.01);
+    key(SDL_SCANCODE_H, 0);
+    CHECK_NEAR(r->scroll_y, r->page_top[1], 0.01);
+    key(SDL_SCANCODE_DOWN, 0); // partway down page 2: Left goes to page 1's top
+    key(SDL_SCANCODE_LEFT, 0);
+    CHECK_NEAR(r->scroll_y, 0, 0.01);
+    key(SDL_SCANCODE_LEFT, 0); // not before the first
+    CHECK_NEAR(r->scroll_y, 0, 0.01);
+    // Right on the last page: the end, and it stays there.
+    key(SDL_SCANCODE_END, 0);
+    key(SDL_SCANCODE_RIGHT, 0);
+    CHECK_NEAR(r->scroll_y, r->doc_h - view_h_pt(), 0.01);
+    CHECK_INT(current_page(), 11);
+}
+
+TEST(mouse_wheel_scrolls) {
+    launch(doc("sample.pdf"));
+    Reader *r = reader();
+    PaneGeometry g = geometry();
+    float notch = WHEEL_STEP_PX / r->scale;
+    wheel(g.view.x + 300, g.view.y + 300, 0, -1);
+    CHECK_NEAR(r->scroll_y, notch, 0.01);
+    wheel(g.view.x + 300, g.view.y + 300, 0, -0.5f); // a touchpad's half notch
+    CHECK_NEAR(r->scroll_y, 1.5f * notch, 0.01);
+    wheel(g.view.x + 300, g.view.y + 300, 0, 1.5f);
+    CHECK_NEAR(r->scroll_y, 0, 0.01);
+}
+
+TEST(shift_wheel_scrolls_sideways_when_zoomed_in) {
+    launch(doc("sample.pdf"));
+    Reader *r = reader();
+    for (int i = 0; i < 5; i++) type("+");
+    CHECK_INT(zoom_percent(r->zoom), 200);
+    float before = r->center_x, y = r->scroll_y;
+    PaneGeometry g = geometry();
+    T.mods = SDL_KMOD_LSHIFT;
+    wheel(g.view.x + 300, g.view.y + 300, 0, -1);
+    T.mods = 0;
+    CHECK_NEAR(r->center_x, before + WHEEL_STEP_PX / r->scale, 0.01);
+    CHECK_NEAR(r->scroll_y, y, 0.01);
+}
+
+// --- Zoom ------------------------------------------------------------------------
+
+TEST(plus_minus_and_ctrl_keys_zoom) {
+    launch(doc("sample.pdf"));
+    Reader *r = reader();
+    show(3, 0);
+    float middle = r->scroll_y + view_h_pt() / 2.0f;
+    type("+");
+    CHECK_INT(zoom_percent(r->zoom), 110);
+    CHECK_NEAR(r->scale, PIXELS_PER_POINT * 1.1f, 0.001);
+    CHECK_NEAR(r->scroll_y + view_h_pt() / 2.0f, middle, 0.5); // the middle stays put
+    CHECK_STR(window_title(), "sample.pdf  [4 / 12]  110%");
+    type("-");
+    CHECK_INT(zoom_percent(r->zoom), 100);
+    type("-");
+    CHECK_INT(zoom_percent(r->zoom), 90);
+    ctrl(SDL_SCANCODE_EQUALS);
+    CHECK_INT(zoom_percent(r->zoom), 100);
+    ctrl(SDL_SCANCODE_EQUALS);
+    CHECK_INT(zoom_percent(r->zoom), 110);
+    ctrl(SDL_SCANCODE_MINUS);
+    ctrl(SDL_SCANCODE_MINUS);
+    CHECK_INT(zoom_percent(r->zoom), 90);
+    ctrl(SDL_SCANCODE_0);
+    CHECK_INT(zoom_percent(r->zoom), 100);
+    CHECK_NEAR(r->scroll_y + view_h_pt() / 2.0f, middle, 0.5);
+}
+
+TEST(zoom_stops_at_the_ends_of_its_range) {
+    launch(doc("sample.pdf"));
+    press_until(zoom_percent(reader()->zoom) == 25, SDL_SCANCODE_MINUS, 0, 20);
+    type("-");
+    CHECK_INT(zoom_percent(reader()->zoom), 25);
+    press_until(zoom_percent(reader()->zoom) == 400, SDL_SCANCODE_EQUALS, 0, 20);
+    type("+");
+    CHECK_INT(zoom_percent(reader()->zoom), 400);
+}
+
+TEST(toolbar_zoom_buttons_and_box) {
+    launch(doc("sample.pdf"));
+    Reader *r = reader();
+    click_rect(toolbar().zoom_in);
+    CHECK_INT(zoom_percent(r->zoom), 110);
+    click_rect(toolbar().zoom_out);
+    click_rect(toolbar().zoom_out);
+    CHECK_INT(zoom_percent(r->zoom), 90);
+    // Type a percentage: it replaces what the box showed.
+    click_rect(toolbar().zoom_box);
+    type("250");
+    CHECK_INT(zoom_percent(r->zoom), 90); // not until Enter
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_INT(zoom_percent(r->zoom), 250);
+    // Letters don't go in; out of range is clamped.
+    click_rect(toolbar().zoom_box);
+    type("x999");
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_INT(zoom_percent(r->zoom), (int)(ZOOM_MAX * 100));
+    // Esc forgets what was typed.
+    click_rect(toolbar().zoom_box);
+    type("50");
+    key(SDL_SCANCODE_ESCAPE, 0);
+    CHECK_INT(zoom_percent(r->zoom), (int)(ZOOM_MAX * 100));
+    // And keys work as usual again.
+    key(SDL_SCANCODE_HOME, 0);
+    type("-");
+    CHECK(zoom_percent(r->zoom) < (int)(ZOOM_MAX * 100));
+}
+
+// --- Scrollbars ------------------------------------------------------------------
+
+TEST(scrollbar_track_click_jumps_and_thumb_drags) {
+    launch(doc("sample.pdf"));
+    Reader *r = reader();
+    PaneGeometry g = geometry();
+    float sb_x = (float)g.sb_x + (float)g.sb_w / 2.0f;
+    // The track near the bottom: there (thumb centered on the click).
+    click(sb_x, (float)(g.view.y + g.view.h) - 3.0f);
+    CHECK(r->scroll_y > r->doc_h * 0.9f);
+    float far = r->scroll_y;
+    // A jump that far is remembered: Back returns.
+    alt(SDL_SCANCODE_LEFT);
+    CHECK_NEAR(r->scroll_y, 0, 0.01);
+    alt(SDL_SCANCODE_RIGHT);
+    CHECK_NEAR(r->scroll_y, far, 0.01);
+
+    // Drag the thumb down by 100 pixels from the top.
+    key(SDL_SCANCODE_HOME, 0);
+    ScrollbarGeometry sg = scrollbar_geometry(r, (float)g.view.y, (float)g.view.h, 1.0f);
+    SDL_FPoint grab = { sb_x, sg.thumb_pos + 5.0f };
+    drag(grab, (SDL_FPoint){ grab.x, grab.y + 100.0f });
+    float expected = 100.0f / (sg.track_len - sg.thumb_len) * sg.max_scroll;
+    CHECK_NEAR(r->scroll_y, expected, 1.0);
+    // The thumb is drawn where it now is (lit up: the mouse is on it).
+    ScrollbarGeometry now = scrollbar_geometry(r, (float)g.view.y, (float)g.view.h, 1.0f);
+    CHECK_COLOR(sb_x, now.thumb_pos + now.thumb_len / 2.0f, THEME_LIGHT.scroll_hover);
+    CHECK_COLOR(sb_x, (float)(g.view.y + g.view.h) - 3.0f, THEME_LIGHT.scroll_track);
+}
+
+TEST(horizontal_scrollbar_when_pages_are_wider_than_the_pane) {
+    launch(doc("sample.pdf"));
+    Reader *r = reader();
+    CHECK_INT(geometry().hb_h, 0); // the page fits at 100%
+    click_rect(toolbar().zoom_box);
+    type("200");
+    key(SDL_SCANCODE_RETURN, 0);
+    PaneGeometry g = geometry();
+    CHECK(g.hb_h > 0);
+    CHECK_COLOR(g.view.x + 3, g.hb_y + g.hb_h / 2, THEME_LIGHT.scroll_track);
+    // Left/Right and H/L now scroll sideways instead of by page.
+    float x0 = r->center_x, y0 = r->scroll_y, step_pt = (float)SCROLL_STEP_PX / r->scale;
+    key(SDL_SCANCODE_L, 0);
+    CHECK_NEAR(r->center_x, x0 + step_pt, 0.01);
+    key(SDL_SCANCODE_RIGHT, 0);
+    CHECK_NEAR(r->center_x, x0 + 2 * step_pt, 0.01);
+    key(SDL_SCANCODE_H, 0);
+    key(SDL_SCANCODE_LEFT, 0);
+    CHECK_NEAR(r->center_x, x0, 0.01);
+    CHECK_NEAR(r->scroll_y, y0, 0.01);
+    // Many steps stop at the edge.
+    for (int i = 0; i < 40; i++) key_events(SDL_SCANCODE_L, 0);
+    step();
+    CHECK_NEAR(r->center_x, r->doc_w - (float)g.view.w / r->scale / 2.0f, 0.01);
+    // Drag the thumb back to the left end.
+    ScrollbarGeometry hg = hscrollbar_geometry(r, (float)g.view.x, (float)g.view.w, 1.0f);
+    SDL_FPoint grab = { hg.thumb_pos + 5.0f, (float)g.hb_y + (float)g.hb_h / 2.0f };
+    drag(grab, (SDL_FPoint){ (float)g.view.x - 50.0f, grab.y });
+    CHECK_NEAR(r->center_x, (float)g.view.w / r->scale / 2.0f, 0.01);
+    // Back at 100% the bar goes, and L turns pages again.
+    ctrl(SDL_SCANCODE_0);
+    CHECK_INT(geometry().hb_h, 0);
+    key(SDL_SCANCODE_L, 0);
+    CHECK_NEAR(r->scroll_y, r->page_top[current_page()], 0.01);
+    CHECK(current_page() >= 1);
+}
+
+TEST(a_wide_page_makes_the_whole_document_scroll_sideways) {
+    launch(doc("wide.pdf"));
+    Reader *r = reader();
+    CHECK_NEAR(r->doc_w, 2000, 0.5);
+    CHECK(geometry().hb_h > 0);
+    // Narrow pages sit in the middle of the strip.
+    CHECK_NEAR(page_left(r, 0), (2000 - 612) / 2.0f, 0.5);
+    CHECK_NEAR(r->center_x, 1000, 0.5);
+}
+
+// --- Page boxes --------------------------------------------------------------------
+
+TEST(page_box_goes_to_a_page) {
+    launch(doc("sample.pdf"));
+    Reader *r = reader();
+    click_rect(toolbar().page_box);
+    type("7");
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_INT(current_page(), 6);
+    CHECK_NEAR(r->scroll_y, r->page_top[6], 0.01);
+    // Past the end: the last page.
+    click_rect(toolbar().page_box);
+    type("99");
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_INT(current_page(), 11);
+    // Typing in the box doesn't scroll (j, space) or zoom (+).
+    click_rect(toolbar().page_box);
+    float before = r->scroll_y;
+    type("j +");
+    key(SDL_SCANCODE_ESCAPE, 0);
+    CHECK_NEAR(r->scroll_y, before, 0.01);
+    CHECK_INT(zoom_percent(r->zoom), 100);
+    // Each jump is remembered.
+    alt(SDL_SCANCODE_LEFT);
+    CHECK_INT(current_page(), 6);
+    alt(SDL_SCANCODE_LEFT);
+    CHECK_NEAR(r->scroll_y, 0, 0.01);
+}
+
+TEST(book_page_box_uses_the_pdfs_page_labels) {
+    launch(doc("labels.pdf"));
+    Reader *r = reader();
+    char label[64];
+    reader_book_page(r, current_page(), label, sizeof(label));
+    CHECK_STR(label, "i");
+    click_rect(toolbar().book_box);
+    type("3");
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_INT(current_page(), 5); // i ii iii 1 2 [3]
+    click_rect(toolbar().book_box);
+    type("ii");
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_INT(current_page(), 1);
+    // No such label: nothing happens.
+    click_rect(toolbar().book_box);
+    type("xx");
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_INT(current_page(), 1);
+}
+
+TEST(book_page_box_learns_the_books_numbering) {
+    launch(doc("sample.pdf"));
+    Reader *r = reader();
+    if (T.phase == 0) {
+        show(4, 0);
+        CHECK(!r->has_book_offset);
+        // "This page is book page 1."
+        click_rect(toolbar().book_box);
+        type("1");
+        key(SDL_SCANCODE_RETURN, 0);
+        CHECK(r->has_book_offset);
+        CHECK_INT(r->book_offset, -4);
+        char label[64];
+        reader_book_page(r, 6, label, sizeof(label));
+        CHECK_STR(label, "3");
+        // Now the box takes book pages.
+        click_rect(toolbar().book_box);
+        type("3");
+        key(SDL_SCANCODE_RETURN, 0);
+        CHECK_INT(current_page(), 6);
+        // Empty and Enter forgets the numbering; then it's set again.
+        click_rect(toolbar().book_box);
+        key(SDL_SCANCODE_BACKSPACE, 0);
+        key(SDL_SCANCODE_RETURN, 0);
+        CHECK(!r->has_book_offset);
+        show(4, 0);
+        click_rect(toolbar().book_box);
+        type("1");
+        key(SDL_SCANCODE_RETURN, 0);
+        // It's kept in the file history, for next time.
+        ctrl(SDL_SCANCODE_W);
+        CHECK(T.quit);
+        CHECK_CONTAINS(read_file(history_file()), "book=-4 ");
+        next_phase();
+    }
+    CHECK(r->has_book_offset);
+    CHECK_INT(r->book_offset, -4);
+}
+
+// --- Search ------------------------------------------------------------------------
+
+static bool is_current_match(uint32_t c) { // orange over white paper
+    int r = (int)(c >> 16), g = (int)((c >> 8) & 0xFF), b = (int)(c & 0xFF);
+    return r > 230 && g > 170 && g < 220 && b > 100 && b < 150;
+}
+
+static bool is_other_match(uint32_t c) { // yellow over white paper
+    int r = (int)(c >> 16), g = (int)((c >> 8) & 0xFF), b = (int)(c & 0xFF);
+    return r > 230 && g > 225 && b > 130 && b < 180;
+}
+
+// The current match's rectangle on screen.
+static SDL_FRect current_match_rect(void) {
+    const Search *s = &reader()->search;
+    if (s->current < 0 || s->current >= s->hit_count) return (SDL_FRect){};
+    const SearchHit *h = &s->hits[s->current];
+    fz_rect q = fz_rect_from_quad(s->quads[h->first_quad]);
+    SDL_FPoint a = screen_point(h->page, (fz_point){ q.x0, q.y0 });
+    SDL_FPoint b = screen_point(h->page, (fz_point){ q.x1, q.y1 });
+    return (SDL_FRect){ a.x, a.y, b.x - a.x, b.y - a.y };
+}
+
+TEST(search_finds_matches_and_steps_through_them) {
+    launch(doc("sample.pdf"));
+    Reader *r = reader();
+    Search *s = &r->search;
+    ctrl(SDL_SCANCODE_F);
+    type("zebra");
+    CHECK_STR(s->query, "zebra");
+    CHECK_INT(s->hit_count, 3);
+    CHECK_INT(s->current, 0);
+    CHECK_INT(s->hits[0].page, ZEBRA_PAGES[0]);
+    // The view moved so the match is a third of the way down.
+    CHECK_NEAR(r->scroll_y, s->hits[0].y - view_h_pt() / 3.0f, 0.5);
+    CHECK(count_pixels(current_match_rect(), is_current_match) > 20);
+
+    // In the box: Enter / Shift+Enter, wrapping around at the ends.
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_INT(s->current, 1);
+    CHECK_INT(s->hits[1].page, ZEBRA_PAGES[1]);
+    shift(SDL_SCANCODE_RETURN);
+    CHECK_INT(s->current, 0);
+    shift(SDL_SCANCODE_RETURN);
+    CHECK_INT(s->current, 2);
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_INT(s->current, 0);
+    // The buttons right of the box.
+    click_rect(toolbar().search_next);
+    CHECK_INT(s->current, 1);
+    click_rect(toolbar().search_prev);
+    CHECK_INT(s->current, 0);
+    // Out of the box: N / Shift+N, Ctrl+G / Ctrl+Shift+G, F3 / Shift+F3.
+    key(SDL_SCANCODE_ESCAPE, 0);
+    key(SDL_SCANCODE_N, 0);
+    CHECK_INT(s->current, 1);
+    shift(SDL_SCANCODE_N);
+    CHECK_INT(s->current, 0);
+    ctrl(SDL_SCANCODE_G);
+    CHECK_INT(s->current, 1);
+    key(SDL_SCANCODE_G, SDL_KMOD_LCTRL | SDL_KMOD_LSHIFT);
+    CHECK_INT(s->current, 0);
+    key(SDL_SCANCODE_F3, 0);
+    CHECK_INT(s->current, 1);
+    shift(SDL_SCANCODE_F3);
+    CHECK_INT(s->current, 0);
+    // Back returns to where the search started, not to each match.
+    alt(SDL_SCANCODE_LEFT);
+    CHECK_NEAR(r->scroll_y, 0, 0.01);
+}
+
+TEST(escape_hides_the_search_highlights) {
+    launch(doc("sample.pdf"));
+    Reader *r = reader();
+    ctrl(SDL_SCANCODE_F);
+    type("zebra");
+    show(ZEBRA_PAGES[0], 300); // the current match is there
+    SDL_FRect m = current_match_rect();
+    CHECK(count_pixels(m, is_current_match) > 20);
+    key(SDL_SCANCODE_ESCAPE, 0);
+    CHECK(!r->search.visible);
+    CHECK_INT(count_pixels(m, is_current_match), 0);
+    CHECK_INT(count_pixels(m, is_other_match), 0);
+    CHECK_STR(r->search.query, "zebra"); // still there for N
+    // The other matches are yellow.
+    key(SDL_SCANCODE_N, 0);
+    show(ZEBRA_PAGES[0], 300);
+    CHECK(r->search.visible);
+    CHECK(count_pixels(m, is_other_match) > 20);
+}
+
+TEST(slash_starts_a_search_and_keys_type_into_the_box) {
+    launch(doc("sample.pdf"));
+    Reader *r = reader();
+    Search *s = &r->search;
+    type("/"); // its own text event doesn't go in the box
+    CHECK_STR(s->query, "");
+    type("zebra");
+    CHECK_STR(s->query, "zebra");
+    float y = r->scroll_y;
+    type("j k");
+    CHECK_STR(s->query, "zebraj k");
+    CHECK_NEAR(r->scroll_y, y, 0.01); // the keys didn't scroll
+    key(SDL_SCANCODE_BACKSPACE, 0);
+    CHECK_STR(s->query, "zebraj ");
+    ctrl(SDL_SCANCODE_BACKSPACE); // a word at a time
+    CHECK_STR(s->query, "");
+    type("big zebra");
+    ctrl(SDL_SCANCODE_BACKSPACE);
+    CHECK_STR(s->query, "big ");
+    // Ctrl+A selects it: typing replaces it.
+    ctrl(SDL_SCANCODE_A);
+    type("z");
+    CHECK_STR(s->query, "z");
+    set_clipboard("ebra");
+    ctrl(SDL_SCANCODE_V);
+    CHECK_STR(s->query, "zebra");
+    CHECK_INT(s->hit_count, 3);
+    // Opening the box again selects what's there.
+    key(SDL_SCANCODE_ESCAPE, 0);
+    type("/");
+    type("unicorn");
+    CHECK_STR(s->query, "unicorn");
+}
+
+TEST(search_without_matches_stays_put) {
+    launch(doc("sample.pdf"));
+    Reader *r = reader();
+    show(2, 0);
+    float y = r->scroll_y;
+    ctrl(SDL_SCANCODE_F);
+    type("unicorn");
+    CHECK_INT(r->search.hit_count, 0);
+    CHECK_INT(r->search.scanned, r->page_count);
+    CHECK_NEAR(r->scroll_y, y, 0.01);
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_NEAR(r->scroll_y, y, 0.01);
+}
+
+TEST(search_scrolls_sideways_to_a_match) {
+    launch(doc("wide.pdf"));
+    Reader *r = reader();
+    ctrl(SDL_SCANCODE_F);
+    type("faraway");
+    CHECK_INT(r->search.hit_count, 1);
+    SDL_FRect m = current_match_rect();
+    PaneGeometry g = geometry();
+    CHECK(m.x >= (float)g.view.x && m.x + m.w <= (float)(g.view.x + g.view.w));
+    CHECK(count_pixels(m, is_current_match) > 20);
+}
+
+TEST(search_starts_from_where_you_are) {
+    launch(doc("sample.pdf"));
+    Reader *r = reader();
+    show(3, 0); // past the first zebra
+    ctrl(SDL_SCANCODE_F);
+    type("zebra");
+    CHECK_INT(r->search.current, 1);
+}
+
+// --- Selecting and copying -------------------------------------------------------
+
+static const char PARAGRAPH_ONE[] =
+    "The kakapo is a large flightless nocturnal parrot of New Zealand. It was once common across both main "
+    "islands, and its decline began with hunting and the land clearing of early settlement, then quickened "
+    "with the arrival of stoats, cats and rats. A brief and very, very short lived commercial trade in skins "
+    "and live birds made matters worse still, until only a few dozen birds remained on offshore islands.";
+
+TEST(ctrl_c_copies_lines_joined_into_paragraphs) {
+    launch(doc("sample.pdf"));
+    show(2, 0);
+    drag(text_start(2, "The kakapo"), text_end(2, "offshore islands."));
+    CHECK(reader()->has_selection);
+    set_clipboard("");
+    ctrl(SDL_SCANCODE_C);
+    CHECK_STR(clipboard(), PARAGRAPH_ONE);
+    // Ctrl+Shift+C: line for line, as on the page.
+    key(SDL_SCANCODE_C, SDL_KMOD_LCTRL | SDL_KMOD_LSHIFT);
+    CHECK_CONTAINS(clipboard(), "short lived com-\nmercial trade");
+    CHECK_CONTAINS(clipboard(), "common across\nboth");
+
+    // Paragraphs are kept apart, and so are the lines of a list.
+    drag(text_start(2, "The kakapo"), text_end(2, "3. plums"));
+    ctrl(SDL_SCANCODE_C);
+    const char *text = clipboard();
+    CHECK_CONTAINS(text, "offshore islands.\n\nEvery surviving bird");
+    CHECK_CONTAINS(text, "closely. The recovery");
+    CHECK_CONTAINS(text, "trees fruit.\n\n1. apples\n2. pears\n3. plums");
+}
+
+static bool is_selected(uint32_t c) { // the translucent blue over white paper
+    int r = (int)(c >> 16), g = (int)((c >> 8) & 0xFF), b = (int)(c & 0xFF);
+    return b > 230 && r < 230 && r > 150 && g > 170 && g < 240;
+}
+
+TEST(double_click_selects_a_word_and_triple_click_a_line) {
+    launch(doc("sample.pdf"));
+    Reader *r = reader();
+    show(ZEBRA_PAGES[0], 300);
+    SDL_FPoint p = text_point(ZEBRA_PAGES[0], "zebra");
+    double_click(p);
+    CHECK(r->has_selection);
+    ctrl(SDL_SCANCODE_C);
+    CHECK_STR(clipboard(), "zebra");
+    fz_rect word = fz_rect_from_quad(find_text(ZEBRA_PAGES[0], "zebra"));
+    SDL_FPoint a = screen_point(ZEBRA_PAGES[0], (fz_point){ word.x0, word.y0 });
+    SDL_FPoint b = screen_point(ZEBRA_PAGES[0], (fz_point){ word.x1, word.y1 });
+    CHECK(count_pixels((SDL_FRect){ a.x, a.y, b.x - a.x, b.y - a.y }, is_selected) > 20);
+    triple_click(p);
+    ctrl(SDL_SCANCODE_C);
+    CHECK_STR(clipboard(), "a zebra was seen here");
+    // A click elsewhere clears it.
+    SDL_FPoint margin = screen_point(ZEBRA_PAGES[0], (fz_point){ 30, 400 });
+    click_at(margin);
+    CHECK(!r->has_selection);
+    CHECK_INT(count_pixels((SDL_FRect){ a.x, a.y, b.x - a.x, b.y - a.y }, is_selected), 0);
+}
+
+TEST(selection_goes_across_pages) {
+    launch(doc("sample.pdf"));
+    show(3, 600);
+    drag(text_start(3, "end of page four"), text_end(4, "start of page five"));
+    ctrl(SDL_SCANCODE_C);
+    CHECK_STR(clipboard(), "end of page four\nstart of page five");
+}
+
+TEST(double_click_selects_japanese_words_by_kind_of_character) {
+    launch(doc("book.epub"));
+    show(2, 0);
+    double_click(text_point(2, "カタカナ"));
+    ctrl(SDL_SCANCODE_C);
+    CHECK_STR(clipboard(), "カタカナ");
+    double_click(text_point(2, "本"));
+    ctrl(SDL_SCANCODE_C);
+    CHECK_STR(clipboard(), "日本語");
+    double_click(text_point(2, "ひらがな"));
+    ctrl(SDL_SCANCODE_C);
+    CHECK_STR(clipboard(), "とひらがなを"); // hiragana runs include the particles
+}
+
+// --- Links, back and forward ---------------------------------------------------------
+
+// Where the link to page seven goes: a little above its target.
+static float link_target_y(void) {
+    return reader()->page_top[6] + 100.0f - LINK_TARGET_GAP_PT;
+}
+
+TEST(clicking_a_link_jumps_and_back_forward_return) {
+    launch(doc("sample.pdf"));
+    Reader *r = reader();
+    SDL_FPoint link = text_point(0, "go to page seven");
+    mouse_move(link.x, link.y);
+    CHECK_INT(T.cursor, SDL_SYSTEM_CURSOR_POINTER);
+    click_at(link);
+    CHECK_NEAR(r->scroll_y, link_target_y(), 0.01);
+    CHECK_INT(current_page(), 6);
+    // Alt+Left / Alt+Right.
+    alt(SDL_SCANCODE_LEFT);
+    CHECK_NEAR(r->scroll_y, 0, 0.01);
+    alt(SDL_SCANCODE_RIGHT);
+    CHECK_NEAR(r->scroll_y, link_target_y(), 0.01);
+    // The toolbar's arrows.
+    click_rect(toolbar().back);
+    CHECK_NEAR(r->scroll_y, 0, 0.01);
+    click_rect(toolbar().forward);
+    CHECK_NEAR(r->scroll_y, link_target_y(), 0.01);
+    // The mouse's back and forward buttons.
+    PaneGeometry g = geometry();
+    click_n(SDL_BUTTON_X1, g.view.x + 100, g.view.y + 100, 1);
+    CHECK_NEAR(r->scroll_y, 0, 0.01);
+    click_n(SDL_BUTTON_X2, g.view.x + 100, g.view.y + 100, 1);
+    CHECK_NEAR(r->scroll_y, link_target_y(), 0.01);
+    // Nothing further forward.
+    alt(SDL_SCANCODE_RIGHT);
+    CHECK_NEAR(r->scroll_y, link_target_y(), 0.01);
+    // A new jump after going back drops what was forward.
+    alt(SDL_SCANCODE_LEFT);
+    key(SDL_SCANCODE_END, 0);
+    CHECK(reader_history_peek(r, +1) == nullptr);
+}
+
+TEST(the_cursor_says_what_a_click_does) {
+    launch(doc("sample.pdf"));
+    SDL_FPoint p = text_point(0, "go to page seven");
+    mouse_move(p.x, p.y);
+    CHECK_INT(T.cursor, SDL_SYSTEM_CURSOR_POINTER);
+    p = text_point(0, "Kakapo test document");
+    mouse_move(p.x, p.y);
+    CHECK_INT(T.cursor, SDL_SYSTEM_CURSOR_TEXT);
+    p = screen_point(0, (fz_point){ 30, 400 });
+    mouse_move(p.x, p.y);
+    CHECK_INT(T.cursor, SDL_SYSTEM_CURSOR_DEFAULT);
+    SDL_FRect box = toolbar().search_box;
+    mouse_move(box.x + 10, box.y + 5);
+    CHECK_INT(T.cursor, SDL_SYSTEM_CURSOR_TEXT);
+}
+
+TEST(web_and_mail_links_open_outside_and_others_dont) {
+    launch(doc("sample.pdf"));
+    const char *log = out_file("xdg-open.log");
+    click_at(text_point(0, "example dot com"));
+    CHECK(wait_for_file_text(log, "https://example.com/kakapo\n", 3000));
+    click_at(text_point(0, "write to us"));
+    CHECK(wait_for_file_text(log, "mailto:kakapo@example.com\n", 3000));
+    click_at(text_point(0, "a local file"));
+    SDL_Delay(500);
+    CHECK_LACKS(read_file(log), "file:");
+    CHECK_NEAR(reader()->scroll_y, 0, 0.01); // none of them moved the view
+}
+
+TEST(ctrl_click_opens_a_link_in_a_new_split) {
+    launch(doc("sample.pdf"));
+    SDL_FPoint link = text_point(0, "go to page seven");
+    T.mods = SDL_KMOD_LCTRL;
+    mouse_move(link.x, link.y);
+    click_at(link);
+    T.mods = 0;
+    CHECK_INT(pane_count(tab()->root), 2);
+    CHECK_INT(tab()->root->split, SPLIT_V);
+    CHECK(tab()->focus == tab()->root->child[1]);
+    CHECK_NEAR(reader()->scroll_y, link_target_y(), 0.01);
+    CHECK(!reader()->sidebar_open);
+    CHECK_NEAR(tab()->root->child[0]->reader->scroll_y, 0, 0.01); // this one stays
+    ctrl(SDL_SCANCODE_W);
+    CHECK_INT(pane_count(tab()->root), 1);
+
+    // Ctrl+Shift: below.
+    link = text_point(0, "go to page seven");
+    T.mods = SDL_KMOD_LCTRL | SDL_KMOD_LSHIFT;
+    click_at(link);
+    T.mods = 0;
+    CHECK_INT(tab()->root->split, SPLIT_H);
+    CHECK_NEAR(reader()->scroll_y, link_target_y(), 0.01);
+}
+
+TEST(epub_links_go_to_other_chapters) {
+    launch(doc("book.epub"));
+    click_at(text_point(0, "this link to the target"));
+    CHECK_INT(current_page(), 3);
+    find_text(3, "The target paragraph");
+    alt(SDL_SCANCODE_LEFT);
+    CHECK_NEAR(reader()->scroll_y, 0, 0.01);
+}
+
+TEST(m_marks_a_spot_to_come_back_to) {
+    launch(doc("sample.pdf"));
+    Reader *r = reader();
+    show(2, 100);
+    float mark = r->scroll_y;
+    PaneGeometry g = geometry();
+    SDL_FRect notice_area = { (float)g.view.x, (float)g.view.y, 300, 40 };
+    Patch before = patch_take(notice_area);
+    key(SDL_SCANCODE_M, 0);
+    CHECK(patch_changed(before) > 50); // "Marked: ..."
+    // Scrolling isn't a jump, so Back would have nowhere to go but for the mark.
+    for (int i = 0; i < 5; i++) key(SDL_SCANCODE_PAGEDOWN, 0);
+    float later = r->scroll_y;
+    alt(SDL_SCANCODE_LEFT);
+    CHECK_NEAR(r->scroll_y, mark, 0.01);
+    alt(SDL_SCANCODE_RIGHT);
+    CHECK_NEAR(r->scroll_y, later, 0.01);
+    // The toolbar's anchor does the same.
+    click_rect(toolbar().mark);
+    key(SDL_SCANCODE_HOME, 0);
+    alt(SDL_SCANCODE_LEFT);
+    CHECK_NEAR(r->scroll_y, later, 0.01);
+    // The notice goes away by itself.
+    wait_ms(NOTICE_MS + 300);
+    Patch after = patch_take(notice_area);
+    key(SDL_SCANCODE_M, 0);
+    CHECK(patch_changed(after) > 50);
+}
+
+TEST(back_goes_to_the_previous_document) {
+    launch(doc("sample.pdf"));
+    show(5, 0);
+    float y = reader()->scroll_y;
+    ctrl(SDL_SCANCODE_O);
+    type("labels");
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_STR(tab_name(0), "labels.pdf");
+    CHECK_INT(tab_count, 1);
+    alt(SDL_SCANCODE_LEFT);
+    CHECK_STR(tab_name(0), "sample.pdf");
+    CHECK_NEAR(reader()->scroll_y, y, 0.01);
+    alt(SDL_SCANCODE_RIGHT);
+    CHECK_STR(tab_name(0), "labels.pdf");
+}
+
+// --- The right-click menu ------------------------------------------------------------
+
+TEST(right_click_menu_copies_and_searches_the_selection) {
+    launch(doc("sample.pdf"));
+    Reader *r = reader();
+    show(ZEBRA_PAGES[0], 300);
+    SDL_FPoint p = text_point(ZEBRA_PAGES[0], "zebra");
+    double_click(p);
+    set_clipboard("");
+    context_menu(p, MENU_COPY_RAW);
+    CHECK_STR(clipboard(), "zebra");
+    CHECK(r->has_selection);
+    set_clipboard("");
+    context_menu(p, MENU_COPY_CLEAN);
+    CHECK_STR(clipboard(), "zebra");
+    context_menu(p, MENU_SEARCH_SELECTION);
+    CHECK_STR(r->search.query, "zebra");
+    CHECK_INT(r->search.hit_count, 3);
+    CHECK_INT(r->search.current, 0); // the selected one
+    // A right click outside the selection clears it first: no copy entries.
+    key(SDL_SCANCODE_ESCAPE, 0);
+    SDL_FPoint margin = screen_point(ZEBRA_PAGES[0], (fz_point){ 30, 400 });
+    right_click(margin.x, margin.y);
+    CHECK(!r->has_selection);
+    CHECK(!context_menu_has(margin, MENU_COPY_CLEAN));
+    CHECK(context_menu_has(margin, MENU_MARK));
+    // Keys close the menu; Esc does nothing else, others work as usual.
+    float y = r->scroll_y;
+    key(SDL_SCANCODE_ESCAPE, 0);
+    CHECK_NEAR(r->scroll_y, y, 0.01);
+    right_click(margin.x, margin.y);
+    key(SDL_SCANCODE_HOME, 0);
+    CHECK_NEAR(r->scroll_y, 0, 0.01);
+}
+
+TEST(right_click_menu_on_links) {
+    launch(doc("sample.pdf"));
+    Reader *r = reader();
+    SDL_FPoint internal = text_point(0, "go to page seven");
+    SDL_FPoint web = text_point(0, "example dot com");
+    SDL_FPoint file = text_point(0, "a local file");
+    // Web links: open (not for file:) and copy the address.
+    CHECK(context_menu_has(web, MENU_LINK_OPEN));
+    CHECK(!context_menu_has(file, MENU_LINK_OPEN));
+    CHECK(!context_menu_has(web, MENU_LINK_SPLIT_V));
+    context_menu(web, MENU_LINK_COPY);
+    CHECK_STR(clipboard(), "https://example.com/kakapo");
+    context_menu(web, MENU_LINK_OPEN);
+    CHECK(wait_for_file_text(out_file("xdg-open.log"), "https://example.com/kakapo", 3000));
+    // Internal ones: split below, to the right, or go there.
+    context_menu(internal, MENU_LINK_SPLIT_H);
+    CHECK_INT(tab()->root->split, SPLIT_H);
+    CHECK_NEAR(reader()->scroll_y, link_target_y(), 0.01);
+    ctrl(SDL_SCANCODE_W);
+    context_menu(internal, MENU_LINK_SPLIT_V);
+    CHECK_INT(tab()->root->split, SPLIT_V);
+    ctrl(SDL_SCANCODE_W);
+    CHECK_INT(pane_count(tab()->root), 1);
+    context_menu(internal, MENU_LINK_OPEN);
+    CHECK_NEAR(r->scroll_y, link_target_y(), 0.01);
+}
+
+TEST(right_click_menu_back_forward_mark_and_panes) {
+    launch(doc("sample.pdf"));
+    Reader *r = reader();
+    show(1, 0);
+    SDL_FPoint p = screen_point(1, (fz_point){ 30, 400 });
+    CHECK(!context_menu_has(p, MENU_BACK));
+    context_menu(p, MENU_MARK);
+    for (int i = 0; i < 3; i++) key(SDL_SCANCODE_PAGEDOWN, 0);
+    float later = r->scroll_y;
+    CHECK(context_menu_has(p, MENU_BACK));
+    CHECK(!context_menu_has(p, MENU_FORWARD));
+    context_menu(p, MENU_BACK);
+    CHECK_NEAR(r->scroll_y, r->page_top[1], 0.01);
+    context_menu(p, MENU_FORWARD);
+    CHECK_NEAR(r->scroll_y, later, 0.01);
+    // Panes: only offered in a split tab.
+    CHECK(!context_menu_has(p, MENU_PANE_CLOSE));
+    ctrl(SDL_SCANCODE_RETURN);
+    ctrl(SDL_SCANCODE_RETURN);
+    CHECK_INT(pane_count(tab()->root), 3);
+    PaneGeometry g = geometry();
+    SDL_FPoint q = { (float)g.view.x + 20, (float)g.view.y + 200 };
+    context_menu(q, MENU_PANE_CLOSE_OTHERS);
+    CHECK_INT(pane_count(tab()->root), 1);
+    ctrl(SDL_SCANCODE_RETURN);
+    g = geometry();
+    q = (SDL_FPoint){ (float)g.view.x + 20, (float)g.view.y + 200 };
+    context_menu(q, MENU_PANE_CLOSE);
+    CHECK_INT(pane_count(tab()->root), 1);
+    CHECK_INT(tab_count, 1);
+}
+
+// --- Themes --------------------------------------------------------------------------
+
+// Spots whose color says which theme is showing: the page's paper, the
+// window background beside the page, the toolbar.
+static uint32_t paper_color(void) {
+    // Right of the text, and below where a notice shows.
+    SDL_FPoint p = screen_point(current_page(), (fz_point){ 560, 420 });
+    if (p.y < (float)geometry().view.y + 60) p = screen_point(current_page() + 1, (fz_point){ 560, 420 });
+    return pixel(p.x, p.y);
+}
+static uint32_t window_bg_color(void) {
+    PaneGeometry g = geometry();
+    return pixel((float)g.view.x + 5, (float)g.view.y + 300);
+}
+static uint32_t toolbar_color(void) {
+    SDL_FRect z = toolbar().zoom_in;
+    return pixel(z.x + z.w + 40, (float)tab_bar_height(1.0f) + 3);
+}
+
+#define CHECK_THEMES(ui, doc_) \
+    do { const Theme *u_ = (ui) ? &THEME_DARK : &THEME_LIGHT; \
+         CHECK_INT(theme.dark, (ui)); CHECK_INT(doc_theme.dark, (doc_)); \
+         if (!color_near(window_bg_color(), u_->window_bg, 2)) fail(__FILE__, __LINE__, "window background is #%06X, expected #%06X", window_bg_color(), u_->window_bg); \
+         if (!color_near(toolbar_color(), u_->panel, 2)) fail(__FILE__, __LINE__, "toolbar is #%06X, expected #%06X", toolbar_color(), u_->panel); \
+         uint32_t p_ = (doc_) ? THEME_DARK.paper : 0xFFFFFF; \
+         if (!color_near(paper_color(), p_, 3)) fail(__FILE__, __LINE__, "paper is #%06X, expected #%06X", paper_color(), p_); \
+    } while (0)
+
+static bool is_dark_theme_ink(uint32_t c) { return color_near(c, THEME_DARK.ink, 0x10); }
+
+TEST(i_switches_the_document_theme) {
+    launch(doc("sample.pdf"));
+    CHECK_THEMES(false, false);
+    key(SDL_SCANCODE_I, 0);
+    CHECK_THEMES(false, true);
+    CHECK_CONTAINS(read_file(settings_file()), "document_theme dark\n");
+    CHECK_CONTAINS(read_file(settings_file()), "interface_theme auto\n");
+    // Text is light on dark now.
+    fz_rect heading = fz_rect_from_quad(find_text(0, "Page 1"));
+    SDL_FPoint a = screen_point(0, (fz_point){ heading.x0, heading.y0 });
+    SDL_FPoint b = screen_point(0, (fz_point){ heading.x1, heading.y1 });
+    SDL_FRect r = { a.x, a.y, b.x - a.x, b.y - a.y };
+    CHECK(count_pixels(r, is_dark_theme_ink) > 50);
+    // And back.
+    key(SDL_SCANCODE_I, 0);
+    CHECK_THEMES(false, false);
+    CHECK_CONTAINS(read_file(settings_file()), "document_theme light\n");
+}
+
+TEST(toolbar_menu_sets_both_themes) {
+    launch(doc("sample.pdf"));
+    toolbar_menu(MENU_DOC_DARK);
+    CHECK_THEMES(false, true);
+    toolbar_menu(MENU_UI_DARK);
+    CHECK_THEMES(true, true);
+    CHECK_CONTAINS(read_file(settings_file()), "interface_theme dark\n");
+    toolbar_menu(MENU_DOC_LIGHT);
+    CHECK_THEMES(true, false);
+    toolbar_menu(MENU_UI_AUTO); // the desktop is light (READER_THEME)
+    toolbar_menu(MENU_DOC_AUTO);
+    CHECK_THEMES(false, false);
+    CHECK_CONTAINS(read_file(settings_file()), "interface_theme auto\ndocument_theme auto\n");
+}
+
+TEST(auto_themes_follow_the_desktop_live) {
+    launch(doc("sample.pdf"));
+    CHECK_THEMES(false, false);
+    setenv("READER_THEME", "dark", 1);
+    push((SDL_Event){ .type = SDL_EVENT_SYSTEM_THEME_CHANGED });
+    step();
+    CHECK_THEMES(true, true);
+    setenv("READER_THEME", "light", 1);
+    push((SDL_Event){ .type = SDL_EVENT_SYSTEM_THEME_CHANGED });
+    step();
+    CHECK_THEMES(false, false);
+}
+
+TEST(themes_are_read_from_the_settings_file) {
+    write_file(settings_file(), "interface_theme dark\ndocument_theme light\n");
+    launch(doc("sample.pdf"));
+    CHECK_THEMES(true, false);
+    // A dark desktop doesn't change a theme that isn't Auto.
+    setenv("READER_THEME", "dark", 1);
+    push((SDL_Event){ .type = SDL_EVENT_SYSTEM_THEME_CHANGED });
+    step();
+    CHECK_THEMES(true, false);
+}
+
+// --- Document properties ---------------------------------------------------------------
+
+// Copy the open properties (Ctrl+C), once the fonts are all found.
+static const char *copy_properties(void) {
+    for (int i = 0; i < 40; i++) {
+        set_clipboard("");
+        ctrl(SDL_SCANCODE_C);
+        const char *text = clipboard();
+        if (text && strstr(text, "Fonts (") && !strstr(text, "looking")) return text;
+        wait_ms(50);
+    }
+    return clipboard();
+}
+
+TEST(document_properties_show_metadata_and_fonts) {
+    launch(doc("sample.pdf"));
+    ctrl(SDL_SCANCODE_D);
+    const char *text = copy_properties();
+    CHECK_CONTAINS(text, "File: sample.pdf\n");
+    CHECK_CONTAINS(text, "Title: Kakapo Test Document\n");
+    CHECK_CONTAINS(text, "Author: Test Author\n");
+    CHECK_CONTAINS(text, "Pages: 12\n");
+    CHECK_CONTAINS(text, "Page size: 8.50 \xC3\x97 11.00 in");
+    CHECK_CONTAINS(text, "Fonts (1)\n  Helvetica");
+    // It has the keyboard until Esc.
+    float y = reader()->scroll_y;
+    key(SDL_SCANCODE_J, 0);
+    CHECK_NEAR(reader()->scroll_y, y, 0.01);
+    key(SDL_SCANCODE_ESCAPE, 0);
+    key(SDL_SCANCODE_J, 0);
+    CHECK(reader()->scroll_y > y);
+    // From the toolbar menu too; Ctrl+D closes it, as does a click outside.
+    toolbar_menu(MENU_PROPERTIES);
+    CHECK_CONTAINS(copy_properties(), "Title: Kakapo Test Document\n");
+    ctrl(SDL_SCANCODE_D);
+    y = reader()->scroll_y;
+    key(SDL_SCANCODE_J, 0);
+    CHECK(reader()->scroll_y > y);
+    ctrl(SDL_SCANCODE_D);
+    click(5, 700);
+    y = reader()->scroll_y;
+    key(SDL_SCANCODE_J, 0);
+    CHECK(reader()->scroll_y > y);
+}
+
+TEST(document_properties_of_an_epub) {
+    launch(doc("book.epub"));
+    ctrl(SDL_SCANCODE_D);
+    const char *text = copy_properties();
+    CHECK_CONTAINS(text, "Title: Kakapo Test Book\n");
+    CHECK_CONTAINS(text, "Author: Test Author\n");
+    CHECK_CONTAINS(text, "Pages: 4\n");
+    CHECK_LACKS(text, "Fonts (0)");
+}
+
+// --- The table of contents -------------------------------------------------------------
+
+TEST(sidebar_shows_the_table_of_contents) {
+    launch(doc("sample.pdf"));
+    Reader *r = reader();
+    key(SDL_SCANCODE_F12, 0);
+    CHECK(r->sidebar_open);
+    CHECK_INT(r->outline_count, 6);
+    PaneGeometry g = geometry();
+    CHECK_INT(g.side_w, (int)SIDEBAR_W_PX);
+    CHECK_COLOR(10, g.view.y + g.view.h - 10, THEME_LIGHT.panel);
+    // The view moved over to make room, and the page no longer fits across.
+    CHECK_INT(g.view.x, (int)SIDEBAR_W_PX);
+    CHECK(g.hb_h > 0);
+
+    click_at(sidebar_row("Chapter Two"));
+    CHECK_NEAR(r->scroll_y, r->page_top[4], 0.01);
+    // Collapse and expand a chapter with its triangle.
+    int rows = r->outline_visible_count;
+    bool open = r->outline[0].open;
+    click_at(sidebar_triangle("Chapter One"));
+    CHECK_INT(r->outline[0].open, !open);
+    CHECK_INT(r->outline_visible_count, rows + (open ? -2 : 2));
+    if (r->outline[3].open == false) click_at(sidebar_triangle("Chapter Two"));
+    click_at(sidebar_row("Section 2.1"));
+    CHECK_NEAR(r->scroll_y, r->page_top[5] + 380 - SIDEBAR_HEADING_GAP_PT, 0.01);
+    // Jumps from the sidebar are remembered.
+    alt(SDL_SCANCODE_LEFT);
+    CHECK_NEAR(r->scroll_y, r->page_top[4], 0.01);
+    // The toolbar button closes it too.
+    click_rect(toolbar().sidebar_button);
+    CHECK(!r->sidebar_open);
+    CHECK_INT(geometry().side_w, 0);
+}
+
+static bool is_not_panel(uint32_t c) { return !color_near(c, THEME_LIGHT.panel, 8); }
+
+TEST(sidebar_says_when_there_is_no_table_of_contents) {
+    launch(doc("labels.pdf"));
+    key(SDL_SCANCODE_F12, 0);
+    CHECK_INT(reader()->outline_count, 0);
+    PaneGeometry g = geometry();
+    CHECK(count_pixels((SDL_FRect){ 5, (float)g.view.y + 5, (float)g.side_w - 20, 30 }, is_not_panel) > 30);
+}
+
+TEST(sidebar_for_an_epub) {
+    launch(doc("book.epub"));
+    key(SDL_SCANCODE_F12, 0);
+    CHECK_INT(reader()->outline_count, 4);
+    click_at(sidebar_row("Chapter Three"));
+    CHECK_INT(current_page(), 3);
+    if (!reader()->outline[1].open) click_at(sidebar_triangle("Chapter Two"));
+    click_at(sidebar_row("Japanese text"));
+    CHECK_INT(current_page(), 2);
+    find_text(2, "カタカナ");
+}
+
+TEST(sidebar_is_per_pane_and_its_edge_drags) {
+    launch(doc("sample.pdf"));
+    key(SDL_SCANCODE_F12, 0);
+    // Drag its edge 100 pixels to the right.
+    PaneGeometry g = geometry();
+    float edge = (float)g.side_w;
+    drag((SDL_FPoint){ edge, 300 }, (SDL_FPoint){ edge + 100, 300 });
+    T.sidebar_w = SIDEBAR_W_PX + 100;
+    CHECK_INT(geometry().side_w, (int)SIDEBAR_W_PX + 100);
+    // A new pane gets the sidebar too, but each pane opens and closes its own.
+    ctrl(SDL_SCANCODE_RETURN);
+    CHECK(reader()->sidebar_open);
+    key(SDL_SCANCODE_F12, 0);
+    CHECK(!reader()->sidebar_open);
+    CHECK(tab()->root->child[0]->reader->sidebar_open);
+    quit();
+    CHECK_CONTAINS(read_file(session_file()), "sidebar_width 360\n");
+}
+
+// --- Tabs ------------------------------------------------------------------------------
+
+TEST(tabs_switch_with_keys) {
+    launch(doc("sample.pdf"), doc("labels.pdf"), doc("wide.pdf"), doc("book.epub"));
+    CHECK_INT(tab_count, 4);
+    CHECK_INT(active_tab, 3); // the last one opened
+    CHECK_STR(window_title(), "book.epub  [1 / 4]  100%");
+    ctrl(SDL_SCANCODE_PAGEDOWN);
+    CHECK_INT(active_tab, 0);
+    CHECK_STR(window_title(), "sample.pdf  [1 / 12]  100%");
+    ctrl(SDL_SCANCODE_PAGEUP);
+    CHECK_INT(active_tab, 3);
+    ctrl(SDL_SCANCODE_PAGEUP);
+    CHECK_INT(active_tab, 2);
+    alt(SDL_SCANCODE_1);
+    CHECK_INT(active_tab, 0);
+    alt(SDL_SCANCODE_2);
+    CHECK_INT(active_tab, 1);
+    alt(SDL_SCANCODE_9); // the last
+    CHECK_INT(active_tab, 3);
+    alt(SDL_SCANCODE_8); // no tab 8
+    CHECK_INT(active_tab, 3);
+    // Each tab keeps its own place.
+    key(SDL_SCANCODE_PAGEDOWN, 0);
+    float y = reader()->scroll_y;
+    alt(SDL_SCANCODE_1);
+    CHECK_NEAR(reader()->scroll_y, 0, 0.01);
+    alt(SDL_SCANCODE_4);
+    CHECK_NEAR(reader()->scroll_y, y, 0.01);
+}
+
+// Ctrl+Tab `n` times while holding Ctrl, then let go of it.
+static void ctrl_tab(int n) {
+    for (int i = 0; i < n; i++) key(SDL_SCANCODE_TAB, SDL_KMOD_LCTRL);
+    T.mods = 0;
+    SDL_Event e = { .type = SDL_EVENT_KEY_UP };
+    e.key.scancode = SDL_SCANCODE_LCTRL;
+    e.key.key = SDLK_LCTRL;
+    push(e);
+    step();
+}
+
+TEST(ctrl_tab_goes_back_through_recently_used_tabs) {
+    launch(doc("sample.pdf"), doc("labels.pdf"), doc("wide.pdf"));
+    CHECK_INT(active_tab, 2); // used: wide, labels, sample
+    ctrl_tab(1);
+    CHECK_INT(active_tab, 1);
+    ctrl_tab(1); // back where we were
+    CHECK_INT(active_tab, 2);
+    ctrl_tab(2); // two back: sample
+    CHECK_INT(active_tab, 0);
+    ctrl_tab(1); // used: sample, wide, labels
+    CHECK_INT(active_tab, 2);
+}
+
+TEST(tab_bar_clicks_close_and_drags) {
+    launch(doc("sample.pdf"), doc("labels.pdf"), doc("wide.pdf"), doc("book.epub"));
+    click_at(tab_point(1));
+    CHECK_INT(active_tab, 1);
+    // Drag the first tab to the third place.
+    drag(tab_point(0), tab_point(2));
+    CHECK_STR(tab_name(0), "labels.pdf");
+    CHECK_STR(tab_name(1), "wide.pdf");
+    CHECK_STR(tab_name(2), "sample.pdf");
+    CHECK_INT(active_tab, 2);
+    // Middle click closes; so does the X.
+    middle_click(tab_point(0).x, tab_point(0).y);
+    CHECK_INT(tab_count, 3);
+    CHECK_STR(tab_name(0), "wide.pdf");
+    click_rect(tab_close_button(2));
+    CHECK_INT(tab_count, 2);
+    CHECK_STR(tab_name(0), "wide.pdf");
+    CHECK_STR(tab_name(1), "sample.pdf");
+    // The X lights up under the mouse.
+    SDL_FRect x = tab_close_button(0);
+    Patch before = patch_take(x);
+    mouse_move(x.x + x.w / 2, x.y + x.h / 2);
+    CHECK(patch_changed(before) > 20);
+}
+
+TEST(ctrl_w_closes_tabs_and_the_last_one_quits) {
+    launch(doc("sample.pdf"), doc("labels.pdf"));
+    ctrl(SDL_SCANCODE_W);
+    CHECK_INT(tab_count, 1);
+    CHECK_STR(tab_name(0), "sample.pdf");
+    ctrl(SDL_SCANCODE_W);
+    CHECK(T.quit);
+}
+
+TEST(ctrl_t_opens_a_new_tab_with_the_open_dialog) {
+    launch(doc("sample.pdf"));
+    ctrl(SDL_SCANCODE_T);
+    CHECK_INT(tab_count, 2);
+    CHECK_INT(active_tab, 1);
+    CHECK(reader()->doc == nullptr);
+    CHECK_STR(tab_name(1), "New tab");
+    // Esc closes the dialog and its tab.
+    key(SDL_SCANCODE_ESCAPE, 0);
+    CHECK_INT(tab_count, 1);
+    CHECK_INT(active_tab, 0);
+    // The dialog starts in the document's folder: type a name, Enter.
+    ctrl(SDL_SCANCODE_T);
+    type("labels");
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_INT(tab_count, 2);
+    CHECK_INT(active_tab, 1);
+    CHECK_STR(tab_name(1), "labels.pdf");
+}
+
+// --- Split panes ------------------------------------------------------------------------
+
+TEST(ctrl_enter_splits_and_each_pane_scrolls_on_its_own) {
+    launch(doc("sample.pdf"));
+    show(2, 0);
+    ctrl(SDL_SCANCODE_RETURN);
+    Pane *root = tab()->root;
+    CHECK_INT(pane_count(root), 2);
+    CHECK_INT(root->split, SPLIT_V);
+    Pane *left = root->child[0], *right = root->child[1];
+    CHECK(tab()->focus == right); // the new one
+    CHECK_STR(right->reader->path, left->reader->path);
+    CHECK_NEAR(right->reader->scroll_y, left->reader->scroll_y, 0.01);
+    CHECK(left->rect.x + left->rect.w < right->rect.x);
+    // Keys scroll the focused pane only.
+    float y = left->reader->scroll_y;
+    key(SDL_SCANCODE_PAGEDOWN, 0);
+    CHECK(right->reader->scroll_y > y);
+    CHECK_NEAR(left->reader->scroll_y, y, 0.01);
+    // A click focuses a pane.
+    PaneGeometry lg = geometry_of(left);
+    click((float)lg.view.x + 10, (float)lg.view.y + 200);
+    CHECK(tab()->focus == left);
+    key(SDL_SCANCODE_END, 0);
+    CHECK_INT(reader_current_page(left->reader), 11);
+    CHECK(reader_current_page(right->reader) < 11);
+    // The wheel scrolls the pane under the mouse, focused or not.
+    PaneGeometry rg = geometry_of(right);
+    float ry = right->reader->scroll_y;
+    wheel((float)rg.view.x + 100, (float)rg.view.y + 100, 0, -1);
+    CHECK(right->reader->scroll_y > ry);
+    CHECK(tab()->focus == left);
+    // Ctrl+Shift+Enter: below.
+    key(SDL_SCANCODE_RETURN, SDL_KMOD_LCTRL | SDL_KMOD_LSHIFT);
+    CHECK_INT(pane_count(tab()->root), 3);
+    CHECK_INT(tab()->root->child[0]->split, SPLIT_H);
+    // Ctrl+W closes panes, the focused one first; the one beside it gets focus.
+    ctrl(SDL_SCANCODE_W);
+    CHECK_INT(pane_count(tab()->root), 2);
+    CHECK(tab()->focus == tab()->root->child[0]);
+    ctrl(SDL_SCANCODE_W);
+    CHECK_INT(pane_count(tab()->root), 1);
+    CHECK_INT(tab_count, 1);
+}
+
+TEST(dragging_a_divider_resizes_panes) {
+    launch(doc("sample.pdf"));
+    ctrl(SDL_SCANCODE_RETURN);
+    Pane *root = tab()->root;
+    float x = (float)(root->child[0]->rect.x + root->child[0]->rect.w) + 1.0f;
+    mouse_move(x, 300);
+    CHECK_INT(T.cursor, SDL_SYSTEM_CURSOR_EW_RESIZE);
+    drag((SDL_FPoint){ x, 300 }, (SDL_FPoint){ x + 100, 300 });
+    CHECK_NEAR(root->ratio, (float)(root->child[0]->rect.w) / (float)(root->rect.w - pane_divider_width(1.0f)), 0.01);
+    CHECK_NEAR(root->child[0]->rect.w, 599, 2);
+    // Not smaller than PANE_MIN_PX.
+    x = (float)(root->child[0]->rect.x + root->child[0]->rect.w) + 1.0f;
+    drag((SDL_FPoint){ x, 300 }, (SDL_FPoint){ 900, 300 });
+    CHECK_NEAR(root->child[1]->rect.w, PANE_MIN_PX, 2);
+}
+
+TEST(panes_too_small_to_share_dont_split) {
+    launch(doc("sample.pdf"));
+    for (int i = 0; i < 6; i++) ctrl(SDL_SCANCODE_RETURN);
+    CHECK_INT(pane_count(tab()->root), 4); // 1000 -> 499 -> 249 -> 124: too small
+    for (Pane *p = pane_first_leaf(tab()->root); p; p = pane_next_leaf(p)) CHECK(p->rect.w >= PANE_MIN_PX);
+}
+
+// --- Opening files: the open dialog and recent files ---------------------------------------
+
+TEST(open_dialog_lists_folders_then_documents) {
+    launch(doc("sample.pdf"));
+    // It starts in the document's folder, listing sub/ first, then the
+    // documents by name (not notes.dat): sub/ book broken labels sample wide.
+    ctrl(SDL_SCANCODE_O);
+    for (int i = 0; i < 5; i++) key(SDL_SCANCODE_DOWN, 0);
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_STR(tab_name(0), "wide.pdf");
+    CHECK_INT(tab_count, 1); // in this tab
+    // Tab / Shift+Tab move too; Up from the top wraps to the bottom.
+    ctrl(SDL_SCANCODE_O);
+    for (int i = 0; i < 4; i++) key(SDL_SCANCODE_TAB, 0);
+    shift(SDL_SCANCODE_TAB);
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_STR(tab_name(0), "labels.pdf");
+    ctrl(SDL_SCANCODE_O);
+    key(SDL_SCANCODE_UP, 0);
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_STR(tab_name(0), "wide.pdf");
+}
+
+TEST(open_dialog_filters_and_goes_into_folders) {
+    launch(doc("sample.pdf"));
+    ctrl(SDL_SCANCODE_O);
+    type("SUB"); // case doesn't matter
+    key(SDL_SCANCODE_RETURN, 0); // into sub/
+    key(SDL_SCANCODE_RETURN, 0); // its only document
+    CHECK_STR(tab_name(0), "nested.pdf");
+    // Ctrl+Backspace goes up a folder; filters match anywhere in the name.
+    ctrl(SDL_SCANCODE_O);
+    ctrl(SDL_SCANCODE_BACKSPACE);
+    type("mpl");
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_STR(tab_name(0), "sample.pdf");
+    // A whole path can be pasted in (after clearing the input a folder at a time).
+    ctrl(SDL_SCANCODE_O);
+    for (int i = 0; i < 64; i++) key_events(SDL_SCANCODE_BACKSPACE, SDL_KMOD_LCTRL);
+    step();
+    set_clipboard(doc("book.epub"));
+    ctrl(SDL_SCANCODE_V);
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_STR(tab_name(0), "book.epub");
+}
+
+TEST(open_dialog_keeps_the_document_when_a_file_wont_open) {
+    launch(doc("sample.pdf"));
+    show(3, 0);
+    ctrl(SDL_SCANCODE_O);
+    type("broken");
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_STR(tab_name(0), "sample.pdf");
+    CHECK_INT(current_page(), 3);
+    // The dialog stays (with the error) and has the keyboard...
+    float y = reader()->scroll_y;
+    key(SDL_SCANCODE_PAGEDOWN, 0);
+    CHECK_NEAR(reader()->scroll_y, y, 0.01);
+    // ...until Esc.
+    key(SDL_SCANCODE_ESCAPE, 0);
+    key(SDL_SCANCODE_PAGEDOWN, 0);
+    CHECK(reader()->scroll_y > y);
+}
+
+TEST(open_dialog_dims_the_document_behind_it) {
+    launch(doc("sample.pdf"));
+    uint32_t before = window_bg_color();
+    ctrl(SDL_SCANCODE_O);
+    uint32_t after = window_bg_color();
+    CHECK(after != before);
+    CHECK((after & 0xFF) < (before & 0xFF));
+    key(SDL_SCANCODE_ESCAPE, 0);
+    CHECK(window_bg_color() == before);
+}
+
+TEST(ctrl_r_opens_recently_read_files) {
+    launch(doc("sample.pdf"));
+    show(5, 0);
+    ctrl(SDL_SCANCODE_O);
+    type("labels");
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_STR(tab_name(0), "labels.pdf");
+    // The list leaves out the document already here: just sample.pdf.
+    ctrl(SDL_SCANCODE_R);
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_STR(tab_name(0), "sample.pdf");
+    CHECK_INT(current_page(), 5); // where it was left
+    // Typing filters it; nothing matching, Enter does nothing.
+    ctrl(SDL_SCANCODE_R);
+    type("zzz");
+    key(SDL_SCANCODE_RETURN, 0);
+    key(SDL_SCANCODE_ESCAPE, 0);
+    CHECK_STR(tab_name(0), "sample.pdf");
+    // Ctrl+R in the dialog switches to folders and back.
+    ctrl(SDL_SCANCODE_R);
+    ctrl(SDL_SCANCODE_R); // folders
+    type("wide");
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_STR(tab_name(0), "wide.pdf");
+    ctrl(SDL_SCANCODE_O);
+    ctrl(SDL_SCANCODE_R); // recent: wide is here, so sample, labels
+    type("lab");
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_STR(tab_name(0), "labels.pdf");
+}
+
+// --- What's kept between runs ----------------------------------------------------------------
+
+TEST(session_restores_tabs_panes_and_places) {
+    if (T.phase == 0) {
+        launch(doc("sample.pdf"), doc("labels.pdf"), doc("book.epub"));
+        alt(SDL_SCANCODE_1);
+        type("+++");
+        click_rect(toolbar().page_box);
+        type("8");
+        key(SDL_SCANCODE_RETURN, 0);
+        key(SDL_SCANCODE_F12, 0);
+        alt(SDL_SCANCODE_2);
+        ctrl(SDL_SCANCODE_RETURN);
+        alt(SDL_SCANCODE_1);
+        SDL_SetWindowSize(window(), 800, 600);
+        step();
+        quit();
+        const char *session = read_file(session_file());
+        CHECK_CONTAINS(session, "window 800 600 0\n");
+        CHECK_CONTAINS(session, "active 0\n");
+        CHECK_CONTAINS(session, "tab split v 0.5000 focus=1\n");
+        next_phase();
+    }
+    launch();
+    CHECK_INT(tab_count, 3);
+    CHECK_INT(active_tab, 0);
+    CHECK_STR(tab_name(0), "sample.pdf");
+    CHECK_STR(tab_name(1), "labels.pdf");
+    CHECK_STR(tab_name(2), "book.epub");
+    Reader *r = reader();
+    CHECK_INT(zoom_percent(r->zoom), 150);
+    CHECK_INT(current_page(), 7);
+    CHECK(r->sidebar_open);
+    CHECK_INT(pane_count(tabs[1].root), 2);
+    CHECK_INT(tabs[1].root->split, SPLIT_V);
+    CHECK(tabs[1].focus == tabs[1].root->child[1]);
+    int w, h;
+    SDL_GetWindowSize(window(), &w, &h);
+    CHECK_INT(w, 800);
+    CHECK_INT(h, 600);
+    // The recently-used order too: Ctrl+Tab goes to labels.
+    ctrl_tab(1);
+    CHECK_INT(active_tab, 1);
+}
+
+TEST(reopening_a_file_comes_back_where_it_was_left) {
+    launch(doc("sample.pdf"));
+    if (T.phase == 0) {
+        click_rect(toolbar().page_box);
+        type("9");
+        key(SDL_SCANCODE_RETURN, 0);
+        type("++");
+        key(SDL_SCANCODE_F12, 0);
+        ctrl(SDL_SCANCODE_W); // the last tab: quits, with nothing in the session
+        CHECK(T.quit);
+        CHECK_LACKS(read_file(session_file()), "tab ");
+        CHECK_CONTAINS(read_file(history_file()), " 125 8 ");
+        next_phase();
+    }
+    CHECK_INT(current_page(), 8);
+    CHECK_INT(zoom_percent(reader()->zoom), 125);
+    CHECK(reader()->sidebar_open);
+}
+
+TEST(a_second_launch_hands_its_files_to_the_running_reader) {
+    launch(doc("sample.pdf"));
+    pid_t pid;
+    char *argv[] = { T.exe, "--reader", (char *)doc("labels.pdf"), nullptr };
+    extern char **environ;
+    REQUIRE(posix_spawn(&pid, T.exe, nullptr, nullptr, argv, environ) == 0);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0); // it went right away
+    for (int i = 0; i < 60 && tab_count < 2; i++) {
+        SDL_Delay(50);
+        step();
+    }
+    CHECK_INT(tab_count, 2);
+    CHECK_STR(tab_name(active_tab), "labels.pdf");
+}
+
+// --- Little things ------------------------------------------------------------------------
+
+TEST(toolbar_buttons_have_tooltips) {
+    launch(doc("sample.pdf"));
+    SDL_FRect z = toolbar().zoom_in;
+    SDL_FRect below = { z.x, z.y + z.h + 2, 150, 26 };
+    Patch none = patch_take(below);
+    mouse_move(z.x + z.w / 2, z.y + z.h / 2);
+    CHECK_INT(patch_changed(none), 0); // not yet
+    wait_ms(TOOLTIP_DELAY_MS + 200);
+    CHECK(patch_changed(none) > 50);
+    // It goes when the mouse does.
+    mouse_move(500, 400);
+    CHECK_INT(patch_changed(none), 0);
+}
+
+TEST(hovering_a_link_says_where_it_goes) {
+    launch(doc("sample.pdf"));
+    PaneGeometry g = geometry();
+    SDL_FRect corner = { (float)g.view.x, (float)(g.view.y + g.view.h) - 40, 200, 40 };
+    Patch none = patch_take(corner);
+    SDL_FPoint p = text_point(0, "go to page seven");
+    mouse_move(p.x, p.y);
+    CHECK(patch_changed(none) > 50); // "Page 7"
+    p = text_point(0, "Kakapo test document");
+    mouse_move(p.x, p.y);
+    CHECK_INT(patch_changed(none), 0);
+}
+
+// =============================================================================
+// The list
+// =============================================================================
+
+typedef struct {
+    const char *name;
+    void (*fn)(void);
+} Test;
+
+#define T_(name) { #name, test_##name }
+static const Test TESTS[] = {
+    T_(opens_pdf_from_command_line),
+    T_(epub_is_laid_out_once_at_a_fixed_page_size),
+    T_(no_files_and_no_session_start_with_the_open_dialog),
+    T_(files_that_cant_be_opened_are_skipped),
+    T_(opening_an_open_file_again_switches_to_it),
+    T_(arrows_and_j_k_scroll_a_little),
+    T_(page_down_page_up_and_space_scroll_a_screen),
+    T_(home_and_end_go_to_the_ends),
+    T_(left_right_h_l_go_by_page),
+    T_(mouse_wheel_scrolls),
+    T_(shift_wheel_scrolls_sideways_when_zoomed_in),
+    T_(plus_minus_and_ctrl_keys_zoom),
+    T_(zoom_stops_at_the_ends_of_its_range),
+    T_(toolbar_zoom_buttons_and_box),
+    T_(scrollbar_track_click_jumps_and_thumb_drags),
+    T_(horizontal_scrollbar_when_pages_are_wider_than_the_pane),
+    T_(a_wide_page_makes_the_whole_document_scroll_sideways),
+    T_(page_box_goes_to_a_page),
+    T_(book_page_box_uses_the_pdfs_page_labels),
+    T_(book_page_box_learns_the_books_numbering),
+    T_(search_finds_matches_and_steps_through_them),
+    T_(escape_hides_the_search_highlights),
+    T_(slash_starts_a_search_and_keys_type_into_the_box),
+    T_(search_without_matches_stays_put),
+    T_(search_scrolls_sideways_to_a_match),
+    T_(search_starts_from_where_you_are),
+    T_(ctrl_c_copies_lines_joined_into_paragraphs),
+    T_(double_click_selects_a_word_and_triple_click_a_line),
+    T_(selection_goes_across_pages),
+    T_(double_click_selects_japanese_words_by_kind_of_character),
+    T_(clicking_a_link_jumps_and_back_forward_return),
+    T_(the_cursor_says_what_a_click_does),
+    T_(web_and_mail_links_open_outside_and_others_dont),
+    T_(ctrl_click_opens_a_link_in_a_new_split),
+    T_(epub_links_go_to_other_chapters),
+    T_(m_marks_a_spot_to_come_back_to),
+    T_(back_goes_to_the_previous_document),
+    T_(right_click_menu_copies_and_searches_the_selection),
+    T_(right_click_menu_on_links),
+    T_(right_click_menu_back_forward_mark_and_panes),
+    T_(i_switches_the_document_theme),
+    T_(toolbar_menu_sets_both_themes),
+    T_(auto_themes_follow_the_desktop_live),
+    T_(themes_are_read_from_the_settings_file),
+    T_(document_properties_show_metadata_and_fonts),
+    T_(document_properties_of_an_epub),
+    T_(sidebar_shows_the_table_of_contents),
+    T_(sidebar_says_when_there_is_no_table_of_contents),
+    T_(sidebar_for_an_epub),
+    T_(sidebar_is_per_pane_and_its_edge_drags),
+    T_(tabs_switch_with_keys),
+    T_(ctrl_tab_goes_back_through_recently_used_tabs),
+    T_(tab_bar_clicks_close_and_drags),
+    T_(ctrl_w_closes_tabs_and_the_last_one_quits),
+    T_(ctrl_t_opens_a_new_tab_with_the_open_dialog),
+    T_(ctrl_enter_splits_and_each_pane_scrolls_on_its_own),
+    T_(dragging_a_divider_resizes_panes),
+    T_(panes_too_small_to_share_dont_split),
+    T_(open_dialog_lists_folders_then_documents),
+    T_(open_dialog_filters_and_goes_into_folders),
+    T_(open_dialog_keeps_the_document_when_a_file_wont_open),
+    T_(open_dialog_dims_the_document_behind_it),
+    T_(ctrl_r_opens_recently_read_files),
+    T_(session_restores_tabs_panes_and_places),
+    T_(reopening_a_file_comes_back_where_it_was_left),
+    T_(a_second_launch_hands_its_files_to_the_running_reader),
+    T_(toolbar_buttons_have_tooltips),
+    T_(hovering_a_link_says_where_it_goes),
+};
+#undef T_
+constexpr int TEST_COUNT = sizeof(TESTS) / sizeof(TESTS[0]);
+
+// =============================================================================
+// Running a test (in its own process)
+// =============================================================================
+
+[[noreturn]] static void finish(void) {
+    quit();
+    remove_runtime_dir();
+    printf("%s: %d failure%s\n", T.name, T.failures, T.failures == 1 ? "" : "s");
+    fflush(stdout);
+    _exit(T.failures > 0 ? 1 : 0);
+}
+
+static int test_thread(void *arg) {
+    ((const Test *)arg)->fn();
+    finish();
+}
+
+static void env_dir(const char *var, const char *sub) {
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/%s", T.out, sub);
+    mkdir(path, 0755);
+    setenv(var, path, 1);
+}
+
+// Everything the reader reads from outside, pointed into this test's folder.
+static void set_up_environment(void) {
+    env_dir("XDG_STATE_HOME", "state");
+    env_dir("XDG_CONFIG_HOME", "config");
+    env_dir("XDG_DATA_HOME", "data");
+    // A short folder of its own: socket paths must fit in 108 bytes, and
+    // a longer one would fall back to /tmp (which the user's reader may use).
+    snprintf(T.runtime, sizeof(T.runtime), "/tmp/kakapo-test-XXXXXX");
+    if (!mkdtemp(T.runtime)) { perror("mkdtemp"); exit(1); }
+    setenv("XDG_RUNTIME_DIR", T.runtime, 1);
+    setenv("SDL_VIDEO_DRIVER", "offscreen", 1);
+    setenv("SDL_RENDER_DRIVER", "software", 1);
+    setenv("READER_THEME", "light", 1);
+    setenv("READER_FILE_PICKER", "overlay", 1);
+    unsetenv("XDG_ACTIVATION_TOKEN");
+    setenv("KAKAPO_TEST_OUT", T.out, 1);
+
+    // The fake xdg-open, first on the PATH.
+    char bin[PATH_MAX], script[PATH_MAX + 32], path[PATH_MAX * 2];
+    snprintf(bin, sizeof(bin), "%s/bin", T.out);
+    mkdir(bin, 0755);
+    snprintf(script, sizeof(script), "%s/xdg-open", bin);
+    write_text_file(script, "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$KAKAPO_TEST_OUT/xdg-open.log\"\n");
+    chmod(script, 0755);
+    const char *old = getenv("PATH");
+    snprintf(path, sizeof(path), "%s:%s", bin, old ? old : "/usr/bin:/bin");
+    setenv("PATH", path, 1);
+}
+
+static int run_one(const char *name, int phase) {
+    const Test *test = nullptr;
+    for (int i = 0; i < TEST_COUNT; i++) {
+        if (strcmp(TESTS[i].name, name) == 0) test = &TESTS[i];
+    }
+    if (!test) {
+        fprintf(stderr, "no test called %s\n", name);
+        return 2;
+    }
+    T.name = test->name;
+    T.phase = phase;
+    T.sidebar_w = SIDEBAR_W_PX;
+    snprintf(T.out, sizeof(T.out), "%s/out/%s", T.base, name);
+    set_up_environment();
+    alarm(TEST_TIMEOUT_S);
+    setvbuf(stdout, nullptr, _IOLBF, 0);
+    if (phase == 0) {
+        // The window size for every test, unless a test writes its own session.
+        char line[64];
+        snprintf(line, sizeof(line), "window %d %d 0\n", WINDOW_W, WINDOW_H);
+        write_file(session_file(), line);
+    }
+    printf("== %s (phase %d)\n", name, phase);
+
+    T.launch = SDL_CreateSemaphore(0);
+    T.parked = SDL_CreateSemaphore(0);
+    T.resume = SDL_CreateSemaphore(0);
+    SDL_Thread *thread = SDL_CreateThread(test_thread, "test", (void *)test);
+    SDL_DetachThread(thread);
+
+    // The reader runs here, on the main thread, once the test says so.
+    SDL_WaitSemaphore(T.launch);
+    reader_main(T.argc, T.argv);
+    T.quit = true;
+    SDL_SignalSemaphore(T.parked);
+    for (;;) pause(); // the test thread exits the process
+}
+
+// =============================================================================
+// The runner
+// =============================================================================
+
+static int remove_entry(const char *path, const struct stat *st, int flag, struct FTW *ftw) {
+    return remove(path);
+}
+
+static void remove_tree(const char *path) {
+    nftw(path, remove_entry, 16, FTW_DEPTH | FTW_PHYS);
+}
+
+static double now_s(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+static bool wanted(const char *name, int argc, char **argv) {
+    if (argc <= 1) return true;
+    for (int i = 1; i < argc; i++) {
+        if (strstr(name, argv[i])) return true;
+    }
+    return false;
+}
+
+static void print_log(const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char line[4096];
+    while (fgets(line, sizeof(line), f)) printf("    %s", line);
+    fclose(f);
+}
+
+static int run_all(int argc, char **argv, const char *base) {
+    char out[PATH_MAX];
+    snprintf(out, sizeof(out), "%s/out", base);
+    mkdir(out, 0755);
+
+    int jobs = (int)sysconf(_SC_NPROCESSORS_ONLN);
+    jobs = SDL_clamp(jobs, 1, 8);
+    struct { pid_t pid; int test; double start; } running[8] = {};
+    int n_running = 0, next = 0, passed = 0, failed = 0, total = 0;
+    const char *failed_names[TEST_COUNT];
+    for (int i = 0; i < TEST_COUNT; i++) total += wanted(TESTS[i].name, argc, argv);
+    if (total == 0) {
+        fprintf(stderr, "no tests match\n");
+        return 2;
+    }
+    double t0 = now_s();
+    while (next < TEST_COUNT || n_running > 0) {
+        while (n_running < jobs && next < TEST_COUNT) {
+            int i = next++;
+            if (!wanted(TESTS[i].name, argc, argv)) continue;
+            char dir[PATH_MAX], log[PATH_MAX + 8];
+            snprintf(dir, sizeof(dir), "%s/%s", out, TESTS[i].name);
+            remove_tree(dir);
+            mkdir(dir, 0755);
+            snprintf(log, sizeof(log), "%s/log", dir);
+            posix_spawn_file_actions_t fa;
+            posix_spawn_file_actions_init(&fa);
+            posix_spawn_file_actions_addopen(&fa, 1, log, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            posix_spawn_file_actions_adddup2(&fa, 1, 2);
+            char *child_argv[] = { T.exe, "--one", (char *)TESTS[i].name, nullptr };
+            pid_t pid;
+            extern char **environ;
+            if (posix_spawn(&pid, T.exe, &fa, nullptr, child_argv, environ) != 0) {
+                printf("FAIL %s: could not start it\n", TESTS[i].name);
+                failed_names[failed++] = TESTS[i].name;
+                continue;
+            }
+            posix_spawn_file_actions_destroy(&fa);
+            running[n_running++] = (typeof(running[0])){ pid, i, now_s() };
+        }
+        int status;
+        pid_t pid = wait(&status);
+        if (pid < 0) break;
+        for (int k = 0; k < n_running; k++) {
+            if (running[k].pid != pid) continue;
+            const char *name = TESTS[running[k].test].name;
+            double secs = now_s() - running[k].start;
+            char log[PATH_MAX];
+            snprintf(log, sizeof(log), "%s/%s/log", out, name);
+            if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+                printf("ok   %-48s %5.1fs\n", name, secs);
+                passed++;
+            } else {
+                if (WIFSIGNALED(status)) {
+                    printf("FAIL %-48s %5.1fs  (killed by signal %d%s)\n", name, secs, WTERMSIG(status),
+                           WTERMSIG(status) == SIGALRM ? ": timed out" : "");
+                } else {
+                    printf("FAIL %-48s %5.1fs\n", name, secs);
+                }
+                print_log(log);
+                failed_names[failed++] = name;
+            }
+            fflush(stdout);
+            running[k] = running[--n_running];
+            break;
+        }
+    }
+    printf("\n%d passed, %d failed (%.1fs)\n", passed, failed, now_s() - t0);
+    for (int i = 0; i < failed; i++) printf("  failed: %s\n", failed_names[i]);
+    if (failed) printf("Logs and screenshots: %s/<test>/\n", out);
+    return failed > 0 ? 1 : 0;
+}
+
+int main(int argc, char **argv) {
+    if (!realpath("/proc/self/exe", T.exe)) snprintf(T.exe, sizeof(T.exe), "%s", argv[0]);
+    // build/kakapo-test -> build/test/docs
+    snprintf(T.base, sizeof(T.base), "%s", T.exe);
+    char *slash = strrchr(T.base, '/');
+    if (slash) *slash = 0;
+    snprintf(T.base + strlen(T.base), sizeof(T.base) - strlen(T.base), "/test");
+    mkdir(T.base, 0755);
+    snprintf(T.docs, sizeof(T.docs), "%s/docs", T.base);
+
+    if (argc >= 3 && strcmp(argv[1], "--one") == 0) {
+        int phase = argc >= 5 && strcmp(argv[3], "--phase") == 0 ? atoi(argv[4]) : 0;
+        return run_one(argv[2], phase);
+    }
+    if (argc >= 2 && strcmp(argv[1], "--reader") == 0) {
+        // Just the reader (for a test to launch a second one).
+        argv[1] = argv[0];
+        return reader_main(argc - 1, argv + 1);
+    }
+    if (argc >= 2 && strcmp(argv[1], "--list") == 0) {
+        for (int i = 0; i < TEST_COUNT; i++) printf("%s\n", TESTS[i].name);
+        return 0;
+    }
+    if (argc >= 3 && strcmp(argv[1], "--docs") == 0) {
+        make_docs(argv[2]);
+        printf("wrote the test documents to %s\n", argv[2]);
+        return 0;
+    }
+    if (argc >= 2 && (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0)) {
+        printf("usage: %s [names...]   run the tests (whose names contain any of these words)\n"
+               "       %s --list       list them\n"
+               "       %s --docs DIR   write the test documents to DIR\n", argv[0], argv[0], argv[0]);
+        return 0;
+    }
+    make_docs(T.docs);
+    return run_all(argc, argv, T.base);
+}

@@ -11,6 +11,7 @@ the Ubuntu repos.
 ./build.sh debug                           # unoptimized (-O0 -g): build/kakapo-reader-debug
 ./build/kakapo-reader                      # restores the last session (tabs + positions)
 ./build/kakapo-reader how-to-wake-up.epub  # same, plus this file in a new tab
+./test.sh                                  # build and run the tests (see Testing)
 ```
 
 `./install.sh` installs for the current user (symlink in `~/.local/bin`,
@@ -80,23 +81,39 @@ From https://abner.page/post/c23-conventions-1/ (part 1 of 3; parts 2 and
 
 ## Testing
 
-Changes need checking without a visible window. Write a throwaway harness
-in the scratchpad (not the repo) that `#include`s `src/main.c` with
-`#define main reader_main` and drives it with:
+```sh
+./test.sh              # build build/kakapo-test and run every test (a few seconds)
+./test.sh search tab   # only the tests whose names contain "search" or "tab"
+./test.sh --list       # list them
+```
 
-- `SDL_VIDEO_DRIVER=offscreen`
-- `SDL_CreateSoftwareRenderer` on an `SDL_Surface`
-- `fz_save_pixmap_as_png` to save screenshots you can inspect.
+The tests (`tests/test.c`) run the real reader: `src/main.c` is
+`#include`d with its `main` renamed `reader_main`, which runs its real
+event loop while a test thread pushes the keys, text, clicks, drags and
+wheel turns a user would, then checks the reader's state, the files it
+saved and the pixels it drew (see the comment at the top of the file for
+how). Each test runs in a process of its own with its own folders under
+`build/test/out/<test>`: `XDG_STATE_HOME`, `XDG_CONFIG_HOME`, a short
+`XDG_RUNTIME_DIR` in `/tmp`, offscreen video, `READER_THEME=light` and a
+fake `xdg-open` that logs links instead of opening them. So tests never
+touch the user's session, settings, desktop theme or running reader. A
+failed check saves the frame as `fail-<n>.png` next to the test's `log`.
 
-To test the real event loop (tabs, dialogs, session), run `reader_main`
-on the main thread and push `SDL_EVENT_KEY_DOWN`/`SDL_EVENT_TEXT_INPUT`
-events with `SDL_PushEvent` from a second thread. Key events need a
-`scancode`: shortcuts are read from it (`event_key`). Always set
-`XDG_STATE_HOME` and `XDG_CONFIG_HOME` to scratch folders so tests never
-overwrite the user's real session and settings files, and `XDG_RUNTIME_DIR` to a short scratch folder (e.g.
-`build/test-run`; a socket path must fit in 108 bytes) so a test reader
-never hands its files to the user's running reader (single instance, see
-single_instance.c).
+The documents the tests read are made fresh each run by
+`tests/make_docs.c` (with mupdf; into `build/test/docs`), never
+committed. When a test needs something they don't have (a kind of link,
+a page size, some text), add it there.
+
+Every change gets tests: a new feature gets a `TEST(...)` in
+`tests/test.c` (and an entry in `TESTS` at the bottom), a bug fix a test
+that fails without the fix. Run `./test.sh` before handing work over.
+
+To look around by hand (a screenshot of some state, say), write a
+throwaway test in the scratchpad rather than the repo, or temporarily
+call `screenshot("name")` in a test. Running `./build/kakapo-reader` by
+hand for testing needs the same care the tests take: set
+`XDG_STATE_HOME`, `XDG_CONFIG_HOME` and `XDG_RUNTIME_DIR` to scratch
+folders, and `SDL_VIDEO_DRIVER=offscreen`.
 
 To test inside the Flatpak: `flatpak run --env=SDL_VIDEO_DRIVER=offscreen
 --file-forwarding io.github.riceissa.kakapo-reader @@ file.pdf @@`. Its
