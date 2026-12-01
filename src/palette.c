@@ -170,7 +170,7 @@ typedef struct {
     char query[256]; // UTF-8; caret is a byte offset
     int  query_len;
     int  caret;
-    const char *skip_text; // the text event of the key that opened it (":"), not to be typed
+    const char *skip_text; // the text event of the key that opened it (Alt+X's "x"), not to be typed
 
     // What can be done now (made by palette_begin), and which of it
     // matches the query, best first.

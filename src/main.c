@@ -2172,6 +2172,15 @@ int main(int argc, char **argv) {
                 }
                 break;
             case SDL_EVENT_SYSTEM_THEME_CHANGED: theme_check = true; break;
+            case SDL_EVENT_TEXT_INPUT:
+                // Text no box took: / searches, as in vim and Firefox; :
+                // opens the palette, as vim's command line. By the text, not
+                // the key: key events don't have Shift applied (Shift+; is
+                // SDLK_SEMICOLON), and the text is right on every layout
+                // (/ is Shift+7 on German keyboards).
+                if (strcmp(e.text.text, "/") == 0 && reader->doc) cmd = CMD_FIND;
+                if (strcmp(e.text.text, ":") == 0) cmd = CMD_PALETTE;
+                break;
             case SDL_EVENT_MOUSE_MOTION:
                 // The palette's entry under the mouse is selected.
                 if (palette.open) {
@@ -2583,20 +2592,6 @@ int main(int argc, char **argv) {
                     if (key == SDLK_X)     cmd = CMD_PALETTE; // as Emacs's M-x
                     break;
                 }
-                // / searches, as in vim and Firefox; : opens the palette, as
-                // vim's command line. By the typed character (e.key.key has
-                // Shift applied), so they work where they need Shift (Shift+7
-                // on German keyboards). The text event the key is about to
-                // send isn't typed into the box.
-                if (e.key.key == SDLK_SLASH && reader->doc) {
-                    toolbar_begin_search_edit(&toolbar, reader);
-                    toolbar.skip_text = "/";
-                    break;
-                }
-                if (e.key.key == SDLK_COLON) {
-                    cmd = CMD_PALETTE;
-                    break;
-                }
                 switch (key) {
                 case SDLK_F3: cmd = (e.key.mod & SDL_KMOD_SHIFT) ? CMD_FIND_PREV : CMD_FIND_NEXT; break;
                 case SDLK_F12: cmd = CMD_SIDEBAR; break;
@@ -2641,9 +2636,8 @@ int main(int argc, char **argv) {
             case CMD_PALETTE:
                 toolbar_end_edit(&toolbar);
                 palette_begin(&palette, reader, tab->root->split != SPLIT_NONE, tab_count, fg.hb_h > 0);
-                // The : key's text event, about to come, isn't typed into it.
-                if (e.type == SDL_EVENT_KEY_DOWN && e.key.key == SDLK_COLON) palette.skip_text = ":";
-                if (e.type == SDL_EVENT_KEY_DOWN && event_key(&e) == SDLK_X) palette.skip_text = "x"; // in case Alt+X sends one
+                // Alt+X's text event, if the desktop sends one, isn't typed into it.
+                if (e.type == SDL_EVENT_KEY_DOWN && event_key(&e) == SDLK_X) palette.skip_text = "x";
                 break;
             case CMD_QUIT: running = false; break;
             case CMD_COPY:     reader_copy_selection(reader, false); break;

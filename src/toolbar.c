@@ -66,8 +66,6 @@ typedef struct {
                           // search text lives in the active Reader's Search
     enum toolbar_button hover; // set by main from the mouse position
     bool menu_open;            // the menu button shows pressed
-    const char *skip_text;     // the box was opened by typing this (/): drop its text
-                               // event, which arrives after the key that opened it
 
     SDL_Texture *texture;
     int tex_w, tex_h;
@@ -183,10 +181,7 @@ static bool toolbar_handle_event(Toolbar *t, Reader *r, const SDL_Event *e, int 
     if (!r->doc) { toolbar_end_edit(t); return false; }
     bool search = t->focus == TOOLBAR_FIELD_SEARCH;
 
-    const char *skip = t->skip_text;
-    t->skip_text = nullptr;
     if (e->type == SDL_EVENT_TEXT_INPUT) {
-        if (skip && strcmp(e->text.text, skip) == 0) return true;
         if (search) {
             toolbar_search_insert(t, r, e->text.text);
         } else {

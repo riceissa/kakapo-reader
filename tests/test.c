@@ -339,7 +339,9 @@ static void shift(SDL_Scancode sc) { key(sc, SDL_KMOD_LSHIFT); }
 static void alt(SDL_Scancode sc)   { key(sc, SDL_KMOD_LALT); }
 
 // Type text: for each character, its key (if it has one) and the text
-// it makes, as a real keyboard sends them.
+// it makes, as a real keyboard sends them. As in SDL's own key events,
+// the key is the one on the key, without Shift: ":" is Shift+; and
+// arrives as SDLK_SEMICOLON (only the text says ":").
 static void type(const char *text) {
     for (const char *c = text; *c; ) {
         int rune;
@@ -350,7 +352,7 @@ static void type(const char *text) {
         if (sc != SDL_SCANCODE_UNKNOWN) {
             e.key.scancode = sc;
             e.key.mod = mod;
-            e.key.key = (SDL_Keycode)rune;
+            e.key.key = SDL_GetKeyFromScancode(sc, mod, true);
             e.key.down = true;
             push(e);
         }
@@ -367,6 +369,28 @@ static void type(const char *text) {
         }
         c += len;
     }
+    step();
+}
+
+// A key that types `text` on some other keyboard layout: the key sc,
+// pressed with mods, then the text (e.g. "/" from Shift+7 on a German
+// keyboard).
+static void type_on_key(SDL_Scancode sc, SDL_Keymod mods, const char *text) {
+    SDL_Keymod before = T.mods;
+    T.mods = mods;
+    SDL_Event e = { .type = SDL_EVENT_KEY_DOWN };
+    e.key.scancode = sc;
+    e.key.mod = mods;
+    e.key.key = SDL_GetKeyFromScancode(sc, mods, true);
+    e.key.down = true;
+    push(e);
+    SDL_Event t = { .type = SDL_EVENT_TEXT_INPUT };
+    t.text.text = SDL_strdup(text); // leaked, like type()'s
+    push(t);
+    e.type = SDL_EVENT_KEY_UP;
+    e.key.down = false;
+    push(e);
+    T.mods = before;
     step();
 }
 
@@ -1307,6 +1331,11 @@ TEST(slash_starts_a_search_and_keys_type_into_the_box) {
     type("/");
     type("unicorn");
     CHECK_STR(s->query, "unicorn");
+    // Where / is Shift+7 (German keyboards): it's the text that counts.
+    key(SDL_SCANCODE_ESCAPE, 0);
+    type_on_key(SDL_SCANCODE_7, SDL_KMOD_LSHIFT, "/");
+    type("x");
+    CHECK_STR(s->query, "x");
 }
 
 TEST(search_without_matches_stays_put) {
@@ -2313,9 +2342,13 @@ TEST(ctrl_k_ctrl_shift_p_colon_and_alt_x_open_the_palette) {
     CHECK_STR(palette.query, "");
     alt(SDL_SCANCODE_X);
     CHECK(!palette.open);
-    type(":");
+    type(":"); // Shift+;
     CHECK(palette.open);
     CHECK_STR(palette.query, ""); // the : isn't typed into it
+    key(SDL_SCANCODE_ESCAPE, 0);
+    type_on_key(SDL_SCANCODE_PERIOD, SDL_KMOD_LSHIFT, ":"); // where : is Shift+. (German keyboards)
+    CHECK(palette.open);
+    CHECK_STR(palette.query, "");
     type("zoom");
     CHECK_STR(palette.query, "zoom");
     ctrl(SDL_SCANCODE_K);
