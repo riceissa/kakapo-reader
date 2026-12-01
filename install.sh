@@ -33,6 +33,19 @@ DEFAULT_TYPES="application/pdf application/epub+zip"
 # Also offered in "Open With" (other formats mupdf reads):
 OTHER_TYPES="application/vnd.comicbook+zip application/x-cbz application/oxps application/vnd.ms-xpsdocument application/x-fictionbook+xml application/x-mobipocket-ebook"
 
+# Whether the system's MuPDF opens Markdown (1.28 and later, unless built
+# without it): asks the library itself, as the file picker does.
+mupdf_opens_markdown() {
+    printf '%s\n' '#include <mupdf/fitz.h>' \
+        'int main(void) {' \
+        '    fz_context *ctx = fz_new_context(nullptr, nullptr, FZ_STORE_DEFAULT);' \
+        '    fz_register_document_handlers(ctx);' \
+        '    return fz_recognize_document(ctx, "x.md") ? 0 : 1;' \
+        '}' > build/markdown-check.c
+    cc -std=c23 $CFLAGS build/markdown-check.c -o build/markdown-check ${MUPDF_LIBS:--lmupdf} -lm $LDFLAGS 2>/dev/null &&
+        ./build/markdown-check
+}
+
 if [ "$1" = "uninstall" ]; then
     rm -f "$BIN_DIR/$COMMAND" "$DESKTOP_FILE" "$ICON_FILE"
     remove_old_app_id
@@ -47,6 +60,7 @@ fi
 
 ./build.sh
 remove_old_app_id
+if mupdf_opens_markdown; then OTHER_TYPES="$OTHER_TYPES text/markdown"; fi
 
 mkdir -p "$BIN_DIR" "$APPS_DIR" "$(dirname "$ICON_FILE")"
 ln -sf "$PWD/build/kakapo-reader" "$BIN_DIR/$COMMAND"
