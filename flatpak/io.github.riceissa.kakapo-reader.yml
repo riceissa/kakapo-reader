@@ -1,6 +1,6 @@
 # Flatpak manifest. Build and install for the current user with
-#   ./flatpak/build.sh
-# (see there). The app ID must match APP_ID in src/main.c.
+#   ./flatpak/install.sh
+# or build a single-file bundle to hand out with ./flatpak/bundle.sh. The app ID must match APP_ID in src/main.c.
 #
 # The sandbox gets no file access at all: documents come in through the
 # portals. The file chooser portal (Ctrl+O, see file_picker.c) and the
@@ -46,6 +46,7 @@ modules:
       - install -Dm755 build/kakapo-reader /app/bin/kakapo-reader
       - install -Dm644 io.github.riceissa.kakapo-reader.desktop -t /app/share/applications
       - install -Dm644 io.github.riceissa.kakapo-reader.svg -t /app/share/icons/hicolor/scalable/apps
+      - install -Dm644 io.github.riceissa.kakapo-reader.metainfo.xml -t /app/share/metainfo
     sources:
       - type: dir
         path: ../src
@@ -56,3 +57,5 @@ modules:
         path: ../assets/io.github.riceissa.kakapo-reader.svg
       - type: file
         path: io.github.riceissa.kakapo-reader.desktop
+      - type: file
+        path: io.github.riceissa.kakapo-reader.metainfo.xml

@@ -22,7 +22,9 @@ the `.desktop` file name and the Flatpak app ID in `flatpak/`.
 `./flatpak/install.sh` builds the Flatpak (manifest in `flatpak/`; mupdf
 is built from source, linked statically) and installs it for the user;
 `./flatpak/install.sh uninstall` removes it. Run it with
-`flatpak run io.github.riceissa.kakapo-reader`. It and `./install.sh`
+`flatpak run io.github.riceissa.kakapo-reader`. `./flatpak/bundle.sh`
+builds `build/kakapo-reader.flatpak`, a single file to hand out (it
+installs by double-click and pulls its runtime from Flathub). The Flatpak and `./install.sh`
 share the `.desktop` name, so have only one installed. The sandbox has no
 file access: files come from the file chooser portal (kept across reboots)
 or the file manager (`--file-forwarding`: a new `/run/user/<uid>/doc/<id>`

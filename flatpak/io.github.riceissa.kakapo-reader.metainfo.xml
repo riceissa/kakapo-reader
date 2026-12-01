@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- AppStream metadata: what GNOME Software / KDE Discover show about the
+     app (name, description, version) when the bundle is opened. Installed
+     to /app/share/metainfo by the manifest. Check it with
+       appstreamcli validate flatpak/io.github.riceissa.kakapo-reader.metainfo.xml
+     Add a <release> at the top for each new bundle. -->
+<component type="desktop-application">
+  <id>io.github.riceissa.kakapo-reader</id>
+  <name>Kakapo Reader</name>
+  <summary>Read PDF and EPUB documents</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <developer id="io.github.riceissa">
+    <name>Issa Rice</name>
+  </developer>
+  <description>
+    <p>
+      A fast, simple reader for PDF, EPUB and other document formats.
+      Every format behaves the same way: EPUBs are laid out into pages
+      once and then scrolled and zoomed just like a PDF.
+    </p>
+    <ul>
+      <li>Tabs, with every tab and reading position restored at startup</li>
+      <li>Search, a table of contents and a command palette (Ctrl+K)</li>
+      <li>Light and dark themes for the interface and the document</li>
+      <li>Also opens CBZ comics, XPS, FictionBook and MOBI</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github.riceissa.kakapo-reader.desktop</launchable>
+  <url type="homepage">https://github.com/riceissa/kakapo-reader</url>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" date="2026-11-30"/>
+  </releases>
+</component>
