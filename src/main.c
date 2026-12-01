@@ -59,6 +59,8 @@
 //                             toolbar menu also has Auto, and the interface theme; see theme.c)
 //   Drag the sidebar's edge   resize it (one width for all panes)
 //   Ctrl+D, toolbar menu      document properties: file, metadata, fonts (see properties.c)
+//   Ctrl+K                    command palette: search everything there is to do now, with
+//                             its shortcut (also Ctrl+Shift+P, :, Alt+X; see palette.c)
 //   Ctrl+Q                    quit (tabs, panes and positions are saved; see session.c)
 //
 // Only one reader runs: launching it again (e.g. double-clicking a file)
@@ -1494,6 +1496,7 @@ static const char *tab_title(const Reader *r) {
 #include "session.c"
 #include "settings.c"
 #include "history.c"
+#include "palette.c"
 
 // Open `path` in a new tab and switch to it, or just switch to it if it's
 // already open (focusing the pane it's in). Returns false (and says why on
@@ -1823,7 +1826,7 @@ int main(int argc, char **argv) {
         // What the mouse is over, unless a drag owns it: a divider, or a
         // pane and the part of it (sidebar, its edge, view, scrollbars).
         bool dragging = reader->selecting || sb_dragging || hb_dragging || side_dragging || divider_dragging || tab_drag >= 0;
-        bool mouse_free = !dragging && !open_dialog.active && !props.active && !menu.open;
+        bool mouse_free = !dragging && !open_dialog.active && !props.active && !menu.open && !palette.open;
         Pane *hover_divider = mouse_free ? pane_divider_at(tab->root, abs_mx, abs_my, divider_grab) : nullptr;
         Pane *hover = mouse_free && !hover_divider ? pane_at(tab->root, abs_mx, abs_my) : nullptr;
         PaneGeometry hg = hover ? pane_geometry(hover, win.sidebar_w, pixel_ratio) : (PaneGeometry){};
@@ -1949,7 +1952,7 @@ int main(int argc, char **argv) {
         props_step(&props);
         scanning = scanning || props_scanning(&props);
 
-        bool over_field = reader->doc && !open_dialog.active && !props.active &&
+        bool over_field = reader->doc && !open_dialog.active && !props.active && !palette.open &&
                           (point_in_frect(abs_mx, abs_my, tl.book_box) || point_in_frect(abs_mx, abs_my, tl.page_box) ||
                            point_in_frect(abs_mx, abs_my, tl.zoom_box) ||
                            point_in_frect(abs_mx, abs_my, tl.search_box));
@@ -2040,6 +2043,7 @@ int main(int argc, char **argv) {
         if (menu.open) menu_draw(&menu, renderer, menu_at, pixel_ratio);
         if (props.active) props_draw(&props, renderer, out_w, out_h, pixel_ratio);
         if (open_dialog.active) open_dialog_draw(&open_dialog, renderer, out_w, out_h, pixel_ratio);
+        if (palette.open) palette_draw(&palette, renderer, palette_layout(&palette, out_w, bar_h, pixel_ratio), pixel_ratio);
         SDL_RenderPresent(renderer);
 
         // Block until something happens; a document viewer has no reason to
@@ -2072,6 +2076,7 @@ int main(int argc, char **argv) {
             int panes_before = pane_count(tab->root);
             float step   = (float)SCROLL_STEP_PX / reader->scale;
             float screen = 0.9f * (float)fg.view.h / reader->scale;
+            enum command cmd = CMD_NONE; // a command to run (see below), from a key or the palette
 
             // Releasing Ctrl ends a Ctrl+Tab cycle on the tab it landed on.
             if ((e.type == SDL_EVENT_KEY_UP && (event_key(&e) == SDLK_LCTRL || event_key(&e) == SDLK_RCTRL) &&
@@ -2091,6 +2096,16 @@ int main(int argc, char **argv) {
             }
             if (consumed) {
                 // done
+            } else if (palette.open && (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_TEXT_INPUT)) {
+                consumed = true;
+                switch (palette_handle_event(&palette, &e)) {
+                case PALETTE_ACTION_NONE: break;
+                case PALETTE_ACTION_CLOSE: palette_end(&palette); break;
+                case PALETTE_ACTION_RUN:
+                    palette_end(&palette);
+                    cmd = palette.result.cmd;
+                    break;
+                }
             } else if (props.active && (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_TEXT_INPUT)) {
                 consumed = true;
                 if (!props_handle_key(&props, &e, out_w, out_h, pixel_ratio)) props_end(&props);
@@ -2157,7 +2172,20 @@ int main(int argc, char **argv) {
                 }
                 break;
             case SDL_EVENT_SYSTEM_THEME_CHANGED: theme_check = true; break;
+            case SDL_EVENT_MOUSE_MOTION:
+                // The palette's entry under the mouse is selected.
+                if (palette.open) {
+                    int i = palette_match_at(&palette, palette_layout(&palette, out_w, bar_h, pixel_ratio),
+                                             e.motion.x * pixel_ratio, e.motion.y * pixel_ratio);
+                    if (i >= 0 && i != palette.selected) palette_select(&palette, i);
+                }
+                break;
             case SDL_EVENT_MOUSE_WHEEL: {
+                if (palette.open) {
+                    float dy = e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y;
+                    palette_scroll(&palette, dy > 0.0f ? -3 : dy < 0.0f ? 3 : 0);
+                    break;
+                }
                 if (props.active) {
                     float dy = e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y;
                     props_scroll(&props, -dy * 3.0f, props_layout(&props, out_w, out_h, pixel_ratio).rows);
@@ -2192,6 +2220,21 @@ int main(int argc, char **argv) {
                 float bx = (float)e.button.x * pixel_ratio;
                 float by = (float)e.button.y * pixel_ratio;
                 pressed_link = nullptr;
+
+                // The palette: a click on an entry runs it, one anywhere
+                // else closes it.
+                if (palette.open) {
+                    PaletteLayout pl = palette_layout(&palette, out_w, bar_h, pixel_ratio);
+                    int i = e.button.button == SDL_BUTTON_LEFT ? palette_match_at(&palette, pl, bx, by) : -1;
+                    if (i >= 0) {
+                        palette_pick(&palette, i);
+                        palette_end(&palette);
+                        cmd = palette.result.cmd;
+                    } else if (!point_in_frect(bx, by, pl.panel)) {
+                        palette_end(&palette);
+                    }
+                    break;
+                }
 
                 // The properties overlay: a click outside closes it.
                 if (props.active) {
@@ -2511,57 +2554,30 @@ int main(int argc, char **argv) {
                 break;
             case SDL_EVENT_KEY_DOWN: {
                 SDL_Keycode key = event_key(&e);
-                int view_h = fg.view.h;
+                // Keys that are commands (see palette.c) set `cmd`, run below.
                 if (e.key.mod & SDL_KMOD_CTRL) {
+                    bool shift = e.key.mod & SDL_KMOD_SHIFT;
                     switch (key) {
-                    case SDLK_Q: running = false; break;
-                    case SDLK_C: reader_copy_selection(reader, e.key.mod & SDL_KMOD_SHIFT); break;
-                    case SDLK_O:
-                        if (use_picker) file_picker_begin(window, reader, false, 0, reader->path);
-                        else open_dialog_begin(&open_dialog, reader->path);
-                        break;
-                    case SDLK_R: {
-                        static const char *recent[HISTORY_MAX_FILES];
-                        int n = history_recent(recent, HISTORY_MAX_FILES, reader->doc ? reader->path : nullptr);
-                        open_dialog_begin_recent(&open_dialog, reader->path, recent, n);
-                    } break;
-                    case SDLK_G: search_move(reader, (e.key.mod & SDL_KMOD_SHIFT) ? -1 : 1); break;
-                    case SDLK_F: if (reader->doc) toolbar_begin_search_edit(&toolbar, reader); break;
-                    case SDLK_D: if (reader->doc) props_begin(&props, reader); break;
-                    case SDLK_T: {
-                        if (use_picker && file_picker.target) break; // one picker at a time
-                        int t = tabs_add_blank(reader);
-                        if (t < 0) { fprintf(stderr, "warning: too many tabs\n"); break; }
-                        int before = active_tab;
-                        if (use_picker) {
-                            tabs_activate(t);
-                            file_picker_begin(window, tabs[t].focus->reader, true, before, reader->path);
-                            break;
-                        }
-                        tab_before_new = before;
-                        open_dialog_begin(&open_dialog, reader->path); // before switching away
-                        tabs_activate(t);
-                        dialog_for_new_tab = true;
-                    } break;
-                    case SDLK_RETURN: case SDLK_KP_ENTER: // split: Ctrl+Enter to the right, Ctrl+Shift+Enter below
-                        tab_split(tab, (e.key.mod & SDL_KMOD_SHIFT) ? SPLIT_H : SPLIT_V, divider, pane_min);
-                        break;
-                    case SDLK_W: // close the pane; with the tab's last pane, the tab; with the last tab, quit
-                        if (!tab_close_pane(tab)) {
-                            tabs_close(active_tab);
-                            if (tab_count == 0) running = false;
-                        }
-                        break;
-                    case SDLK_TAB:      if (!(e.key.mod & SDL_KMOD_SHIFT)) tabs_cycle(); break;
-                    case SDLK_PAGEDOWN: tabs_activate((active_tab + 1) % tab_count); break;
-                    case SDLK_PAGEUP:   tabs_activate((active_tab - 1 + tab_count) % tab_count); break;
+                    case SDLK_Q: cmd = CMD_QUIT; break;
+                    case SDLK_C: cmd = shift ? CMD_COPY_RAW : CMD_COPY; break;
+                    case SDLK_O: cmd = CMD_OPEN; break;
+                    case SDLK_R: cmd = CMD_OPEN_RECENT; break;
+                    case SDLK_G: cmd = shift ? CMD_FIND_PREV : CMD_FIND_NEXT; break;
+                    case SDLK_F: cmd = CMD_FIND; break;
+                    case SDLK_D: cmd = CMD_PROPERTIES; break;
+                    case SDLK_T: cmd = CMD_NEW_TAB; break;
+                    case SDLK_K: cmd = CMD_PALETTE; break;
+                    case SDLK_P: if (shift) cmd = CMD_PALETTE; break;
+                    // Split: Ctrl+Enter to the right, Ctrl+Shift+Enter below.
+                    case SDLK_RETURN: case SDLK_KP_ENTER: cmd = shift ? CMD_SPLIT_DOWN : CMD_SPLIT_RIGHT; break;
+                    case SDLK_W:        cmd = CMD_CLOSE_PANE; break;
+                    case SDLK_TAB:      if (!shift) tabs_cycle(); break;
+                    case SDLK_PAGEDOWN: cmd = CMD_NEXT_TAB; break;
+                    case SDLK_PAGEUP:   cmd = CMD_PREV_TAB; break;
                     // Ctrl++ is Ctrl+Shift+= on most layouts, which arrives as SDLK_EQUALS.
-                    case SDLK_EQUALS: case SDLK_PLUS: case SDLK_KP_PLUS:
-                        reader_set_zoom(reader, zoom_step(reader->zoom, +1), view_h); break;
-                    case SDLK_MINUS: case SDLK_KP_MINUS:
-                        reader_set_zoom(reader, zoom_step(reader->zoom, -1), view_h); break;
-                    case SDLK_0: case SDLK_KP_0:
-                        reader_set_zoom(reader, ZOOM_DEFAULT, view_h); break;
+                    case SDLK_EQUALS: case SDLK_PLUS: case SDLK_KP_PLUS: cmd = CMD_ZOOM_IN; break;
+                    case SDLK_MINUS: case SDLK_KP_MINUS:                 cmd = CMD_ZOOM_OUT; break;
+                    case SDLK_0: case SDLK_KP_0:                         cmd = CMD_ZOOM_RESET; break;
                     }
                     break;
                 }
@@ -2574,42 +2590,41 @@ int main(int argc, char **argv) {
                         if (t < tab_count) tabs_activate(t);
                     }
                     // Back / forward through jumps, like a browser.
-                    if (reader->doc && key == SDLK_LEFT)  reader_history_go(reader, -1);
-                    if (reader->doc && key == SDLK_RIGHT) reader_history_go(reader, +1);
+                    if (key == SDLK_LEFT)  cmd = CMD_BACK;
+                    if (key == SDLK_RIGHT) cmd = CMD_FORWARD;
+                    if (key == SDLK_X)     cmd = CMD_PALETTE; // as Emacs's M-x
                     break;
                 }
-                // / searches, as in vim and Firefox. By the typed character
-                // (e.key.key has Shift applied), so it works where / needs
-                // Shift (Shift+7 on German keyboards).
+                // / searches, as in vim and Firefox; : opens the palette, as
+                // vim's command line. By the typed character (e.key.key has
+                // Shift applied), so they work where they need Shift (Shift+7
+                // on German keyboards). The text event the key is about to
+                // send isn't typed into the box.
                 if (e.key.key == SDLK_SLASH && reader->doc) {
                     toolbar_begin_search_edit(&toolbar, reader);
-                    toolbar.skip_text = "/"; // the text event this key is about to send
+                    toolbar.skip_text = "/";
+                    break;
+                }
+                if (e.key.key == SDLK_COLON) {
+                    cmd = CMD_PALETTE;
                     break;
                 }
                 switch (key) {
-                case SDLK_F3: search_move(reader, (e.key.mod & SDL_KMOD_SHIFT) ? -1 : 1); break;
-                case SDLK_F12: reader->sidebar_open = !reader->sidebar_open; break;
-                case SDLK_I:
-                    // Light <-> dark (from Auto, the opposite of what it shows).
-                    theme_doc_mode = doc_theme.dark ? THEME_MODE_LIGHT : THEME_MODE_DARK;
-                    settings_save();
-                    theme_check = true;
-                    snprintf(notice_text, sizeof(notice_text), "Document theme: %s",
-                             theme_doc_mode == THEME_MODE_DARK ? "Dark" : "Light");
-                    notice_until = SDL_GetTicks() + NOTICE_MS;
-                    break;
+                case SDLK_F3: cmd = (e.key.mod & SDL_KMOD_SHIFT) ? CMD_FIND_PREV : CMD_FIND_NEXT; break;
+                case SDLK_F12: cmd = CMD_SIDEBAR; break;
+                case SDLK_I: cmd = CMD_DOC_THEME_TOGGLE; break;
                 // Zoom without Ctrl too. + is Shift+= on most layouts (SDLK_EQUALS).
                 case SDLK_EQUALS: case SDLK_PLUS: case SDLK_KP_PLUS:
-                    if (reader->doc) reader_set_zoom(reader, zoom_step(reader->zoom, +1), view_h);
+                    if (reader->doc) cmd = CMD_ZOOM_IN;
                     break;
                 case SDLK_MINUS: case SDLK_KP_MINUS:
-                    if (reader->doc) reader_set_zoom(reader, zoom_step(reader->zoom, -1), view_h);
+                    if (reader->doc) cmd = CMD_ZOOM_OUT;
                     break;
                 // J/K and H/L are vim's Down/Up and Left/Right; N / Shift+N
                 // are next / previous match.
                 case SDLK_DOWN: case SDLK_J: reader->scroll_y += step; break;
                 case SDLK_UP:   case SDLK_K: reader->scroll_y -= step; break;
-                case SDLK_N: search_move(reader, (e.key.mod & SDL_KMOD_SHIFT) ? -1 : 1); break;
+                case SDLK_N: cmd = (e.key.mod & SDL_KMOD_SHIFT) ? CMD_FIND_PREV : CMD_FIND_NEXT; break;
                 case SDLK_PAGEDOWN: reader->scroll_y += screen; break;
                 case SDLK_PAGEUP:   reader->scroll_y -= screen; break;
                 case SDLK_SPACE: reader->scroll_y += (e.key.mod & SDL_KMOD_SHIFT) ? -screen : screen; break;
@@ -2617,22 +2632,126 @@ int main(int argc, char **argv) {
                 // horizontal scrollbar is showing), otherwise by page.
                 case SDLK_RIGHT: case SDLK_L:
                     if (fg.hb_h > 0) reader->center_x += step;
-                    else if (reader->doc) reader_goto_page(reader, reader_current_page(reader) + 1);
+                    else cmd = CMD_NEXT_PAGE;
                     break;
                 case SDLK_LEFT: case SDLK_H:
                     if (fg.hb_h > 0) reader->center_x -= step;
-                    else if (reader->doc) reader_goto_page(reader, reader_current_page(reader) - 1);
+                    else cmd = CMD_PREV_PAGE;
                     break;
-                case SDLK_M:
-                    if (!reader->doc) break;
-                    reader_mark(reader);
-                    snprintf(notice_text, sizeof(notice_text), "Marked: Back (Alt+Left) returns here");
-                    notice_until = SDL_GetTicks() + NOTICE_MS;
-                    break;
-                case SDLK_HOME: reader_jump(reader, 0.0f); break;
-                case SDLK_END:  reader_jump(reader, SDL_max(0.0f, reader->doc_h - (float)view_h / reader->scale)); break;
+                case SDLK_M: cmd = CMD_MARK; break;
+                case SDLK_HOME: cmd = CMD_FIRST_PAGE; break;
+                case SDLK_END:  cmd = CMD_LAST_PAGE; break;
                 }
             } break;
+            }
+
+            // Run the command a key or the palette asked for, in the
+            // focused pane.
+            switch (cmd) {
+            case CMD_NONE: break;
+            case CMD_PALETTE:
+                toolbar_end_edit(&toolbar);
+                palette_begin(&palette, reader, tab->root->split != SPLIT_NONE, tab_count, fg.hb_h > 0);
+                // The : key's text event, about to come, isn't typed into it.
+                if (e.type == SDL_EVENT_KEY_DOWN && e.key.key == SDLK_COLON) palette.skip_text = ":";
+                if (e.type == SDL_EVENT_KEY_DOWN && event_key(&e) == SDLK_X) palette.skip_text = "x"; // in case Alt+X sends one
+                break;
+            case CMD_QUIT: running = false; break;
+            case CMD_COPY:     reader_copy_selection(reader, false); break;
+            case CMD_COPY_RAW: reader_copy_selection(reader, true); break;
+            case CMD_OPEN:
+                if (use_picker) file_picker_begin(window, reader, false, 0, reader->path);
+                else open_dialog_begin(&open_dialog, reader->path);
+                break;
+            case CMD_OPEN_RECENT: {
+                static const char *recent[HISTORY_MAX_FILES];
+                int n = history_recent(recent, HISTORY_MAX_FILES, reader->doc ? reader->path : nullptr);
+                open_dialog_begin_recent(&open_dialog, reader->path, recent, n);
+            } break;
+            case CMD_OPEN_RECENT_FILE: {
+                char err[512] = "";
+                if (reader_open_here(reader, palette.result.path, err, sizeof(err))) {
+                    described_link = nullptr; // the old document's links are gone
+                    tab_bar.dirty = true;
+                } else {
+                    fprintf(stderr, "error: could not open '%s': %s\n", palette.result.path, err);
+                    snprintf(notice_text, sizeof(notice_text), "Could not open %.45s", palette.result.name);
+                    notice_until = SDL_GetTicks() + NOTICE_MS;
+                }
+            } break;
+            case CMD_FIND:      if (reader->doc) toolbar_begin_search_edit(&toolbar, reader); break;
+            case CMD_FIND_NEXT: search_move(reader, 1); break;
+            case CMD_FIND_PREV: search_move(reader, -1); break;
+            case CMD_PROPERTIES: if (reader->doc) props_begin(&props, reader); break;
+            case CMD_NEW_TAB: {
+                if (use_picker && file_picker.target) break; // one picker at a time
+                int t = tabs_add_blank(reader);
+                if (t < 0) { fprintf(stderr, "warning: too many tabs\n"); break; }
+                int before = active_tab;
+                if (use_picker) {
+                    tabs_activate(t);
+                    file_picker_begin(window, tabs[t].focus->reader, true, before, reader->path);
+                    break;
+                }
+                tab_before_new = before;
+                open_dialog_begin(&open_dialog, reader->path); // before switching away
+                tabs_activate(t);
+                dialog_for_new_tab = true;
+            } break;
+            case CMD_SPLIT_RIGHT: tab_split(tab, SPLIT_V, divider, pane_min); break;
+            case CMD_SPLIT_DOWN:  tab_split(tab, SPLIT_H, divider, pane_min); break;
+            case CMD_CLOSE_PANE: // with the tab's last pane, the tab; with the last tab, quit
+                if (tab_close_pane(tab)) break;
+                [[fallthrough]];
+            case CMD_CLOSE_TAB:
+                tabs_close(active_tab);
+                if (tab_count == 0) running = false;
+                break;
+            case CMD_CLOSE_OTHER_PANES: tab_close_other_panes(tab); break;
+            case CMD_NEXT_TAB: tabs_activate((active_tab + 1) % tab_count); break;
+            case CMD_PREV_TAB: tabs_activate((active_tab - 1 + tab_count) % tab_count); break;
+            case CMD_LAST_USED_TAB: tabs_cycle(); tabs_end_cycle(); break;
+            case CMD_ZOOM_IN:    reader_set_zoom(reader, zoom_step(reader->zoom, +1), fg.view.h); break;
+            case CMD_ZOOM_OUT:   reader_set_zoom(reader, zoom_step(reader->zoom, -1), fg.view.h); break;
+            case CMD_ZOOM_RESET: reader_set_zoom(reader, ZOOM_DEFAULT, fg.view.h); break;
+            case CMD_BACK:    if (reader->doc) reader_history_go(reader, -1); break;
+            case CMD_FORWARD: if (reader->doc) reader_history_go(reader, +1); break;
+            case CMD_MARK:
+                if (!reader->doc) break;
+                reader_mark(reader);
+                snprintf(notice_text, sizeof(notice_text), "Marked: Back (Alt+Left) returns here");
+                notice_until = SDL_GetTicks() + NOTICE_MS;
+                break;
+            case CMD_FIRST_PAGE: reader_jump(reader, 0.0f); break;
+            case CMD_LAST_PAGE:  reader_jump(reader, SDL_max(0.0f, reader->doc_h - (float)fg.view.h / reader->scale)); break;
+            case CMD_NEXT_PAGE:  if (reader->doc) reader_goto_page(reader, reader_current_page(reader) + 1); break;
+            case CMD_PREV_PAGE:  if (reader->doc) reader_goto_page(reader, reader_current_page(reader) - 1); break;
+            case CMD_GOTO_PAGE: {
+                if (!reader->doc) break;
+                char text[32];
+                snprintf(text, sizeof(text), "%d", reader_current_page(reader) + 1);
+                toolbar_begin_number_edit(&toolbar, TOOLBAR_FIELD_PAGE, text);
+            } break;
+            case CMD_GOTO_PAGE_N:
+                if (reader->doc) reader_jump(reader, reader->page_top[SDL_clamp(palette.result.page, 0, reader->page_count - 1)]);
+                break;
+            case CMD_SIDEBAR: reader->sidebar_open = !reader->sidebar_open; break;
+            case CMD_DOC_THEME_TOGGLE: case CMD_DOC_THEME_AUTO: case CMD_DOC_THEME_LIGHT: case CMD_DOC_THEME_DARK:
+                // I: light <-> dark (from Auto, the opposite of what it shows).
+                theme_doc_mode = cmd != CMD_DOC_THEME_TOGGLE ? (enum theme_mode)(cmd - CMD_DOC_THEME_AUTO)
+                               : doc_theme.dark ? THEME_MODE_LIGHT : THEME_MODE_DARK;
+                settings_save();
+                theme_check = true;
+                snprintf(notice_text, sizeof(notice_text), "Document theme: %s",
+                         theme_doc_mode == THEME_MODE_DARK ? "Dark" : theme_doc_mode == THEME_MODE_LIGHT ? "Light" : "Auto");
+                notice_until = SDL_GetTicks() + NOTICE_MS;
+                break;
+            case CMD_UI_THEME_AUTO: case CMD_UI_THEME_LIGHT: case CMD_UI_THEME_DARK:
+                theme_ui_mode = (enum theme_mode)(cmd - CMD_UI_THEME_AUTO);
+                settings_save();
+                theme_check = true;
+                break;
+            case CMD_COUNT: break;
             }
 
             // Switched tabs, split or closed a pane, or the pane got another
@@ -2655,6 +2774,7 @@ int main(int argc, char **argv) {
                 pressed_link = nullptr;
                 described_link = nullptr;
                 if (!menu.for_toolbar) menu.open = false; // it was about what was there
+                palette_end(&palette); // so was this
             }
         } while (SDL_PollEvent(&e));
 
@@ -2674,6 +2794,7 @@ int main(int argc, char **argv) {
                 menu.drawn[0] = 0;
                 props.dirty = true;
                 open_dialog.dirty = true;
+                palette.dirty = true;
             }
             for (int i = 0; i < tab_count; i++) {
                 for (Pane *p = pane_first_leaf(tabs[i].root); p; p = pane_next_leaf(p)) {

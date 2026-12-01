@@ -1,0 +1,759 @@
+// Command palette: Ctrl+K (also Ctrl+Shift+P, as in VS Code; :, as in
+// vim; Alt+X, as in Emacs). #included from main.c (after history.c).
+//
+// A box at the top of the window lists what can be done right now, each
+// with its shortcut: commands that can't run now (zoom with no document,
+// Back with nowhere to go back to, ...) aren't listed. Type to narrow the
+// list down; Enter runs the selected entry. main.c runs it (see
+// run_command there), the same way it runs the keys.
+//
+// Matching is fuzzy: the letters typed must appear in order, each one
+// either at the start of a word or right after the one before, so "zi"
+// finds "Zoom in" and "clp" "Close pane". Failing that, the words typed
+// may come in any order ("zoom reset", "pane close"). Each
+// command also has other words people may know it by (`also`: "bookmark"
+// and "save location" find "Mark this spot"); when one of those is what
+// matched, it's shown dimmed after the name. A plain substring anywhere
+// matches too, ranked last.
+//
+// With a number typed (alone, or after something like "page" or "go
+// to"), the first entry is "Go to page N". After the commands come the
+// recently read files, matched by name (or anywhere in the path), which
+// open in this pane as Ctrl+R's do.
+//
+// With nothing typed, the commands run from the palette most recently
+// come first (remembered until the reader quits).
+//
+// Keys:
+//   typing, Backspace, Delete, Left/Right, Home/End   edit the query
+//   Ctrl+Backspace                                     delete the last word
+//   Ctrl+V                                             paste
+//   Down/Up, Tab/Shift+Tab, Ctrl+N/Ctrl+P             select the next/previous entry
+//   PageDown/PageUp                                    by a screenful
+//   Enter                                              run the selected entry
+//   Esc, Ctrl+K, Ctrl+Shift+P, Alt+X                   close
+// A click on an entry runs it; a click anywhere else closes the palette.
+
+constexpr int   PALETTE_VISIBLE_ROWS = 12;     // entries shown at once
+constexpr float PALETTE_FONT_PX      = 14.0f;  // logical pixels
+constexpr float PALETTE_MAX_WIDTH_PX = 640.0f; // logical pixels
+constexpr int   PALETTE_MAX_RECENT   = 200;    // recent files listed
+
+enum command : int {
+    CMD_NONE,
+    CMD_PALETTE,
+    CMD_OPEN, CMD_OPEN_RECENT, CMD_NEW_TAB,
+    CMD_CLOSE_PANE, // Ctrl+W: the pane, or with its tab's last pane the tab, or with the last tab, quit
+    CMD_CLOSE_OTHER_PANES, CMD_CLOSE_TAB,
+    CMD_SPLIT_RIGHT, CMD_SPLIT_DOWN,
+    CMD_NEXT_TAB, CMD_PREV_TAB, CMD_LAST_USED_TAB,
+    CMD_ZOOM_IN, CMD_ZOOM_OUT, CMD_ZOOM_RESET,
+    CMD_FIND, CMD_FIND_NEXT, CMD_FIND_PREV,
+    CMD_BACK, CMD_FORWARD, CMD_MARK,
+    CMD_FIRST_PAGE, CMD_LAST_PAGE, CMD_NEXT_PAGE, CMD_PREV_PAGE, CMD_GOTO_PAGE,
+    CMD_SIDEBAR, CMD_PROPERTIES,
+    CMD_COPY, CMD_COPY_RAW,
+    CMD_DOC_THEME_TOGGLE, // I
+    CMD_DOC_THEME_AUTO, CMD_DOC_THEME_LIGHT, CMD_DOC_THEME_DARK, // in theme_mode order
+    CMD_UI_THEME_AUTO,  CMD_UI_THEME_LIGHT,  CMD_UI_THEME_DARK,  // same
+    CMD_QUIT,
+    // Palette entries that carry an argument.
+    CMD_GOTO_PAGE_N,   // PaletteItem.page
+    CMD_OPEN_RECENT_FILE, // PaletteItem.path
+    CMD_COUNT,
+};
+
+// Names, shortcuts and other words for the commands. Some names and
+// shortcuts depend on the moment; palette_begin picks those.
+typedef struct {
+    const char *name;
+    const char *keys;
+    const char *also; // comma-separated
+} CommandInfo;
+
+static const CommandInfo COMMANDS[CMD_COUNT] = {
+    [CMD_OPEN]              = { "Open file…",           "Ctrl+O",
+                                "load, browse, choose file, document, pdf, epub" },
+    [CMD_OPEN_RECENT]       = { "Open recent file…",    "Ctrl+R",
+                                "history, recently read, previous files, reopen" },
+    [CMD_NEW_TAB]           = { "New tab",              "Ctrl+T",
+                                "open in new tab, add tab, another document" },
+    [CMD_CLOSE_PANE]        = { "Close pane",           "Ctrl+W",
+                                "close split, unsplit, close view, remove pane" },
+    [CMD_CLOSE_OTHER_PANES] = { "Close other panes",    "",
+                                "only this pane, unsplit, single pane, maximize pane, keep this pane" },
+    [CMD_CLOSE_TAB]         = { "Close tab",            "",
+                                "close document, close file, remove tab" },
+    [CMD_SPLIT_RIGHT]       = { "Split right",          "Ctrl+Enter",
+                                "split vertically, side by side, new pane, two panes, compare, duplicate view" },
+    [CMD_SPLIT_DOWN]        = { "Split down",           "Ctrl+Shift+Enter",
+                                "split horizontally, below, new pane, two panes, compare, duplicate view" },
+    [CMD_NEXT_TAB]          = { "Next tab",             "Ctrl+PageDown",
+                                "switch tab, tab to the right, following tab" },
+    [CMD_PREV_TAB]          = { "Previous tab",         "Ctrl+PageUp",
+                                "switch tab, tab to the left" },
+    [CMD_LAST_USED_TAB]     = { "Last used tab",        "Ctrl+Tab",
+                                "switch tab, recent tab, switch back, alternate tab, toggle tab" },
+    [CMD_ZOOM_IN]           = { "Zoom in",              "+, Ctrl++",
+                                "magnify, bigger, larger, enlarge, increase size, text size" },
+    [CMD_ZOOM_OUT]          = { "Zoom out",             "-, Ctrl+-",
+                                "smaller, shrink, reduce, decrease size, text size" },
+    [CMD_ZOOM_RESET]        = { "Reset zoom to 100%",   "Ctrl+0",
+                                "actual size, original size, normal size, default zoom, unzoom" },
+    [CMD_FIND]              = { "Find in document",     "Ctrl+F, /",
+                                "search, look for, look up, text" },
+    [CMD_FIND_NEXT]         = { "Next match",           "Ctrl+G, N",
+                                "find next, search again, next result, next hit, next occurrence" },
+    [CMD_FIND_PREV]         = { "Previous match",       "Ctrl+Shift+G, Shift+N",
+                                "find previous, previous result, previous hit, previous occurrence" },
+    [CMD_BACK]              = { "Back",                 "Alt+Left",
+                                "go back, previous location, return, undo jump, jump back, history" },
+    [CMD_FORWARD]           = { "Forward",              "Alt+Right",
+                                "go forward, next location, redo jump, history" },
+    [CMD_MARK]              = { "Mark this spot",       "M",
+                                "save location, save position, save place, remember place, bookmark, set mark, anchor" },
+    [CMD_FIRST_PAGE]        = { "Go to first page",     "Home",
+                                "beginning, start, top, cover" },
+    [CMD_LAST_PAGE]         = { "Go to last page",      "End",
+                                "end, bottom, finish" },
+    [CMD_NEXT_PAGE]         = { "Next page",            "",
+                                "page forward, turn page, following page" },
+    [CMD_PREV_PAGE]         = { "Previous page",        "",
+                                "page back, turn page back" },
+    [CMD_GOTO_PAGE]         = { "Go to page…",          "",
+                                "jump to page, page number, skip to page" },
+    [CMD_SIDEBAR]           = { "Table of contents",    "F12",
+                                "outline, contents, chapters, sections, sidebar, navigation, toc, index" },
+    [CMD_PROPERTIES]        = { "Document properties",  "Ctrl+D",
+                                "info, information, metadata, details, fonts, author, title, file size" },
+    [CMD_COPY]              = { "Copy",                 "Ctrl+C",
+                                "copy selection, copy text, clipboard, copy clean text" },
+    [CMD_COPY_RAW]          = { "Copy raw text",        "Ctrl+Shift+C",
+                                "copy selection, clipboard, copy lines, copy as is" },
+    [CMD_DOC_THEME_AUTO]    = { "Document theme: Auto", "",
+                                "follow system, system theme, colors, paper, page color" },
+    [CMD_DOC_THEME_LIGHT]   = { "Document theme: Light","",
+                                "light mode, day mode, white pages, colors, paper, page color" },
+    [CMD_DOC_THEME_DARK]    = { "Document theme: Dark", "",
+                                "dark mode, night mode, black pages, invert colors, colors, paper, page color" },
+    [CMD_UI_THEME_AUTO]     = { "Interface theme: Auto","",
+                                "follow system, system theme, appearance, colors" },
+    [CMD_UI_THEME_LIGHT]    = { "Interface theme: Light","",
+                                "light mode, day mode, appearance, colors" },
+    [CMD_UI_THEME_DARK]     = { "Interface theme: Dark","",
+                                "dark mode, night mode, appearance, colors" },
+    [CMD_QUIT]              = { "Quit",                 "Ctrl+Q",
+                                "exit, close window, close app, leave" },
+};
+
+typedef struct {
+    enum command cmd;
+    const char  *name;
+    const char  *keys; // shortcut, dimmed on the right; for a recent file, its folder
+    const char  *also;
+    const char  *path; // CMD_OPEN_RECENT_FILE
+    int          page; // CMD_GOTO_PAGE_N: 0-based
+} PaletteItem;
+
+typedef struct {
+    int item;
+    int score;
+    const char *why;  // the other word that matched (in the item's `also`), or nullptr
+    int         why_len;
+} PaletteMatch;
+
+constexpr int PALETTE_MAX_ITEMS = CMD_COUNT + PALETTE_MAX_RECENT + 1;
+
+typedef struct {
+    bool open;
+
+    char query[256]; // UTF-8; caret is a byte offset
+    int  query_len;
+    int  caret;
+    const char *skip_text; // the text event of the key that opened it (":"), not to be typed
+
+    // What can be done now (made by palette_begin), and which of it
+    // matches the query, best first.
+    PaletteItem  items[PALETTE_MAX_ITEMS];
+    int          item_count;  // the fixed ones; a "Go to page N" may follow
+    int          page_count;  // of the document (0: none), for "Go to page N"
+    char         goto_name[64];
+    PaletteMatch matches[PALETTE_MAX_ITEMS];
+    int          match_count;
+    int          selected;
+    int          list_scroll; // first visible match
+    Arena        arena;       // recent files' paths and folders
+
+    PaletteItem result; // what Enter or a click picked
+
+    SDL_Texture *texture;
+    int  tex_w, tex_h;
+    bool dirty;
+} Palette;
+
+static Palette palette;
+
+// Commands run from the palette, most recent first (this run only).
+static enum command palette_used[CMD_COUNT];
+static int palette_used_count;
+
+// --- Matching ------------------------------------------------------------------
+
+static bool fuzzy_is_alnum(unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c >= 0x80;
+}
+
+static bool fuzzy_word_start(const char *s, int i) {
+    if (i == 0) return true;
+    unsigned char a = (unsigned char)s[i - 1], b = (unsigned char)s[i];
+    if (!fuzzy_is_alnum(a) && fuzzy_is_alnum(b)) return true;
+    if (a >= 'a' && a <= 'z' && b >= 'A' && b <= 'Z') return true; // camelCase
+    if (!(a >= '0' && a <= '9') && b >= '0' && b <= '9') return true;
+    return false;
+}
+
+static char fuzzy_lower(char c) {
+    return c >= 'A' && c <= 'Z' ? (char)(c - 'A' + 'a') : c;
+}
+
+// Whether q (lowercase) is anywhere in the first n bytes of s, ignoring case.
+static bool fuzzy_contains(const char *s, int n, const char *q) {
+    int m = (int)strlen(q);
+    for (int i = 0; i + m <= n; i++) {
+        int k = 0;
+        while (k < m && fuzzy_lower(s[i + k]) == q[k]) k++;
+        if (k == m) return true;
+    }
+    return false;
+}
+
+// How well `q` (lowercase, no spaces) matches the first `n` bytes of `s`,
+// or -1 if it doesn't. Each letter of q must be found in s in order, at
+// the start of a word or right after the letter before it. Runs of
+// letters score more than letters scattered over words, and starting at
+// the very start of s more than anywhere else. If that fails, q anywhere
+// in s scores 1.
+static int fuzzy_score(const char *s, int n, const char *q) {
+    int m = (int)strlen(q);
+    if (m == 0) return 0;
+    if (m > n || n > 255) return -1;
+
+    // prev[j]: the best score with the previous letter of q at s[j] (-1: can't).
+    int buf[2][256];
+    int *prev = buf[0], *cur = buf[1];
+    for (int k = 0; k < m; k++) {
+        int best_before = -1; // best of prev[0 .. j-1]
+        for (int j = 0; j < n; j++) {
+            cur[j] = -1;
+            if (fuzzy_lower(s[j]) == q[k]) {
+                bool start = fuzzy_word_start(s, j);
+                if (k == 0) {
+                    if (start) cur[j] = j == 0 ? 3 : 2;
+                } else {
+                    if (j > 0 && prev[j - 1] >= 0) cur[j] = prev[j - 1] + 3;
+                    if (start && best_before >= 0) cur[j] = SDL_max(cur[j], best_before + 2);
+                }
+            }
+            if (k > 0) best_before = SDL_max(best_before, prev[j]);
+        }
+        int *t = prev; prev = cur; cur = t;
+    }
+    int best = -1;
+    for (int j = 0; j < n; j++) best = SDL_max(best, prev[j]);
+    if (best >= 0) return best;
+    return fuzzy_contains(s, n, q) ? 1 : -1;
+}
+
+// The query as fuzzy_score wants it: lowercase, spaces dropped.
+static void palette_squeeze(char *out, size_t size, const char *s, int len) {
+    size_t n = 0;
+    for (int i = 0; i < len && n + 1 < size; i++) {
+        if (s[i] == ' ' || s[i] == '\t') continue;
+        out[n++] = fuzzy_lower(s[i]);
+    }
+    out[n] = 0;
+}
+
+// The query, ready for matching: q is all of it squeezed (see
+// palette_squeeze); words are its words, each squeezed.
+typedef struct {
+    char q[256];
+    char words[8][64];
+    int  word_count;
+} PaletteQuery;
+
+static PaletteQuery palette_query(const char *s, int len) {
+    PaletteQuery pq = {};
+    palette_squeeze(pq.q, sizeof(pq.q), s, len);
+    for (int i = 0; i < len && pq.word_count < 8; ) {
+        while (i < len && s[i] == ' ') i++;
+        int start = i;
+        while (i < len && s[i] != ' ') i++;
+        if (i > start) palette_squeeze(pq.words[pq.word_count++], sizeof(pq.words[0]), s + start, i - start);
+    }
+    return pq;
+}
+
+// How well the query matches the first n bytes of s: all of it in order
+// (fuzzy_score), or else each of its words somewhere, in any order
+// ("zoom reset" for "Reset zoom"), which scores less. -1: no match.
+static int palette_text_score(const char *s, int n, const PaletteQuery *pq) {
+    int score = fuzzy_score(s, n, pq->q);
+    if (score >= 0 || pq->word_count < 2) return score;
+    score = 0;
+    for (int k = 0; k < pq->word_count; k++) {
+        int w = fuzzy_score(s, n, pq->words[k]);
+        if (w < 0) return -1;
+        score += w;
+    }
+    return score / 2;
+}
+
+// The best score of the query against item: its name (preferred), its
+// other words, and for a recent file the whole path.
+static PaletteMatch palette_score(const PaletteItem *it, const PaletteQuery *pq) {
+    PaletteMatch best = { .score = -1 };
+    int s = palette_text_score(it->name, (int)strlen(it->name), pq);
+    if (s >= 0) best.score = s + 2;
+    if (it->path && best.score < 0 && fuzzy_contains(it->path, (int)strlen(it->path), pq->q)) best.score = 1;
+    for (const char *w = it->also; w && *w; ) {
+        while (*w == ' ' || *w == ',') w++;
+        const char *end = w;
+        while (*end && *end != ',') end++;
+        int sc = palette_text_score(w, (int)(end - w), pq);
+        if (sc > best.score) best = (PaletteMatch){ .score = sc, .why = w, .why_len = (int)(end - w) };
+        w = end;
+    }
+    return best;
+}
+
+// "42", "p 42", "page 42", "go to 42": the page number, or 0.
+static int palette_page_number(const char *q, int len) {
+    while (len > 0 && q[len - 1] == ' ') len--;
+    int end = len;
+    while (len > 0 && q[len - 1] >= '0' && q[len - 1] <= '9') len--;
+    if (len == end || end - len > 9) return 0;
+    int n = atoi(q + len);
+    char before[256];
+    palette_squeeze(before, sizeof(before), q, len);
+    if (before[0] && fuzzy_score("go to page", 10, before) < 2) return 0;
+    return n;
+}
+
+// Remake the matches after the query changed.
+static void palette_refresh(Palette *p) {
+    p->dirty = true;
+    p->selected = 0;
+    p->list_scroll = 0;
+    p->match_count = 0;
+
+    PaletteQuery pq = palette_query(p->query, p->query_len);
+
+    int n = palette_page_number(p->query, p->query_len);
+    if (p->page_count > 0 && n >= 1 && n <= p->page_count) {
+        snprintf(p->goto_name, sizeof(p->goto_name), "Go to page %d", n);
+        PaletteItem *it = &p->items[p->item_count];
+        *it = (PaletteItem){ .cmd = CMD_GOTO_PAGE_N, .name = p->goto_name, .keys = "", .page = n - 1 };
+        p->matches[p->match_count++] = (PaletteMatch){ .item = p->item_count, .score = 1000 };
+    }
+
+    for (int i = 0; i < p->item_count; i++) {
+        PaletteMatch m = pq.q[0] ? palette_score(&p->items[i], &pq) : (PaletteMatch){ .score = 0 };
+        if (m.score < 0) continue;
+        m.item = i;
+        // Better first; equal ones keep the items' order (insertion sort is stable).
+        int at = p->match_count++;
+        while (at > 0 && p->matches[at - 1].score < m.score) {
+            p->matches[at] = p->matches[at - 1];
+            at--;
+        }
+        p->matches[at] = m;
+    }
+}
+
+// --- Opening, editing, picking ---------------------------------------------------
+
+static void palette_add(Palette *p, enum command cmd, const char *name, const char *keys) {
+    if (p->item_count >= PALETTE_MAX_ITEMS - 1) return; // one left for "Go to page N"
+    p->items[p->item_count++] = (PaletteItem){
+        .cmd  = cmd,
+        .name = name ? name : COMMANDS[cmd].name,
+        .keys = keys ? keys : COMMANDS[cmd].keys,
+        .also = COMMANDS[cmd].also,
+    };
+}
+
+// Open the palette with what can be done now in reader r's pane: split
+// (r's tab has other panes), tabs (how many there are), hbar (r's pages
+// are wider than the pane: Left/Right scroll sideways instead of paging).
+static void palette_begin(Palette *p, const Reader *r, bool split, int tabs, bool hbar) {
+    ui_init();
+    p->item_count = 0;
+    bool doc = r->doc != nullptr;
+
+    // What's possible, in the order they're listed. `used` marks those
+    // to go first instead.
+    enum command list[CMD_COUNT];
+    int n = 0;
+    list[n++] = CMD_OPEN;
+    list[n++] = CMD_OPEN_RECENT;
+    if (doc) {
+        list[n++] = CMD_FIND;
+        if (search_active(r) && (r->search.hit_count > 0 || search_scanning(r))) {
+            list[n++] = CMD_FIND_NEXT;
+            list[n++] = CMD_FIND_PREV;
+        }
+        list[n++] = CMD_GOTO_PAGE;
+        list[n++] = CMD_FIRST_PAGE;
+        list[n++] = CMD_LAST_PAGE;
+        list[n++] = CMD_NEXT_PAGE;
+        list[n++] = CMD_PREV_PAGE;
+        if (reader_history_peek(r, -1)) list[n++] = CMD_BACK;
+        if (reader_history_peek(r, +1)) list[n++] = CMD_FORWARD;
+        list[n++] = CMD_MARK;
+        if (zoom_step(r->zoom, +1) != r->zoom) list[n++] = CMD_ZOOM_IN;
+        if (zoom_step(r->zoom, -1) != r->zoom) list[n++] = CMD_ZOOM_OUT;
+        if (zoom_percent(r->zoom) != zoom_percent(ZOOM_DEFAULT)) list[n++] = CMD_ZOOM_RESET;
+        if (r->has_selection) {
+            list[n++] = CMD_COPY;
+            list[n++] = CMD_COPY_RAW;
+        }
+        list[n++] = CMD_SIDEBAR;
+        list[n++] = CMD_PROPERTIES;
+        list[n++] = CMD_SPLIT_RIGHT;
+        list[n++] = CMD_SPLIT_DOWN;
+    }
+    if (split) {
+        list[n++] = CMD_CLOSE_PANE;
+        list[n++] = CMD_CLOSE_OTHER_PANES;
+    }
+    list[n++] = CMD_NEW_TAB;
+    list[n++] = CMD_CLOSE_TAB;
+    if (tabs > 1) {
+        list[n++] = CMD_NEXT_TAB;
+        list[n++] = CMD_PREV_TAB;
+        list[n++] = CMD_LAST_USED_TAB;
+    }
+    // The theme choices other than the current ones.
+    for (int k = 0; k < 3; k++) {
+        if ((enum theme_mode)k != theme_doc_mode) list[n++] = (enum command)(CMD_DOC_THEME_AUTO + k);
+    }
+    for (int k = 0; k < 3; k++) {
+        if ((enum theme_mode)k != theme_ui_mode) list[n++] = (enum command)(CMD_UI_THEME_AUTO + k);
+    }
+    list[n++] = CMD_QUIT;
+
+    // Recently used first, then the rest in order.
+    bool possible[CMD_COUNT] = {}, listed[CMD_COUNT] = {};
+    for (int i = 0; i < n; i++) possible[list[i]] = true;
+    enum command order[CMD_COUNT];
+    int count = 0;
+    for (int k = 0; k < palette_used_count; k++) {
+        if (!possible[palette_used[k]]) continue;
+        order[count++] = palette_used[k];
+        listed[palette_used[k]] = true;
+    }
+    for (int i = 0; i < n; i++) {
+        if (!listed[list[i]]) order[count++] = list[i];
+    }
+
+    // The theme the I key would switch the document to.
+    enum command i_theme = doc_theme.dark ? CMD_DOC_THEME_LIGHT : CMD_DOC_THEME_DARK;
+    for (int i = 0; i < count; i++) {
+        enum command c = order[i];
+        const char *name = nullptr, *keys = nullptr;
+        if (c == CMD_SIDEBAR) name = r->sidebar_open ? "Hide table of contents" : "Show table of contents";
+        if (c == CMD_CLOSE_TAB && !split) keys = "Ctrl+W";
+        if (c == i_theme) keys = "I";
+        if (c == CMD_NEXT_PAGE) keys = hbar ? "" : "Right, L";
+        if (c == CMD_PREV_PAGE) keys = hbar ? "" : "Left, H";
+        palette_add(p, c, name, keys);
+    }
+
+    // Recent files: name, and its folder dimmed (with ~ for home).
+    arena_reset(&p->arena);
+    static const char *recent[PALETTE_MAX_RECENT];
+    int nr = history_recent(recent, PALETTE_MAX_RECENT, doc ? r->path : nullptr);
+    const char *home = getenv("HOME");
+    size_t home_len = home ? strlen(home) : 0;
+    for (int i = 0; i < nr; i++) {
+        const char *path = arena_strdup(&p->arena, recent[i]);
+        const char *slash = strrchr(path, '/');
+        int folder_len = slash ? (int)(slash - path) : 0;
+        char folder[PATH_MAX];
+        if (home_len && strncmp(path, home, home_len) == 0 && (path[home_len] == '/' || path[home_len] == 0)) {
+            snprintf(folder, sizeof(folder), "~%.*s", SDL_max(0, folder_len - (int)home_len), path + home_len);
+        } else {
+            snprintf(folder, sizeof(folder), "%.*s", folder_len, path);
+        }
+        if (p->item_count >= PALETTE_MAX_ITEMS - 1) break;
+        p->items[p->item_count++] = (PaletteItem){
+            .cmd  = CMD_OPEN_RECENT_FILE,
+            .name = slash ? slash + 1 : path,
+            .keys = arena_strdup(&p->arena, folder),
+            .path = path,
+        };
+    }
+
+    p->page_count = doc ? r->page_count : 0;
+    p->query[0] = 0;
+    p->query_len = 0;
+    p->caret = 0;
+    p->skip_text = nullptr;
+    palette_refresh(p);
+    p->open = true;
+}
+
+static void palette_end(Palette *p) {
+    p->open = false;
+}
+
+// The entry at match index `i` was picked: remember it in p->result.
+static void palette_pick(Palette *p, int i) {
+    p->result = p->items[p->matches[i].item];
+    enum command c = p->result.cmd;
+    if (c == CMD_GOTO_PAGE_N || c == CMD_OPEN_RECENT_FILE) return;
+    // Remember it as used most recently (each command is in the list once).
+    int at = 0;
+    while (at < palette_used_count && palette_used[at] != c) at++;
+    if (at == palette_used_count) palette_used_count++;
+    memmove(&palette_used[1], &palette_used[0], at * sizeof(palette_used[0]));
+    palette_used[0] = c;
+}
+
+static void palette_insert(Palette *p, const char *s) {
+    int n = 0;
+    while (s[n] && s[n] != '\n' && s[n] != '\r') n++; // paste: first line only
+    if (n == 0 || p->query_len + n >= (int)sizeof(p->query)) return;
+    memmove(p->query + p->caret + n, p->query + p->caret, p->query_len - p->caret + 1);
+    memcpy(p->query + p->caret, s, n);
+    p->query_len += n;
+    p->caret += n;
+    palette_refresh(p);
+}
+
+static void palette_delete_range(Palette *p, int from, int to) {
+    if (from >= to) return;
+    memmove(p->query + from, p->query + to, p->query_len - to + 1);
+    p->query_len -= to - from;
+    p->caret = from;
+    palette_refresh(p);
+}
+
+static void palette_select(Palette *p, int i) {
+    if (p->match_count == 0) return;
+    p->selected = SDL_clamp(i, 0, p->match_count - 1);
+    if (p->selected < p->list_scroll) p->list_scroll = p->selected;
+    if (p->selected >= p->list_scroll + PALETTE_VISIBLE_ROWS) p->list_scroll = p->selected - PALETTE_VISIBLE_ROWS + 1;
+    p->dirty = true;
+}
+
+// Up/Down wrap around; PageUp/PageDown stop at the ends.
+static void palette_move(Palette *p, int delta) {
+    if (p->match_count == 0) return;
+    palette_select(p, (p->selected + delta + p->match_count) % p->match_count);
+}
+
+static void palette_scroll(Palette *p, int rows) {
+    int max_scroll = SDL_max(0, p->match_count - PALETTE_VISIBLE_ROWS);
+    p->list_scroll = SDL_clamp(p->list_scroll + rows, 0, max_scroll);
+    p->dirty = true;
+}
+
+enum palette_action : int {
+    PALETTE_ACTION_NONE,
+    PALETTE_ACTION_CLOSE,
+    PALETTE_ACTION_RUN, // run p->result
+};
+
+[[nodiscard]] static enum palette_action palette_handle_event(Palette *p, const SDL_Event *e) {
+    const char *skip = p->skip_text;
+    p->skip_text = nullptr;
+    if (e->type == SDL_EVENT_TEXT_INPUT) {
+        if (!(skip && strcmp(e->text.text, skip) == 0)) palette_insert(p, e->text.text);
+        return PALETTE_ACTION_NONE;
+    }
+    if (e->type != SDL_EVENT_KEY_DOWN) return PALETTE_ACTION_NONE;
+
+    SDL_Keymod mod = e->key.mod;
+    bool ctrl  = mod & SDL_KMOD_CTRL;
+    bool shift = mod & SDL_KMOD_SHIFT;
+    bool alt   = mod & SDL_KMOD_ALT;
+    SDL_Keycode key = event_key(e);
+    if (alt) return key == SDLK_X ? PALETTE_ACTION_CLOSE : PALETTE_ACTION_NONE;
+    if (ctrl) {
+        switch (key) {
+        case SDLK_K: return PALETTE_ACTION_CLOSE;
+        case SDLK_P: if (shift) return PALETTE_ACTION_CLOSE; palette_move(p, -1); break;
+        case SDLK_N: palette_move(p, 1); break;
+        case SDLK_V: {
+            char *clip = SDL_GetClipboardText();
+            if (clip) palette_insert(p, clip);
+            SDL_free(clip);
+        } break;
+        case SDLK_BACKSPACE: {
+            // The word before the caret (and the spaces after it).
+            int i = p->caret;
+            while (i > 0 && p->query[i - 1] == ' ') i--;
+            while (i > 0 && p->query[i - 1] != ' ') i--;
+            palette_delete_range(p, i, p->caret);
+        } break;
+        }
+        return PALETTE_ACTION_NONE;
+    }
+    switch (key) {
+    case SDLK_ESCAPE: return PALETTE_ACTION_CLOSE;
+    case SDLK_RETURN: case SDLK_KP_ENTER:
+        if (p->match_count == 0) return PALETTE_ACTION_NONE;
+        palette_pick(p, p->selected);
+        return PALETTE_ACTION_RUN;
+    case SDLK_TAB:      palette_move(p, shift ? -1 : 1); break;
+    case SDLK_DOWN:     palette_move(p, 1); break;
+    case SDLK_UP:       palette_move(p, -1); break;
+    case SDLK_PAGEDOWN: palette_select(p, p->selected + PALETTE_VISIBLE_ROWS); break;
+    case SDLK_PAGEUP:   palette_select(p, p->selected - PALETTE_VISIBLE_ROWS); break;
+    case SDLK_LEFT:  p->caret = utf8_prev(p->query, p->caret); p->dirty = true; break;
+    case SDLK_RIGHT: p->caret = utf8_next(p->query, p->query_len, p->caret); p->dirty = true; break;
+    case SDLK_HOME:  p->caret = 0; p->dirty = true; break;
+    case SDLK_END:   p->caret = p->query_len; p->dirty = true; break;
+    case SDLK_DELETE:    palette_delete_range(p, p->caret, utf8_next(p->query, p->query_len, p->caret)); break;
+    case SDLK_BACKSPACE: palette_delete_range(p, utf8_prev(p->query, p->caret), p->caret); break;
+    }
+    return PALETTE_ACTION_NONE;
+}
+
+// --- Layout and drawing ------------------------------------------------------------
+//
+// Drawn into one pixmap (see ui.c) and uploaded as a texture, only when
+// something changed.
+
+typedef struct {
+    SDL_FRect panel;  // output pixels
+    float pad, size, row_h;
+    float list_y;     // the first entry's top, from the panel's top
+    int   rows;       // entries shown
+} PaletteLayout;
+
+// Centered under the toolbar, whose bottom is at `top`; as tall as the
+// entries shown need.
+static PaletteLayout palette_layout(const Palette *p, int out_w, int top, float pr) {
+    PaletteLayout l = {};
+    l.size  = PALETTE_FONT_PX * pr;
+    l.row_h = SDL_roundf(l.size * 1.9f);
+    l.pad   = SDL_roundf(8.0f * pr);
+    l.rows  = SDL_max(1, SDL_min(p->match_count, PALETTE_VISIBLE_ROWS)); // 1: "no matches"
+    float w = SDL_floorf(SDL_min((float)out_w - 2.0f * l.pad, PALETTE_MAX_WIDTH_PX * pr));
+    l.list_y = l.pad + l.row_h + l.pad;
+    float h = l.list_y + (float)l.rows * l.row_h + l.pad;
+    l.panel = (SDL_FRect){ SDL_floorf(((float)out_w - w) / 2.0f), (float)top + l.pad, w, h };
+    return l;
+}
+
+// The match index of the entry at (x, y), or -1.
+static int palette_match_at(const Palette *p, PaletteLayout l, float x, float y) {
+    if (!point_in_frect(x, y, l.panel)) return -1;
+    float row_y = y - l.panel.y - l.list_y;
+    if (row_y < 0.0f) return -1;
+    int row = (int)(row_y / l.row_h);
+    if (row >= l.rows) return -1;
+    int i = p->list_scroll + row;
+    return i < p->match_count ? i : -1;
+}
+
+static void palette_render(Palette *p, SDL_Renderer *renderer, PaletteLayout l, float pr) {
+    fz_context *ctx = ui.ctx;
+    int w = (int)l.panel.w, h = (int)l.panel.h;
+    float size = l.size, row_h = l.row_h, pad = l.pad;
+    float text_dy = row_h * 0.5f + size * 0.35f; // baseline offset within a row
+    float small = size * 0.92f;
+
+    fz_pixmap *pix = nullptr;
+    fz_device *dev = nullptr;
+    fz_var(pix);
+    fz_var(dev);
+    fz_try(ctx) {
+        pix = fz_new_pixmap(ctx, fz_device_rgb(ctx), w, h, nullptr, 0);
+        int border = SDL_max(1, (int)pr);
+        pixmap_fill_rect(pix, 0, 0, w, h, theme.border);
+        pixmap_fill_rect(pix, border, border, w - 2 * border, h - 2 * border, theme.panel);
+
+        // The query box and its caret.
+        float input_w = (float)w - 2 * pad;
+        pixmap_fill_rect(pix, (int)pad, (int)pad, (int)input_w, (int)row_h, theme.field);
+        float text_x0 = pad * 2.0f;
+        float avail   = input_w - pad * 2.0f;
+        float caret_w = ui_text_width(p->query, p->caret, size);
+        float shift   = caret_w > avail ? caret_w - avail : 0.0f;
+        pixmap_fill_rect(pix, (int)(text_x0 + caret_w - shift), (int)(pad + row_h * 0.2f), SDL_max(1, (int)pr),
+                         (int)(row_h * 0.6f), theme.text);
+
+        int sel_row = p->selected - p->list_scroll;
+        if (p->match_count > 0 && sel_row >= 0 && sel_row < l.rows) {
+            pixmap_fill_rect(pix, border, (int)(l.list_y + (float)sel_row * row_h), w - 2 * border, (int)row_h,
+                             theme.selected);
+        }
+
+        dev = fz_new_draw_device(ctx, fz_identity, pix);
+        ui_draw_text(dev, p->query, p->query_len, text_x0 - shift, pad + text_dy, size, theme.text);
+        if (p->query_len == 0) {
+            ui_draw_text(dev, "Type a command, a page number or a file name", -1, text_x0 + pad * 0.3f,
+                         pad + text_dy, size, theme.dim);
+        }
+
+        float y = l.list_y;
+        float x0 = pad * 2.0f, right = (float)w - pad * 2.0f;
+        for (int row = 0; row < l.rows && p->list_scroll + row < p->match_count; row++) {
+            const PaletteMatch *m = &p->matches[p->list_scroll + row];
+            const PaletteItem *it = &p->items[m->item];
+            float baseline = y + text_dy;
+            bool file = it->cmd == CMD_OPEN_RECENT_FILE;
+
+            // Shortcut (or folder) on the right, given room for the name.
+            float name_w = ui_text_width(it->name, -1, size) + (file ? ui_text_width("Recent: ", -1, small) : 0.0f);
+            char keys[PATH_MAX];
+            ui_ellipsize(keys, sizeof(keys), it->keys, SDL_max(0.0f, right - x0 - name_w - pad * 3.0f), small);
+            float keys_w = ui_text_width(keys, -1, small);
+            ui_draw_text(dev, keys, -1, right - keys_w, baseline, small, theme.dim);
+
+            float x = x0;
+            if (file) x = ui_draw_text(dev, "Recent: ", -1, x, baseline, small, theme.dim);
+            char name[512];
+            ui_ellipsize(name, sizeof(name), it->name, SDL_max(0.0f, right - keys_w - pad * 2.0f - x), size);
+            x = ui_draw_text(dev, name, -1, x, baseline, size, theme.text);
+            if (m->why) {
+                // Why it's here: the other word for it that matched.
+                char why[160];
+                snprintf(why, sizeof(why), "  (%.*s)", SDL_min(m->why_len, 120), m->why);
+                char shown[160];
+                ui_ellipsize(shown, sizeof(shown), why, SDL_max(0.0f, right - keys_w - pad * 2.0f - x), small);
+                ui_draw_text(dev, shown, -1, x, baseline, small, theme.dim);
+            }
+            y += row_h;
+        }
+        if (p->match_count == 0) {
+            ui_draw_text(dev, "No matching commands", -1, x0, y + text_dy, size, theme.dim);
+        }
+
+        fz_close_device(ctx, dev);
+        ui_upload(renderer, pix, &p->texture, &p->tex_w, &p->tex_h);
+    }
+    fz_always(ctx) {
+        fz_drop_device(ctx, dev);
+        fz_drop_pixmap(ctx, pix);
+    }
+    fz_catch(ctx) {
+        fprintf(stderr, "error: could not draw the command palette: %s\n", fz_caught_message(ctx));
+        fz_ignore_error(ctx); // reported above; tells mupdf it's handled
+    }
+}
+
+static void palette_draw(Palette *p, SDL_Renderer *renderer, PaletteLayout l, float pr) {
+    int w = (int)l.panel.w, h = (int)l.panel.h;
+    if (w < 1 || h < 1) return;
+    if (p->dirty || !p->texture || p->tex_w != w || p->tex_h != h) {
+        palette_render(p, renderer, l, pr);
+        p->dirty = false;
+    }
+    if (!p->texture) return;
+    draw_texture(renderer, p->texture, (SDL_Rect){ (int)l.panel.x, (int)l.panel.y, w, h });
+}

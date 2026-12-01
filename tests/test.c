@@ -2250,6 +2250,313 @@ TEST(a_second_launch_hands_its_files_to_the_running_reader) {
     CHECK_STR(tab_name(active_tab), "labels.pdf");
 }
 
+// --- The command palette ------------------------------------------------------------------
+
+// The palette's entries, best match first, as they are now.
+static const PaletteItem *palette_item(int i) {
+    return i < palette.match_count ? &palette.items[palette.matches[i].item] : nullptr;
+}
+
+// Where entry `name` is in the palette's list now, or -1.
+static int palette_find(const char *name) {
+    for (int i = 0; i < palette.match_count; i++) {
+        if (strcmp(palette_item(i)->name, name) == 0) return i;
+    }
+    return -1;
+}
+
+static const char *palette_first(void) {
+    return palette.match_count > 0 ? palette_item(0)->name : "(nothing)";
+}
+
+// Open the palette, type `query` and press Enter.
+static void palette_run(const char *query) {
+    ctrl(SDL_SCANCODE_K);
+    type(query);
+    key(SDL_SCANCODE_RETURN, 0);
+}
+
+static PaletteLayout palette_at(void) {
+    int w, h;
+    output_size(&w, &h);
+    return palette_layout(&palette, w, tab_bar_height(1.0f) + toolbar_height(1.0f), 1.0f);
+}
+
+TEST(ctrl_k_ctrl_shift_p_colon_and_alt_x_open_the_palette) {
+    launch(doc("sample.pdf"));
+    SDL_FRect area = { 300, 120, 400, 60 }; // under the toolbar, in the middle
+    Patch none = patch_take(area);
+    ctrl(SDL_SCANCODE_K);
+    CHECK(palette.open);
+    CHECK(patch_changed(none) > 50);
+    key(SDL_SCANCODE_ESCAPE, 0);
+    CHECK(!palette.open);
+    CHECK_INT(patch_changed(none), 0);
+    // The others; each of them closes it again, as Esc does.
+    key(SDL_SCANCODE_P, SDL_KMOD_LCTRL | SDL_KMOD_LSHIFT);
+    CHECK(palette.open);
+    key(SDL_SCANCODE_P, SDL_KMOD_LCTRL | SDL_KMOD_LSHIFT);
+    CHECK(!palette.open);
+    alt(SDL_SCANCODE_X);
+    CHECK(palette.open);
+    CHECK_STR(palette.query, "");
+    alt(SDL_SCANCODE_X);
+    CHECK(!palette.open);
+    type(":");
+    CHECK(palette.open);
+    CHECK_STR(palette.query, ""); // the : isn't typed into it
+    type("zoom");
+    CHECK_STR(palette.query, "zoom");
+    ctrl(SDL_SCANCODE_K);
+    CHECK(!palette.open);
+    // In the search box, : is just typed.
+    ctrl(SDL_SCANCODE_F);
+    type("a:b");
+    CHECK(!palette.open);
+    CHECK_STR(reader()->search.query, "a:b");
+    // Ctrl+K works from there too, and leaves the box.
+    ctrl(SDL_SCANCODE_K);
+    CHECK(palette.open);
+    // While it's open, keys are for it, not the document.
+    float y = reader()->scroll_y;
+    type("j");
+    key(SDL_SCANCODE_SPACE, 0);
+    CHECK_NEAR(reader()->scroll_y, y, 0.01);
+    CHECK_STR(palette.query, "j"); // (Space types nothing: key() sends no text)
+    // Closed, keys are the document's again (not the search box's).
+    key(SDL_SCANCODE_ESCAPE, 0);
+    type("j");
+    CHECK(reader()->scroll_y > y);
+    CHECK_STR(reader()->search.query, "a:b");
+}
+
+TEST(palette_runs_commands_and_shows_their_keys) {
+    launch(doc("sample.pdf"));
+    ctrl(SDL_SCANCODE_K);
+    type("zoom in");
+    CHECK_STR(palette_first(), "Zoom in");
+    CHECK_STR(palette_item(0)->keys, "+, Ctrl++");
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK(!palette.open);
+    CHECK_INT(zoom_percent(reader()->zoom), 110);
+    palette_run("split right");
+    CHECK_INT(pane_count(tab()->root), 2);
+    CHECK(tab()->root->split == SPLIT_V);
+    palette_run("split down");
+    CHECK_INT(pane_count(tab()->root), 3);
+    palette_run("close other panes");
+    CHECK_INT(pane_count(tab()->root), 1);
+    palette_run("new tab");
+    CHECK_INT(tab_count, 2);
+    key(SDL_SCANCODE_ESCAPE, 0); // the open dialog, and its tab
+    CHECK_INT(tab_count, 1);
+    palette_run("document theme dark");
+    CHECK(doc_theme.dark);
+    CHECK_CONTAINS(read_file(settings_file()), "dark");
+    palette_run("table of contents");
+    CHECK(reader()->sidebar_open);
+    ctrl(SDL_SCANCODE_K);
+    CHECK(palette_find("Hide table of contents") >= 0);
+    key(SDL_SCANCODE_ESCAPE, 0);
+    palette_run("go to last page");
+    CHECK_INT(current_page(), 11);
+    palette_run("quit");
+    CHECK(T.quit);
+}
+
+TEST(palette_lists_only_what_can_be_done_now) {
+    launch(doc("sample.pdf"));
+    ctrl(SDL_SCANCODE_K);
+    CHECK(palette_find("Zoom in") >= 0);
+    CHECK(palette_find("Find in document") >= 0);
+    CHECK(palette_find("Close tab") >= 0);
+    CHECK_STR(palette_item(palette_find("Close tab"))->keys, "Ctrl+W");
+    CHECK_INT(palette_find("Reset zoom to 100%"), -1); // it is 100%
+    CHECK_INT(palette_find("Back"), -1);               // nowhere to go back to
+    CHECK_INT(palette_find("Next match"), -1);         // no search
+    CHECK_INT(palette_find("Copy"), -1);               // nothing selected
+    CHECK_INT(palette_find("Close pane"), -1);         // one pane
+    CHECK_INT(palette_find("Next tab"), -1);           // one tab
+    CHECK_INT(palette_find("Document theme: Auto"), -1); // what it is now
+    CHECK(palette_find("Document theme: Dark") >= 0);
+    CHECK_STR(palette_item(palette_find("Document theme: Dark"))->keys, "I");
+    key(SDL_SCANCODE_ESCAPE, 0);
+
+    // Something selected: Copy.
+    double_click(text_point(0, "Kakapo"));
+    ctrl(SDL_SCANCODE_K);
+    CHECK(palette_find("Copy") >= 0);
+    CHECK(palette_find("Copy raw text") >= 0);
+    key(SDL_SCANCODE_ESCAPE, 0);
+    palette_run("copy");
+    CHECK_STR(clipboard(), "Kakapo");
+
+    // After a jump, zoomed, in two panes: Back, Reset zoom, Close pane.
+    key(SDL_SCANCODE_END, 0);
+    ctrl(SDL_SCANCODE_EQUALS);
+    ctrl(SDL_SCANCODE_RETURN);
+    ctrl(SDL_SCANCODE_K);
+    CHECK(palette_find("Back") >= 0);
+    CHECK(palette_find("Close pane") >= 0);
+    CHECK_STR(palette_item(palette_find("Close pane"))->keys, "Ctrl+W");
+    CHECK_STR(palette_item(palette_find("Close tab"))->keys, ""); // Ctrl+W closes the pane
+    key(SDL_SCANCODE_ESCAPE, 0);
+    palette_run("zoom res"); // in the new pane
+    CHECK_INT(zoom_percent(reader()->zoom), 100);
+
+    // With nothing open: only what makes sense without a document.
+    static Palette p;
+    Reader blank = { .zoom = ZOOM_DEFAULT };
+    palette_begin(&p, &blank, false, 1, false);
+    bool ok = true;
+    for (int i = 0; i < p.match_count; i++) {
+        enum command c = p.items[p.matches[i].item].cmd;
+        if (c == CMD_ZOOM_IN || c == CMD_FIND || c == CMD_MARK || c == CMD_PROPERTIES || c == CMD_SPLIT_RIGHT ||
+            c == CMD_GOTO_PAGE || c == CMD_SIDEBAR) ok = false;
+    }
+    CHECK(ok);
+    bool has_open = false;
+    for (int i = 0; i < p.match_count; i++) has_open |= p.items[p.matches[i].item].cmd == CMD_OPEN;
+    CHECK(has_open);
+}
+
+TEST(palette_matches_fuzzily_and_by_other_words) {
+    launch(doc("sample.pdf"));
+    ctrl(SDL_SCANCODE_RETURN); // two panes, for Close pane
+    ctrl(SDL_SCANCODE_K);
+    type("zi");
+    CHECK_STR(palette_first(), "Zoom in");
+    key(SDL_SCANCODE_BACKSPACE, SDL_KMOD_LCTRL);
+    type("clp");
+    CHECK_STR(palette_first(), "Close pane");
+    key(SDL_SCANCODE_BACKSPACE, SDL_KMOD_LCTRL);
+    type("pane close"); // words in any order
+    CHECK_STR(palette_first(), "Close pane");
+    key(SDL_SCANCODE_BACKSPACE, SDL_KMOD_LCTRL);
+    key(SDL_SCANCODE_BACKSPACE, SDL_KMOD_LCTRL);
+    type("ZOOM OUT"); // case doesn't matter
+    CHECK_STR(palette_first(), "Zoom out");
+    key(SDL_SCANCODE_BACKSPACE, SDL_KMOD_LCTRL);
+    key(SDL_SCANCODE_BACKSPACE, SDL_KMOD_LCTRL);
+    CHECK_STR(palette.query, "");
+    // Other words for things, and which one matched is shown.
+    type("bookmark");
+    CHECK_STR(palette_first(), "Mark this spot");
+    CHECK(palette.matches[0].why && strncmp(palette.matches[0].why, "bookmark", 8) == 0);
+    key(SDL_SCANCODE_HOME, 0);
+    key(SDL_SCANCODE_DELETE, 0); // "ookmark": a substring of "bookmark"
+    CHECK_STR(palette_first(), "Mark this spot");
+    key(SDL_SCANCODE_END, 0);
+    for (int i = 0; i < 7; i++) key(SDL_SCANCODE_BACKSPACE, 0);
+    type("save location");
+    CHECK_STR(palette_first(), "Mark this spot");
+    for (int i = 0; i < 13; i++) key(SDL_SCANCODE_BACKSPACE, 0);
+    type("magnify");
+    CHECK_STR(palette_first(), "Zoom in");
+    for (int i = 0; i < 7; i++) key(SDL_SCANCODE_BACKSPACE, 0);
+    type("night mode");
+    CHECK_STR(palette_first(), "Document theme: Dark");
+    key(SDL_SCANCODE_DOWN, 0);
+    CHECK_STR(palette_item(palette.selected)->name, "Interface theme: Dark");
+    for (int i = 0; i < 10; i++) key(SDL_SCANCODE_BACKSPACE, 0);
+    type("outline");
+    CHECK_STR(palette_first(), "Show table of contents");
+    for (int i = 0; i < 7; i++) key(SDL_SCANCODE_BACKSPACE, 0);
+    // Nothing matches: says so, and Enter does nothing.
+    type("qqqq");
+    CHECK_INT(palette.match_count, 0);
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK(palette.open);
+}
+
+TEST(palette_goes_to_a_page) {
+    launch(doc("sample.pdf"));
+    palette_run("7");
+    CHECK_INT(current_page(), 6);
+    palette_run("page 3");
+    CHECK_INT(current_page(), 2);
+    palette_run("go to 10");
+    CHECK_INT(current_page(), 9);
+    // Back returns from it, like from the page box.
+    alt(SDL_SCANCODE_LEFT);
+    CHECK_INT(current_page(), 2);
+    // Past the end: no such entry.
+    ctrl(SDL_SCANCODE_K);
+    type("13");
+    CHECK_INT(palette_find("Go to page 13"), -1);
+    key(SDL_SCANCODE_ESCAPE, 0);
+    // "Go to page…" with no number puts you in the page box.
+    palette_run("go to page");
+    type("4");
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_INT(current_page(), 3);
+}
+
+TEST(palette_opens_recent_files) {
+    launch(doc("sample.pdf"));
+    show(5, 0);
+    ctrl(SDL_SCANCODE_O);
+    type("labels");
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_STR(tab_name(0), "labels.pdf");
+    ctrl(SDL_SCANCODE_K);
+    type("sample");
+    int i = palette_find("sample.pdf");
+    REQUIRE(i >= 0);
+    CHECK_INT(palette_item(i)->cmd, CMD_OPEN_RECENT_FILE);
+    CHECK_INT(palette_find("labels.pdf"), -1); // already here
+    palette_select(&palette, i);
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_STR(tab_name(0), "sample.pdf");
+    CHECK_INT(current_page(), 5); // where it was left
+    CHECK_INT(tab_count, 1);      // in this pane, as Ctrl+R does
+}
+
+TEST(palette_puts_recently_used_commands_first) {
+    launch(doc("sample.pdf"));
+    palette_run("mark this");
+    ctrl(SDL_SCANCODE_K);
+    CHECK_STR(palette_first(), "Mark this spot");
+    key(SDL_SCANCODE_ESCAPE, 0);
+    palette_run("zoom out");
+    ctrl(SDL_SCANCODE_K);
+    CHECK_STR(palette_first(), "Zoom out");
+    CHECK_STR(palette_item(1)->name, "Mark this spot");
+    // What can't be done now is left out, used or not.
+    key(SDL_SCANCODE_ESCAPE, 0);
+    palette_run("zoom res");
+    palette_run("mark this");
+    ctrl(SDL_SCANCODE_K);
+    CHECK_STR(palette_first(), "Mark this spot");
+    CHECK_STR(palette_item(1)->name, "Zoom out"); // Reset zoom is gone at 100%
+}
+
+TEST(palette_works_with_the_mouse) {
+    launch(doc("sample.pdf"));
+    ctrl(SDL_SCANCODE_K);
+    type("zoom");
+    PaletteLayout l = palette_at();
+    int i = palette_find("Zoom out");
+    REQUIRE(i >= 0);
+    float x = l.panel.x + 50, y = l.panel.y + l.list_y + ((float)i + 0.5f) * l.row_h;
+    mouse_move(x, y);
+    CHECK_INT(palette.selected, i);
+    click(x, y);
+    CHECK(!palette.open);
+    CHECK_INT(zoom_percent(reader()->zoom), 90);
+    // A click elsewhere closes it and does nothing else.
+    ctrl(SDL_SCANCODE_K);
+    PaneGeometry g = geometry();
+    click((float)g.view.x + 20, (float)(g.view.y + g.view.h) - 20);
+    CHECK(!palette.open);
+    CHECK(!reader()->has_selection);
+    // The wheel scrolls a long list.
+    ctrl(SDL_SCANCODE_K);
+    l = palette_at();
+    wheel(l.panel.x + 50, l.panel.y + l.list_y + 20, 0, -1);
+    CHECK(palette.list_scroll > 0);
+}
+
 // --- Little things ------------------------------------------------------------------------
 
 TEST(toolbar_buttons_have_tooltips) {
@@ -2358,6 +2665,14 @@ static const Test TESTS[] = {
     T_(a_second_launch_hands_its_files_to_the_running_reader),
     T_(toolbar_buttons_have_tooltips),
     T_(hovering_a_link_says_where_it_goes),
+    T_(ctrl_k_ctrl_shift_p_colon_and_alt_x_open_the_palette),
+    T_(palette_runs_commands_and_shows_their_keys),
+    T_(palette_lists_only_what_can_be_done_now),
+    T_(palette_matches_fuzzily_and_by_other_words),
+    T_(palette_goes_to_a_page),
+    T_(palette_opens_recent_files),
+    T_(palette_puts_recently_used_commands_first),
+    T_(palette_works_with_the_mouse),
 };
 #undef T_
 constexpr int TEST_COUNT = sizeof(TESTS) / sizeof(TESTS[0]);
