@@ -108,6 +108,7 @@ static void outline_load(Reader *r) {
     fz_catch(ctx) {
         fprintf(stderr, "warning: could not load table of contents: %s\n", fz_caught_message(ctx));
         fz_ignore_error(ctx); // reported above; tells mupdf it's handled
+        r->outline_count = 0; // entries counted before the throw may be half filled in (no .end)
     }
     r->outline_visible = arena_push(&r->arena, r->outline_count * sizeof(*r->outline_visible));
     outline_update_visible(r);

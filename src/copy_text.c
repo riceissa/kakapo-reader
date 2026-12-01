@@ -278,6 +278,7 @@ static void append_line_break(fz_context *ctx, fz_buffer *buf, const PageLines *
 // Starts with a newline if buf already has text (an earlier page's).
 static void copy_page_joined(fz_context *ctx, fz_stext_page *stext, fz_point a, fz_point b, fz_buffer *buf) {
     PageLines pl = {};
+    fz_var(pl); // collect_lines grows pl.items, which fz_always frees
     fz_try(ctx) {
         collect_lines(ctx, &pl, stext->first_block);
         if (pl.chars > SELECT_CODE_COUNT) { // too many to number: copy line for line
