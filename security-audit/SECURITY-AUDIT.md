@@ -29,7 +29,7 @@ Not done:
 | F1 | High (exposure) | Any file, whatever its extension, reaches every MuPDF parser | Confirmed | No |
 | F2 | Medium | Use-after-free when a document is closed after its links were loaded | Confirmed | Yes (`0c398ee`) |
 | F3 | Medium (containment) | The Flatpak keeps read-write access to every document ever opened | Confirmed | Won't fix: the portal doesn't allow it (see F3) |
-| F4 | Medium (hardening) | The Flatpak's MuPDF is built with everything on, including MuJS | Confirmed | No |
+| F4 | Medium (hardening) | The Flatpak's MuPDF is built with everything on, including MuJS | Confirmed | Yes (`f785117`): MuJS, extract, Office, text and OCR/ODT output left out; the optional runtime items are not done |
 | F5 | Low | `fz_try` hygiene: one missing `fz_var`, partial state after a throw, uncaught throws | By code reading | Partly: a and b fixed (`26754d6`); c open |
 | F6 | Low | External links: opened without asking, `mailto:` parameters, inherited file descriptors | Partly confirmed | No |
 | F7 | Low | Denial of service: no render abort, no memory cap, crash loop through session restore | By code reading | No |
