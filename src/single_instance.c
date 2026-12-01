@@ -70,12 +70,18 @@ static bool single_instance_forward(int argc, char **argv) {
     for (int i = 1; i < argc && ok; i++) {
         // Absolute, but without resolving symlinks (like reader_open).
         char line[PATH_MAX * 2 + 16];
-        int n = argv[i][0] == '/' ? snprintf(line, sizeof(line), "open %s\n", argv[i])
-                                  : snprintf(line, sizeof(line), "open %s/%s\n", cwd, argv[i]);
-        if (n > 0 && (size_t)n < sizeof(line)) ok = write_all(fd, line, (size_t)n);
+        int n = argv[i][0] == '/' ? snprintf(line, sizeof(line), "open %s", argv[i])
+                                  : snprintf(line, sizeof(line), "open %s/%s", cwd, argv[i]);
+        if (n <= 0 || (size_t)n + 1 >= sizeof(line)) continue;
+        if (!path_is_one_line(line)) { // it would arrive as lines of its own
+            fprintf(stderr, "error: could not open '%s': file names with line breaks aren't supported\n", argv[i]);
+            continue;
+        }
+        line[n++] = '\n';
+        ok = write_all(fd, line, (size_t)n);
     }
     const char *token = getenv("XDG_ACTIVATION_TOKEN");
-    if (ok && token) {
+    if (ok && token && path_is_one_line(token)) {
         char line[1024];
         int n = snprintf(line, sizeof(line), "activate %s\n", token);
         if (n > 0 && (size_t)n < sizeof(line)) ok = write_all(fd, line, (size_t)n);

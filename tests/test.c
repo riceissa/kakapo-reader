@@ -752,6 +752,17 @@ static void write_file(const char *path, const char *text) {
     write_text_file(path, text);
 }
 
+// A symlink at `path` to `target`, making the folders on the way.
+static void make_link(const char *path, const char *target) {
+    char dir[PATH_MAX * 2];
+    snprintf(dir, sizeof(dir), "%s", path);
+    for (char *p = dir + 1; *p; p++) {
+        if (*p == '/') { *p = 0; mkdir(dir, 0755); *p = '/'; }
+    }
+    unlink(path);
+    if (symlink(target, path) != 0) printf("note: could not link %s: %s\n", path, strerror(errno));
+}
+
 // --- Menus, tabs, the sidebar ----------------------------------------------------
 //
 // The reader keeps its menu in main(), out of reach, so to find an entry
@@ -921,6 +932,30 @@ TEST(no_files_and_no_session_start_with_the_open_dialog) {
 
 TEST(files_that_cant_be_opened_are_skipped) {
     launch(doc("broken.pdf"), doc("missing.pdf"), doc("sample.pdf"));
+    CHECK_INT(tab_count, 1);
+    CHECK_STR(tab_name(0), "sample.pdf");
+}
+
+// A file (in folders) whose path has a line break followed by what reads
+// as a session line of its own, reopening labels.pdf. Security audit F8.
+static const char *path_with_a_line_break(const char *line) {
+    static char path[PATH_MAX * 2];
+    snprintf(path, sizeof(path), "%s/x\n%s%s", T.out, line, doc("labels.pdf"));
+    make_link(path, doc("sample.pdf"));
+    return path;
+}
+
+TEST(file_names_with_line_breaks_are_refused) {
+    if (T.phase == 0) {
+        launch(path_with_a_line_break("tab 100 0 0 0 sidebar=0 "), doc("sample.pdf"));
+        CHECK_INT(tab_count, 1);
+        CHECK_STR(tab_name(0), "sample.pdf");
+        quit();
+        CHECK_LACKS(read_file(session_file()), "labels.pdf");
+        CHECK_LACKS(read_file(history_file()), "labels.pdf");
+        next_phase();
+    }
+    launch();
     CHECK_INT(tab_count, 1);
     CHECK_STR(tab_name(0), "sample.pdf");
 }
@@ -2513,6 +2548,23 @@ TEST(a_second_launch_hands_its_files_to_the_running_reader) {
     CHECK_STR(tab_name(active_tab), "labels.pdf");
 }
 
+TEST(a_second_launch_doesnt_pass_on_file_names_with_line_breaks) {
+    launch(doc("sample.pdf"));
+    pid_t pid;
+    char *argv[] = { T.exe, "--reader", (char *)path_with_a_line_break("open "), (char *)doc("book.epub"), nullptr };
+    extern char **environ;
+    REQUIRE(posix_spawn(&pid, T.exe, nullptr, nullptr, argv, environ) == 0);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    for (int i = 0; i < 60 && strcmp(tab_name(active_tab), "book.epub") != 0; i++) {
+        SDL_Delay(50);
+        step();
+    }
+    CHECK_STR(tab_name(active_tab), "book.epub");
+    CHECK_INT(tab_count, 2); // not labels.pdf
+}
+
 // --- The command palette ------------------------------------------------------------------
 
 // The palette's entries, best match first, as they are now.
@@ -3042,6 +3094,7 @@ static const Test TESTS[] = {
     T_(epub_is_laid_out_once_at_a_fixed_page_size),
     T_(no_files_and_no_session_start_with_the_open_dialog),
     T_(files_that_cant_be_opened_are_skipped),
+    T_(file_names_with_line_breaks_are_refused),
     T_(opening_an_open_file_again_switches_to_it),
     T_(arrows_and_j_k_scroll_a_little),
     T_(page_down_page_up_and_space_scroll_a_screen),
@@ -3114,6 +3167,7 @@ static const Test TESTS[] = {
     T_(session_restores_tabs_panes_and_places),
     T_(reopening_a_file_comes_back_where_it_was_left),
     T_(a_second_launch_hands_its_files_to_the_running_reader),
+    T_(a_second_launch_doesnt_pass_on_file_names_with_line_breaks),
     T_(toolbar_buttons_have_tooltips),
     T_(hovering_a_link_says_where_it_goes),
     T_(ctrl_k_ctrl_shift_p_colon_and_alt_x_open_the_palette),

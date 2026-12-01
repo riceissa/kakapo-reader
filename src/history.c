@@ -62,7 +62,7 @@ static bool portal_host_path(const char *path, char *out, size_t size) {
     ssize_t n = getxattr(path, "user.document-portal.host-path", out, size - 1);
     if (n <= 0) return false;
     out[n] = 0;
-    return out[0] == '/';
+    return out[0] == '/' && path_is_one_line(out); // it goes on a line of its own
 }
 
 static HistoryEntry *history_find_path(const char *path) {

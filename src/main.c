@@ -339,6 +339,14 @@ static fz_rect measure_page(fz_context *ctx, fz_document *doc, int i) {
     return b;
 }
 
+// The session and history files and the single-instance message keep one
+// path per line (their readers end a line at \n or \r), so a file name
+// with a line break would be read back as lines of its own: another tab,
+// another file to open. Such names aren't supported.
+static bool path_is_one_line(const char *path) {
+    return !strpbrk(path, "\r\n");
+}
+
 // Open `path` into a zeroed Reader. On failure r->error says why; call
 // reader_close to free whatever was allocated.
 [[nodiscard]] static bool reader_open(Reader *r, const char *path) {
@@ -349,6 +357,10 @@ static fz_rect measure_page(fz_context *ctx, fz_document *doc, int i) {
         snprintf(r->path, sizeof(r->path), "%.*s/%s", (int)(sizeof(cwd) / 2), cwd, path);
     } else {
         snprintf(r->path, sizeof(r->path), "%s", path);
+    }
+    if (!path_is_one_line(r->path)) {
+        snprintf(r->error, sizeof(r->error), "file names with line breaks aren't supported");
+        return false;
     }
     r->ctx = fz_new_context(nullptr, nullptr, FZ_STORE_DEFAULT);
     if (!r->ctx) {
