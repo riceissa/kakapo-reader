@@ -57,6 +57,7 @@ enum command : int {
     CMD_DOC_THEME_AUTO, CMD_DOC_THEME_LIGHT, CMD_DOC_THEME_DARK, // in theme_mode order
     CMD_UI_THEME_AUTO,  CMD_UI_THEME_LIGHT,  CMD_UI_THEME_DARK,  // same
     CMD_SKIN_DEFAULT, CMD_SKIN_FAIRYTALE, // in enum skin order
+    CMD_ABOUT,
     CMD_HONK, // hidden: see palette_refresh
     CMD_QUIT,
     // Palette entries that carry an argument.
@@ -150,6 +151,8 @@ static const CommandInfo COMMANDS[CMD_COUNT] = {
                                 "appearance, look, style, theme, plain, normal, standard, gray, grey" },
     [CMD_SKIN_FAIRYTALE]    = { "Skin: Fairytale",      "",
                                 "appearance, look, style, theme, pink, cream, cute, girly, pretty, clouds, rainbow, kawaii" },
+    [CMD_ABOUT]             = { "About Kakapo Reader",  "",
+                                "version, commit, build, flatpak, native, info, information, credits, license, bug report" },
     [CMD_HONK]              = { "Honk!",                "", "" },
     [CMD_QUIT]              = { "Quit",                 "Ctrl+Q",
                                 "exit, close window, close app, leave" },
@@ -462,6 +465,7 @@ static void palette_begin(Palette *p, const Reader *r, bool split, int tabs, boo
     for (int k = 0; k < SKIN_COUNT; k++) {
         if ((enum skin)k != theme_skin) list[n++] = (enum command)(CMD_SKIN_DEFAULT + k);
     }
+    list[n++] = CMD_ABOUT;
     list[n++] = CMD_QUIT;
 
     // Recently used first, then the rest in order.

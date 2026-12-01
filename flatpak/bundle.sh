@@ -14,6 +14,7 @@ cd "$(dirname "$0")/.."
 
 APP_ID=io.github.riceissa.kakapo-reader   # must match APP_ID in src/main.c
 
+./build.sh commit > /dev/null # the manifest copies build/commit
 flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
 flatpak-builder --user --force-clean --install-deps-from=flathub \
     --state-dir=build/flatpak-state --repo=build/flatpak-repo \

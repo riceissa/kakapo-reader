@@ -27,6 +27,7 @@ if [ "$1" = "--flatpak" ]; then
     # build/flatpak-test-app, where its headers and .a files stay (the full
     # build deletes them). Shares build/flatpak-state, the cache of
     # ./flatpak/install.sh, so MuPDF is built once per manifest change.
+    ./build.sh commit > /dev/null # the manifest copies build/commit
     echo "building the Flatpak's MuPDF (the first time takes a few minutes; log: build/flatpak-test/build.log)"
     flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
     if ! flatpak-builder --user --force-clean --build-only --stop-at=kakapo-reader \
@@ -47,5 +48,6 @@ fi
 BIN="${KAKAPO_TEST_BIN:-build/kakapo-test}"
 WARN="-Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Wno-format-truncation"
 LIBS="$(pkg-config --cflags --libs sdl3) ${MUPDF_LIBS:--lmupdf} -lm $LDFLAGS"
-cc -std=c23 -g -O1 $WARN $CFLAGS tests/test.c -o "$BIN" $LIBS
+COMMIT="$(./build.sh commit)"
+cc -std=c23 -g -O1 $WARN "-DKAKAPO_COMMIT=\"$COMMIT\"" $CFLAGS tests/test.c -o "$BIN" $LIBS
 exec "./$BIN" "$@"

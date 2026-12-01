@@ -8,7 +8,8 @@
 // and runs a pick.
 //
 // The toolbar menu has document properties, the theme entries and the
-// skin entries, three radio groups under headings (see theme.c).
+// skin entries, three radio groups under headings (see theme.c), and
+// last the About box (about.c).
 //
 // The right-click menu depends on what's under the mouse. On selected
 // text: copy it (joined into paragraphs or line for line, as Ctrl+C /
@@ -32,6 +33,7 @@ enum menu_item : int {
     MENU_UI_AUTO, MENU_UI_LIGHT, MENU_UI_DARK,    // in theme_mode order
     MENU_DOC_AUTO, MENU_DOC_LIGHT, MENU_DOC_DARK, // same
     MENU_SKIN_DEFAULT, MENU_SKIN_FAIRYTALE,       // in enum skin order
+    MENU_ABOUT,
     // Right-click menu.
     MENU_COPY_CLEAN, MENU_COPY_RAW, MENU_SEARCH_SELECTION,
     MENU_LINK_OPEN, MENU_LINK_SPLIT_V, MENU_LINK_SPLIT_H, MENU_LINK_COPY,
@@ -103,6 +105,8 @@ static void menu_open_toolbar(Menu *m, bool has_doc) {
     menu_add(m, MENU_ROW_HEADING, MENU_NONE,       "Skin",                "",       false);
     menu_add(m, MENU_ROW_RADIO,   MENU_SKIN_DEFAULT,   "Default",         "",       false);
     menu_add(m, MENU_ROW_RADIO,   MENU_SKIN_FAIRYTALE, "Fairytale",       "",       false);
+    menu_add_separator(m);
+    menu_add(m, MENU_ROW_ITEM,    MENU_ABOUT,      "About Kakapo Reader", "",       false);
     m->for_toolbar = true;
     m->open = true;
     m->version++;

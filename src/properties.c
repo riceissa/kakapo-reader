@@ -14,6 +14,9 @@
 //
 // Keys: Up/Down, PageUp/PageDown, Home/End scroll; Ctrl+C copies it all
 // as text; Esc or Ctrl+D closes. The wheel scrolls; a click outside closes.
+//
+// The About box (about.c) is this overlay too, with its own title and
+// fields and no document (r is nullptr), so no fonts.
 
 constexpr float PROPS_FONT_PX     = 13.0f;  // logical pixels
 constexpr float PROPS_MAX_W_PX    = 640.0f; // logical pixels
@@ -27,7 +30,8 @@ typedef struct {
 
 typedef struct {
     bool    active;
-    Reader *r;
+    Reader *r;     // whose document; nullptr for the About box
+    const char *title;
 
     // Everything here lives while the overlay is open; props_end releases
     // the arenas.
@@ -242,6 +246,7 @@ static void props_begin(Properties *p, Reader *r) {
     p->active = true;
     p->dirty = true;
     p->r = r;
+    p->title = "Document properties";
     p->fonts = arena_append(&p->font_arena, 0); // both grow as they're appended to
     p->seen  = arena_append(&p->seen_arena, 0);
     fz_context *ctx = r->ctx;
@@ -310,8 +315,9 @@ static void props_begin(Properties *p, Reader *r) {
 // --- Lines ------------------------------------------------------------------
 
 // Everything shown, one entry per line: the fields, a gap, the fonts
-// heading and the fonts.
+// heading and the fonts (no fonts without a document: the About box).
 static int props_line_count(const Properties *p) {
+    if (!p->r) return p->field_count;
     return p->field_count + 2 + SDL_max(1, p->font_count);
 }
 
@@ -415,7 +421,7 @@ static void props_render(Properties *p, SDL_Renderer *renderer, PropsLayout l, f
         pixmap_fill_rect(pix, (int)l.pad, (int)(l.pad + l.title_h - l.row_h * 0.4f), l.w - 2 * (int)l.pad, line, theme.border);
 
         dev = fz_new_draw_device(ctx, fz_identity, pix);
-        ui_draw_text(dev, "Document properties", -1, l.pad, l.pad + l.title_h * 0.4f, l.size * 1.25f, theme.text);
+        ui_draw_text(dev, p->title, -1, l.pad, l.pad + l.title_h * 0.4f, l.size * 1.25f, theme.text);
 
         int first = (int)p->scroll;
         for (int k = 0; k < l.rows && first + k < props_line_count(p); k++) {

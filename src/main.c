@@ -117,6 +117,13 @@ static bool in_flatpak(void) {
 // github.com/riceissa/kakapo-reader). The command stays kakapo-reader.
 constexpr char APP_ID[]   = "io.github.riceissa.kakapo-reader";
 constexpr char APP_NAME[] = "Kakapo Reader";
+// The version, as in the newest <release> of the metainfo file in flatpak/
+// (a test checks they agree). Shown in the About box (about.c).
+constexpr char APP_VERSION[] = "0.1.0";
+// The commit built from, "<hash>[-dirty] (<date>)": build.sh passes it.
+#ifndef KAKAPO_COMMIT
+#define KAKAPO_COMMIT "unknown"
+#endif
 
 // Layout size used for reflowable formats (EPUB etc). PDFs ignore this.
 constexpr float REFLOW_PAGE_W = 450.0f;
@@ -1657,6 +1664,7 @@ static const char *tab_title(const Reader *r) {
 #include "settings.c"
 #include "history.c"
 #include "palette.c"
+#include "about.c"
 
 // Open `path` in a new tab and switch to it, or just switch to it if it's
 // already open (focusing the pane it's in). Returns false (and says why on
@@ -2444,6 +2452,7 @@ int main(int argc, char **argv) {
                         // Entries that are commands set `cmd`, run below.
                         switch (item) {
                         case MENU_PROPERTIES: cmd = CMD_PROPERTIES; break;
+                        case MENU_ABOUT:      cmd = CMD_ABOUT; break;
                         case MENU_UI_AUTO: case MENU_UI_LIGHT: case MENU_UI_DARK:
                             cmd = (enum command)(CMD_UI_THEME_AUTO + (item - MENU_UI_AUTO));
                             break;
@@ -2862,6 +2871,7 @@ int main(int argc, char **argv) {
             case CMD_FIND_NEXT: search_move(reader, 1); break;
             case CMD_FIND_PREV: search_move(reader, -1); break;
             case CMD_PROPERTIES: if (reader->doc) props_begin(&props, reader); break;
+            case CMD_ABOUT:      about_begin(&props, renderer); break;
             case CMD_NEW_TAB: {
                 if (use_picker && file_picker.target) break; // one picker at a time
                 int t = tabs_add_blank(reader);

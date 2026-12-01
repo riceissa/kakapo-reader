@@ -2000,6 +2000,54 @@ TEST(document_properties_of_an_epub) {
     CHECK_LACKS(text, "Fonts (0)");
 }
 
+TEST(about_box_says_which_reader_this_is) {
+    launch(doc("sample.pdf"));
+    toolbar_menu(MENU_ABOUT);
+    set_clipboard("");
+    ctrl(SDL_SCANCODE_C);
+    const char *text = clipboard();
+    char want[256];
+    snprintf(want, sizeof(want), "Version: %s\n", APP_VERSION);
+    CHECK_CONTAINS(text, want);
+    // build.sh's commit (test.sh passes the same): a hash, its date.
+    snprintf(want, sizeof(want), "Commit: %s\n", KAKAPO_COMMIT);
+    CHECK_CONTAINS(text, want);
+    CHECK(strcmp(KAKAPO_COMMIT, "unknown") != 0);
+    CHECK_CONTAINS(text, in_flatpak() ? "Build: Flatpak" : "Build: Native, ");
+    CHECK_CONTAINS(text, "MuPDF: " FZ_VERSION "\n");
+    CHECK_CONTAINS(text, "SDL: 3.");
+    CHECK_CONTAINS(text, "Display: offscreen, ");
+    CHECK_CONTAINS(text, out_file("config/kakapo-reader/settings"));
+    CHECK_CONTAINS(text, out_file("state/kakapo-reader/session"));
+    CHECK_LACKS(text, "Fonts");
+    // It has the keyboard until Esc, like the document properties.
+    float y = reader()->scroll_y;
+    key(SDL_SCANCODE_J, 0);
+    CHECK_NEAR(reader()->scroll_y, y, 0.01);
+    key(SDL_SCANCODE_ESCAPE, 0);
+    key(SDL_SCANCODE_J, 0);
+    CHECK(reader()->scroll_y > y);
+
+    // From the palette too.
+    ctrl(SDL_SCANCODE_K);
+    type("about");
+    key(SDL_SCANCODE_RETURN, 0);
+    set_clipboard("");
+    ctrl(SDL_SCANCODE_C);
+    CHECK_CONTAINS(clipboard(), "Version: ");
+}
+
+// APP_VERSION is the newest release in the metainfo file (what GNOME
+// Software shows for the Flatpak).
+TEST(version_matches_the_metainfo_file) {
+    const char *xml = read_file("flatpak/io.github.riceissa.kakapo-reader.metainfo.xml");
+    const char *release = strstr(xml, "<release version=\"");
+    REQUIRE(release);
+    char want[64];
+    snprintf(want, sizeof(want), "<release version=\"%s\"", APP_VERSION);
+    CHECK(strncmp(release, want, strlen(want)) == 0);
+}
+
 // --- The table of contents -------------------------------------------------------------
 
 TEST(sidebar_shows_the_table_of_contents) {
@@ -3190,6 +3238,8 @@ static const Test TESTS[] = {
     T_(themes_are_read_from_the_settings_file),
     T_(document_properties_show_metadata_and_fonts),
     T_(document_properties_of_an_epub),
+    T_(about_box_says_which_reader_this_is),
+    T_(version_matches_the_metainfo_file),
     T_(sidebar_shows_the_table_of_contents),
     T_(sidebar_says_when_there_is_no_table_of_contents),
     T_(sidebar_for_an_epub),

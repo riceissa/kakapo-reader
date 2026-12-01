@@ -82,6 +82,11 @@ modules:
         dest: src
       - type: file
         path: ../build.sh
+      # The commit being built, for the About box (no .git in here): written
+      # by "./build.sh commit", which the flatpak scripts run first.
+      - type: file
+        path: ../build/commit
+        dest: build
       - type: file
         path: ../LICENSE
       - type: file

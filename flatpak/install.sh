@@ -18,6 +18,7 @@ if [ "$1" = "uninstall" ]; then
     exit 0
 fi
 
+./build.sh commit > /dev/null # the manifest copies build/commit
 flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
 flatpak-builder --user --install --force-clean --install-deps-from=flathub \
     --state-dir=build/flatpak-state build/flatpak-app "flatpak/$APP_ID.yml"
