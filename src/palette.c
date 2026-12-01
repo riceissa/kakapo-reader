@@ -4,8 +4,8 @@
 // A box at the top of the window lists what can be done right now, each
 // with its shortcut: commands that can't run now (zoom with no document,
 // Back with nowhere to go back to, ...) aren't listed. Type to narrow the
-// list down; Enter runs the selected entry. main.c runs it (see
-// run_command there), the same way it runs the keys.
+// list down; Enter runs the selected entry. main.c runs it with the
+// same code as the keys, menus and toolbar buttons that do the same.
 //
 // Matching is fuzzy: the letters typed must appear in order, each one
 // either at the start of a word or right after the one before, so "zi"

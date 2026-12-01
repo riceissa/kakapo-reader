@@ -2253,24 +2253,21 @@ int main(int argc, char **argv) {
                     menu.open = false;
                     if (!on_menu && e.button.button != SDL_BUTTON_RIGHT) break;
                     if (on_menu) {
-                        if (item == MENU_PROPERTIES && reader->doc) props_begin(&props, reader);
-                        if (item >= MENU_UI_AUTO && item <= MENU_UI_DARK) {
-                            theme_ui_mode = (enum theme_mode)(item - MENU_UI_AUTO);
-                            settings_save();
-                            theme_check = true;
-                        }
-                        if (item >= MENU_DOC_AUTO && item <= MENU_DOC_DARK) {
-                            theme_doc_mode = (enum theme_mode)(item - MENU_DOC_AUTO);
-                            settings_save();
-                            theme_check = true;
-                        }
                         // The right-click menu's entries act on the pane it was
                         // opened in (focused by the right click), if it still
                         // shows that document.
                         if (item >= MENU_COPY_CLEAN && (menu.reader != reader || reader->doc != menu.doc)) break;
+                        // Entries that are commands set `cmd`, run below.
                         switch (item) {
-                        case MENU_COPY_CLEAN: reader_copy_selection(reader, false); break;
-                        case MENU_COPY_RAW:   reader_copy_selection(reader, true); break;
+                        case MENU_PROPERTIES: cmd = CMD_PROPERTIES; break;
+                        case MENU_UI_AUTO: case MENU_UI_LIGHT: case MENU_UI_DARK:
+                            cmd = (enum command)(CMD_UI_THEME_AUTO + (item - MENU_UI_AUTO));
+                            break;
+                        case MENU_DOC_AUTO: case MENU_DOC_LIGHT: case MENU_DOC_DARK:
+                            cmd = (enum command)(CMD_DOC_THEME_AUTO + (item - MENU_DOC_AUTO));
+                            break;
+                        case MENU_COPY_CLEAN: cmd = CMD_COPY; break;
+                        case MENU_COPY_RAW:   cmd = CMD_COPY_RAW; break;
                         case MENU_SEARCH_SELECTION: {
                             // The selection on one line, in the search box,
                             // starting from the selection itself: Enter goes
@@ -2307,15 +2304,11 @@ int main(int argc, char **argv) {
                                 fprintf(stderr, "error: could not set clipboard: %s\n", SDL_GetError());
                             }
                             break;
-                        case MENU_BACK:    reader_history_go(reader, -1); break;
-                        case MENU_FORWARD: reader_history_go(reader, +1); break;
-                        case MENU_MARK:
-                            reader_mark(reader);
-                            snprintf(notice_text, sizeof(notice_text), "Marked: Back (Alt+Left) returns here");
-                            notice_until = SDL_GetTicks() + NOTICE_MS;
-                            break;
-                        case MENU_PANE_CLOSE:        tab_close_pane(tab); break;
-                        case MENU_PANE_CLOSE_OTHERS: tab_close_other_panes(tab); break;
+                        case MENU_BACK:              cmd = CMD_BACK; break;
+                        case MENU_FORWARD:           cmd = CMD_FORWARD; break;
+                        case MENU_MARK:              cmd = CMD_MARK; break;
+                        case MENU_PANE_CLOSE:        cmd = CMD_CLOSE_PANE; break; // (only in a split: never the tab)
+                        case MENU_PANE_CLOSE_OTHERS: cmd = CMD_CLOSE_OTHER_PANES; break;
                         default: break;
                         }
                         break;
@@ -2324,7 +2317,7 @@ int main(int argc, char **argv) {
 
                 // Mouse back/forward buttons.
                 if (e.button.button == SDL_BUTTON_X1 || e.button.button == SDL_BUTTON_X2) {
-                    if (reader->doc) reader_history_go(reader, e.button.button == SDL_BUTTON_X1 ? -1 : 1);
+                    cmd = e.button.button == SDL_BUTTON_X1 ? CMD_BACK : CMD_FORWARD;
                     break;
                 }
 
@@ -2349,24 +2342,19 @@ int main(int argc, char **argv) {
                 if (by >= (float)tab_h && by < (float)bar_h) {
                     // Toolbar.
                     if (e.button.button != SDL_BUTTON_LEFT) break;
-                    if (point_in_frect(bx, by, tl.sidebar_button)) { reader->sidebar_open = !reader->sidebar_open; break; }
+                    if (point_in_frect(bx, by, tl.sidebar_button)) { cmd = CMD_SIDEBAR; break; }
                     if (point_in_frect(bx, by, tl.menu_button)) { menu_open_toolbar(&menu, reader->doc != nullptr); break; }
                     if (!reader->doc) break;
-                    if (point_in_frect(bx, by, tl.back))    { reader_history_go(reader, -1); break; }
-                    if (point_in_frect(bx, by, tl.forward)) { reader_history_go(reader, +1); break; }
-                    if (point_in_frect(bx, by, tl.mark))    {
-                        reader_mark(reader);
-                        snprintf(notice_text, sizeof(notice_text), "Marked: Back (Alt+Left) returns here");
-                        notice_until = SDL_GetTicks() + NOTICE_MS;
-                        break;
-                    }
+                    if (point_in_frect(bx, by, tl.back))    { cmd = CMD_BACK; break; }
+                    if (point_in_frect(bx, by, tl.forward)) { cmd = CMD_FORWARD; break; }
+                    if (point_in_frect(bx, by, tl.mark))    { cmd = CMD_MARK; break; }
                     if (on_prev || on_next) {
-                        search_move(reader, on_prev ? -1 : 1);
-                        toolbar.replace_on_type = false;
+                        cmd = on_prev ? CMD_FIND_PREV : CMD_FIND_NEXT;
+                        toolbar.replace_on_type = false; // the box keeps focus; typing adds to the query
                         break;
                     }
                     if (on_zoom_out || on_zoom_in) {
-                        reader_set_zoom(reader, zoom_step(reader->zoom, on_zoom_in ? +1 : -1), fg.view.h);
+                        cmd = on_zoom_in ? CMD_ZOOM_IN : CMD_ZOOM_OUT;
                         break;
                     }
                     char text[64];
@@ -2645,8 +2633,9 @@ int main(int argc, char **argv) {
             } break;
             }
 
-            // Run the command a key or the palette asked for, in the
-            // focused pane.
+            // Run the command a key, the palette, a menu or a toolbar
+            // button asked for, in the focused pane. Each of those only
+            // says which; how it's done is here, once.
             switch (cmd) {
             case CMD_NONE: break;
             case CMD_PALETTE:
@@ -2742,9 +2731,11 @@ int main(int argc, char **argv) {
                                : doc_theme.dark ? THEME_MODE_LIGHT : THEME_MODE_DARK;
                 settings_save();
                 theme_check = true;
-                snprintf(notice_text, sizeof(notice_text), "Document theme: %s",
-                         theme_doc_mode == THEME_MODE_DARK ? "Dark" : theme_doc_mode == THEME_MODE_LIGHT ? "Light" : "Auto");
-                notice_until = SDL_GetTicks() + NOTICE_MS;
+                if (cmd == CMD_DOC_THEME_TOGGLE) { // (the others say what they set)
+                    snprintf(notice_text, sizeof(notice_text), "Document theme: %s",
+                             theme_doc_mode == THEME_MODE_DARK ? "Dark" : "Light");
+                    notice_until = SDL_GetTicks() + NOTICE_MS;
+                }
                 break;
             case CMD_UI_THEME_AUTO: case CMD_UI_THEME_LIGHT: case CMD_UI_THEME_DARK:
                 theme_ui_mode = (enum theme_mode)(cmd - CMD_UI_THEME_AUTO);

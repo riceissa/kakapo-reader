@@ -1697,11 +1697,20 @@ static uint32_t toolbar_color(void) {
 
 static bool is_dark_theme_ink(uint32_t c) { return color_near(c, THEME_DARK.ink, 0x10); }
 
+// The margin left of the page, where a notice shows; the document theme
+// doesn't change its color, so only a notice does.
+static SDL_FRect notice_margin(void) {
+    PaneGeometry g = geometry();
+    return (SDL_FRect){ (float)g.view.x + 10, (float)g.view.y + 12, 60, 14 };
+}
+
 TEST(i_switches_the_document_theme) {
     launch(doc("sample.pdf"));
     CHECK_THEMES(false, false);
+    Patch before = patch_take(notice_margin());
     key(SDL_SCANCODE_I, 0);
     CHECK_THEMES(false, true);
+    CHECK(patch_changed(before) > 20); // "Document theme: Dark"
     CHECK_CONTAINS(read_file(settings_file()), "document_theme dark\n");
     CHECK_CONTAINS(read_file(settings_file()), "interface_theme auto\n");
     // Text is light on dark now.
@@ -1718,8 +1727,10 @@ TEST(i_switches_the_document_theme) {
 
 TEST(toolbar_menu_sets_both_themes) {
     launch(doc("sample.pdf"));
+    Patch before = patch_take(notice_margin());
     toolbar_menu(MENU_DOC_DARK);
     CHECK_THEMES(false, true);
+    CHECK_INT(patch_changed(before), 0); // no notice: the menu says what it is
     toolbar_menu(MENU_UI_DARK);
     CHECK_THEMES(true, true);
     CHECK_CONTAINS(read_file(settings_file()), "interface_theme dark\n");
