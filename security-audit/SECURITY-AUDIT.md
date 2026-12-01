@@ -33,7 +33,7 @@ Not done:
 | F5 | Low | `fz_try` hygiene: one missing `fz_var`, partial state after a throw, uncaught throws | By code reading | Partly: a and b fixed (`26754d6`); c open |
 | F6 | Low | External links: opened without asking, `mailto:` parameters, inherited file descriptors | Partly confirmed | No |
 | F7 | Low | Denial of service: no render abort, no memory cap, crash loop through session restore | By code reading | No |
-| F8 | Low | File names with a newline inject lines into the session and history files | By code reading | Yes (`17913d7`) |
+| F8 | Low | File names with a newline inject lines into the session and history files | Confirmed | Yes (`17913d7`) |
 | F9 | Info | Build flags: native build relies on distro defaults; Flatpak binary lacks the CET marker | Confirmed | No |
 | F10 | Info (local) | Single-instance socket falls back to a predictable path in `/tmp` | By code reading | No |
 | N1 | Not security | Test harness: `context_menu_at` returns a `Menu` pointing into a dead stack frame (see Notes) | Confirmed | No |
