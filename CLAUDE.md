@@ -90,7 +90,17 @@ From https://abner.page/post/c23-conventions-1/ (part 1 of 3; parts 2 and
 ./test.sh              # build build/kakapo-test and run every test (a few seconds)
 ./test.sh search tab   # only the tests whose names contain "search" or "tab"
 ./test.sh --list       # list them
+./test.sh --flatpak [names...]  # the same inside the Flatpak's SDK
 ```
+
+`--flatpak` builds and runs the tests against what the Flatpak ships:
+the manifest's static MuPDF and the runtime's SDL (3.2.x), compiler and
+libc, instead of the system's. It builds the manifest's modules up to
+the reader into `build/flatpak-test-app` (sharing `./flatpak/install.sh`'s
+cache in `build/flatpak-state`, so MuPDF is only rebuilt when the
+manifest changes), then reruns `test.sh` inside it with
+`flatpak-builder --run`. Its binary and test folders are in
+`build/flatpak-test`. It doesn't use the sandbox, only the libraries.
 
 The tests (`tests/test.c`) run the real reader: `src/main.c` is
 `#include`d with its `main` renamed `reader_main`, which runs its real
