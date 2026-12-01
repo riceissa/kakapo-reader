@@ -18,7 +18,7 @@
 //   Ctrl+click a link         open where it goes in a new pane to the right
 //   Ctrl+Shift+click a link   the same, in a new pane below
 //   Alt+Left / Alt+Right      back / forward through jumps, also to the document this pane
-//                             showed before Ctrl+O / Ctrl+R (like vim's jumplist; also
+//                             showed before Ctrl+O / Ctrl+P (like vim's jumplist; also
 //                             the mouse's back/forward buttons and the toolbar arrows)
 //   M, toolbar anchor         mark this spot: record it in the back/forward history, so
 //                             Alt+Left comes back here after reading on
@@ -32,7 +32,7 @@
 //   Home/End                  start/end of document
 //   Ctrl+O                    open another file in this tab (see open_dialog.c; in a
 //                             Flatpak, the system file picker: see file_picker.c)
-//   Ctrl+R                    open a recently read file in this tab (see history.c)
+//   Ctrl+P                    quick open: a recently read file in this tab (see history.c)
 //   Ctrl+T                    new tab (opens the open dialog; Esc closes the tab again)
 //   Ctrl+Enter                split the pane: the same document in a new pane to the right
 //   Ctrl+Shift+Enter          split the pane: a new pane below
@@ -1546,7 +1546,7 @@ static bool tabs_open_path(const char *path) {
     return true;
 }
 
-// Open `path` in r (Ctrl+O, Ctrl+R), replacing its document. That's a
+// Open `path` in r (Ctrl+O, Ctrl+P), replacing its document. That's a
 // jump: Back returns to where we were in the old one.
 [[nodiscard]] static bool reader_open_here(Reader *r, const char *path, char *err, size_t err_size) {
     bool had_doc = r->doc != nullptr;
@@ -2127,7 +2127,7 @@ int main(int argc, char **argv) {
                     break;
                 case OPEN_ACTION_TOGGLE_RECENT:
                     if (open_dialog.recent_mode && use_picker) {
-                        // Ctrl+R back from recent files: the system picker
+                        // Ctrl+P back from recent files: the system picker
                         // takes over (and the blank tab, if it's for one).
                         open_dialog_end(&open_dialog);
                         file_picker_begin(window, reader, dialog_for_new_tab, tab_before_new, open_dialog.doc_path);
@@ -2565,13 +2565,12 @@ int main(int argc, char **argv) {
                     case SDLK_Q: cmd = CMD_QUIT; break;
                     case SDLK_C: cmd = shift ? CMD_COPY_RAW : CMD_COPY; break;
                     case SDLK_O: cmd = CMD_OPEN; break;
-                    case SDLK_R: cmd = CMD_OPEN_RECENT; break;
                     case SDLK_G: cmd = shift ? CMD_FIND_PREV : CMD_FIND_NEXT; break;
                     case SDLK_F: cmd = CMD_FIND; break;
                     case SDLK_D: cmd = CMD_PROPERTIES; break;
                     case SDLK_T: cmd = CMD_NEW_TAB; break;
                     case SDLK_K: cmd = CMD_PALETTE; break;
-                    case SDLK_P: if (shift) cmd = CMD_PALETTE; break;
+                    case SDLK_P: cmd = shift ? CMD_PALETTE : CMD_QUICK_OPEN; break; // as in VS Code
                     // Split: Ctrl+Enter to the right, Ctrl+Shift+Enter below.
                     case SDLK_RETURN: case SDLK_KP_ENTER: cmd = shift ? CMD_SPLIT_DOWN : CMD_SPLIT_RIGHT; break;
                     case SDLK_W:        cmd = CMD_CLOSE_PANE; break;
@@ -2653,7 +2652,7 @@ int main(int argc, char **argv) {
                 if (use_picker) file_picker_begin(window, reader, false, 0, reader->path);
                 else open_dialog_begin(&open_dialog, reader->path);
                 break;
-            case CMD_OPEN_RECENT: {
+            case CMD_QUICK_OPEN: {
                 static const char *recent[HISTORY_MAX_FILES];
                 int n = history_recent(recent, HISTORY_MAX_FILES, reader->doc ? reader->path : nullptr);
                 open_dialog_begin_recent(&open_dialog, reader->path, recent, n);

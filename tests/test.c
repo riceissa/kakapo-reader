@@ -2223,7 +2223,7 @@ TEST(open_dialog_dims_the_document_behind_it) {
     CHECK(window_bg_color() == before);
 }
 
-TEST(ctrl_r_opens_recently_read_files) {
+TEST(ctrl_p_quick_opens_recently_read_files) {
     launch(doc("sample.pdf"));
     show(5, 0);
     ctrl(SDL_SCANCODE_O);
@@ -2231,27 +2231,39 @@ TEST(ctrl_r_opens_recently_read_files) {
     key(SDL_SCANCODE_RETURN, 0);
     CHECK_STR(tab_name(0), "labels.pdf");
     // The list leaves out the document already here: just sample.pdf.
-    ctrl(SDL_SCANCODE_R);
+    ctrl(SDL_SCANCODE_P);
     key(SDL_SCANCODE_RETURN, 0);
     CHECK_STR(tab_name(0), "sample.pdf");
     CHECK_INT(current_page(), 5); // where it was left
     // Typing filters it; nothing matching, Enter does nothing.
-    ctrl(SDL_SCANCODE_R);
+    ctrl(SDL_SCANCODE_P);
     type("zzz");
     key(SDL_SCANCODE_RETURN, 0);
     key(SDL_SCANCODE_ESCAPE, 0);
     CHECK_STR(tab_name(0), "sample.pdf");
-    // Ctrl+R in the dialog switches to folders and back.
-    ctrl(SDL_SCANCODE_R);
-    ctrl(SDL_SCANCODE_R); // folders
+    // Ctrl+P in the dialog switches to folders and back.
+    ctrl(SDL_SCANCODE_P);
+    ctrl(SDL_SCANCODE_P); // folders
     type("wide");
     key(SDL_SCANCODE_RETURN, 0);
     CHECK_STR(tab_name(0), "wide.pdf");
     ctrl(SDL_SCANCODE_O);
-    ctrl(SDL_SCANCODE_R); // recent: wide is here, so sample, labels
+    ctrl(SDL_SCANCODE_P); // recent: wide is here, so sample, labels
     type("lab");
     key(SDL_SCANCODE_RETURN, 0);
     CHECK_STR(tab_name(0), "labels.pdf");
+    // Ctrl+R no longer does it (kept free for later): Enter opens nothing.
+    ctrl(SDL_SCANCODE_R);
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_STR(tab_name(0), "labels.pdf");
+    // Ctrl+Shift+P is still the command palette, where it's "Quick open".
+    key(SDL_SCANCODE_P, SDL_KMOD_LCTRL | SDL_KMOD_LSHIFT);
+    CHECK(palette.open);
+    type("quick open");
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK(!palette.open);
+    key(SDL_SCANCODE_RETURN, 0); // the newest other file: wide
+    CHECK_STR(tab_name(0), "wide.pdf");
 }
 
 // --- What's kept between runs ----------------------------------------------------------------
@@ -2598,7 +2610,7 @@ TEST(palette_opens_recent_files) {
     key(SDL_SCANCODE_RETURN, 0);
     CHECK_STR(tab_name(0), "sample.pdf");
     CHECK_INT(current_page(), 5); // where it was left
-    CHECK_INT(tab_count, 1);      // in this pane, as Ctrl+R does
+    CHECK_INT(tab_count, 1);      // in this pane, as Ctrl+P does
 }
 
 TEST(palette_puts_recently_used_commands_first) {
@@ -2848,7 +2860,7 @@ static const Test TESTS[] = {
     T_(open_dialog_keeps_the_document_when_a_file_wont_open),
     T_(file_picker_offers_markdown_when_mupdf_opens_it),
     T_(open_dialog_dims_the_document_behind_it),
-    T_(ctrl_r_opens_recently_read_files),
+    T_(ctrl_p_quick_opens_recently_read_files),
     T_(session_restores_tabs_panes_and_places),
     T_(reopening_a_file_comes_back_where_it_was_left),
     T_(a_second_launch_hands_its_files_to_the_running_reader),

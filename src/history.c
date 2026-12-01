@@ -1,7 +1,7 @@
 // File history: where you were in every document you've read, so reopening
 // one (double click, Ctrl+O, Ctrl+T, the command line) comes back at the
 // same page, zoom and sidebar state, like SumatraPDF. Also the list behind
-// Ctrl+R (recent files). #included from main.c, after session.c.
+// Ctrl+P (quick open: recent files). #included from main.c, after session.c.
 //
 // Lives next to the session, at $XDG_STATE_HOME/kakapo-reader/history.
 // Plain text, one line per file, most recent first:

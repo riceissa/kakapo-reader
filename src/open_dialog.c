@@ -1,13 +1,13 @@
 // Ctrl+O "open file" overlay. #included from main.c. Inside a Flatpak,
 // which can't list folders, Ctrl+O uses the system file picker instead
-// (file_picker.c), and this overlay only shows recent files (Ctrl+R).
+// (file_picker.c), and this overlay only shows recent files (Ctrl+P, quick open).
 //
 // The input is a path. Everything up to the last '/' is the folder being
 // listed; everything after it is a case-insensitive substring filter on the
 // names in that folder. Only folders and files mupdf can open are listed.
 // The part of the input that isn't a valid path is drawn in red.
 //
-// Recent mode (Ctrl+R) lists recently read files instead, newest first;
+// Recent mode (Ctrl+P, "quick open") lists recently read files instead, newest first;
 // the input filters them (case-insensitive substring of the full path).
 //
 // Keys:
@@ -16,7 +16,7 @@
 //   Ctrl+V                                             paste
 //   Tab/Down, Shift+Tab/Up                             cycle through matches
 //   Enter                                              open the selected match (enter it if it's a folder)
-//   Ctrl+R                                             switch between folder and recent files
+//   Ctrl+P                                             switch between folder and recent files
 //   Esc                                                close
 
 #include <dirent.h>
@@ -36,7 +36,7 @@ enum open_action : int {
     OPEN_ACTION_NONE,
     OPEN_ACTION_CLOSE,
     OPEN_ACTION_OPEN_FILE, // path to open is in OpenDialog.result
-    OPEN_ACTION_TOGGLE_RECENT, // Ctrl+R: the caller switches modes (it has the history)
+    OPEN_ACTION_TOGGLE_RECENT, // Ctrl+P: the caller switches modes (it has the history)
 };
 
 typedef struct {
@@ -343,8 +343,8 @@ static void open_dialog_move_selection(OpenDialog *d, int delta) {
             SDL_free(clip);
         }
         break;
-    case SDLK_R:
-        if (ctrl) return OPEN_ACTION_TOGGLE_RECENT;
+    case SDLK_P:
+        if (ctrl && !shift) return OPEN_ACTION_TOGGLE_RECENT;
         break;
     }
     return OPEN_ACTION_NONE;
@@ -397,7 +397,7 @@ static void open_dialog_render(OpenDialog *d, SDL_Renderer *renderer, int w, int
         float x = ui_draw_text(dev, d->input, d->valid_len, text_x0 - shift, input_y + text_dy, size, theme.text);
         ui_draw_text(dev, d->input + d->valid_len, d->input_len - d->valid_len, x, input_y + text_dy, size, theme.invalid);
         if (d->recent_mode && d->input_len == 0) {
-            ui_draw_text(dev, "Recent files (type to filter, Ctrl+R for folders)", -1, text_x0 + pad * 0.4f,
+            ui_draw_text(dev, "Recent files (type to filter, Ctrl+P for folders)", -1, text_x0 + pad * 0.4f,
                          input_y + text_dy, size, theme.dim);
         }
 

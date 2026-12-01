@@ -19,7 +19,7 @@
 // With a number typed (alone, or after something like "page" or "go
 // to"), the first entry is "Go to page N". After the commands come the
 // recently read files, matched by name (or anywhere in the path), which
-// open in this pane as Ctrl+R's do.
+// open in this pane as Quick open's (Ctrl+P) do.
 //
 // With nothing typed, the commands run from the palette most recently
 // come first (remembered until the reader quits).
@@ -42,7 +42,7 @@ constexpr int   PALETTE_MAX_RECENT   = 200;    // recent files listed
 enum command : int {
     CMD_NONE,
     CMD_PALETTE,
-    CMD_OPEN, CMD_OPEN_RECENT, CMD_NEW_TAB,
+    CMD_OPEN, CMD_QUICK_OPEN, CMD_NEW_TAB,
     CMD_CLOSE_PANE, // Ctrl+W: the pane, or with its tab's last pane the tab, or with the last tab, quit
     CMD_CLOSE_OTHER_PANES, CMD_CLOSE_TAB,
     CMD_SPLIT_RIGHT, CMD_SPLIT_DOWN,
@@ -76,8 +76,8 @@ typedef struct {
 static const CommandInfo COMMANDS[CMD_COUNT] = {
     [CMD_OPEN]              = { "Open file…",           "Ctrl+O",
                                 "load, browse, choose file, document, pdf, epub" },
-    [CMD_OPEN_RECENT]       = { "Open recent file…",    "Ctrl+R",
-                                "history, recently read, previous files, reopen" },
+    [CMD_QUICK_OPEN]        = { "Quick open…",          "Ctrl+P",
+                                "open recent file, history, recently read, previous files, reopen, go to file" },
     [CMD_NEW_TAB]           = { "New tab",              "Ctrl+T",
                                 "open in new tab, add tab, another document" },
     [CMD_CLOSE_PANE]        = { "Close pane",           "Ctrl+W",
@@ -411,7 +411,7 @@ static void palette_begin(Palette *p, const Reader *r, bool split, int tabs, boo
     enum command list[CMD_COUNT];
     int n = 0;
     list[n++] = CMD_OPEN;
-    list[n++] = CMD_OPEN_RECENT;
+    list[n++] = CMD_QUICK_OPEN;
     if (doc) {
         list[n++] = CMD_FIND;
         if (search_active(r) && (r->search.hit_count > 0 || search_scanning(r))) {

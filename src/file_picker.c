@@ -5,7 +5,7 @@
 // and starting with nothing open use this instead of the overlay in
 // open_dialog.c. The portal shows the dialog outside the sandbox and hands
 // the reader just the file picked (as a /run/user/<uid>/doc/... path).
-// Ctrl+R's recent files stay the overlay. READER_FILE_PICKER=system or
+// Ctrl+P's recent files (quick open) stay the overlay. READER_FILE_PICKER=system or
 // READER_FILE_PICKER=overlay overrides the check, to try either outside
 // a Flatpak.
 //
