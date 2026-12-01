@@ -28,7 +28,7 @@ Not done:
 |---|----------|---------|--------|--------|
 | F1 | High (exposure) | Any file, whatever its extension, reaches every MuPDF parser | Confirmed | No |
 | F2 | Medium | Use-after-free when a document is closed after its links were loaded | Confirmed | Yes (`0c398ee`) |
-| F3 | Medium (containment) | The Flatpak keeps read-write access to every document ever opened | Confirmed | No |
+| F3 | Medium (containment) | The Flatpak keeps read-write access to every document ever opened | Confirmed | Won't fix: the portal doesn't allow it (see F3) |
 | F4 | Medium (hardening) | The Flatpak's MuPDF is built with everything on, including MuJS | Confirmed | No |
 | F5 | Low | `fz_try` hygiene: one missing `fz_var`, partial state after a throw, uncaught throws | By code reading | Partly: a and b fixed (`26754d6`); c open |
 | F6 | Low | External links: opened without asking, `mailto:` parameters, inherited file descriptors | Partly confirmed | No |
@@ -111,6 +111,16 @@ The sandbox has no file access, which is good. But each file opened through the 
 So if a hostile file does take over the reader inside the sandbox, it can rewrite every document you have opened before (corrupt them, or plant an exploit in a PDF you later send to someone). A reader never needs write access.
 
 **Direction.** Have the reader give up `write` on each document after opening it (the Documents portal's `RevokePermissions`, which an app may call for itself; `theme.c` already talks to D-Bus through `dlopen`). I haven't tested that call, so verify it with `flatpak documents` afterwards. Pruning old grants would also help.
+
+**Follow-up (2026-12-01): not possible from inside the app.** Tried against the installed Flatpak (xdg-desktop-portal 1.21.1, Flatpak 1.16.6): calling `RevokePermissions` from inside the sandbox on the reader's own app ID fails with `NotAllowed: Not enough permissions` for `write`, `grant-permissions` or both. The sandbox could still write to the file afterwards. This is deliberate in the portal: `portal_revoke_permissions` (`document-portal/document-portal.c`) refuses whenever the target app ID is the caller's (`strcmp (app_id, target_app_id) == 0`), even if the caller holds `grant-permissions`. The other routes are closed too:
+
+- The file chooser's `OpenFile` takes no option from the app for a read-only grant. Only the dialog backend's reply can clear `writable`.
+- `flatpak run --file-forwarding` always grants `read` and `write` (`forward_file` in `common/flatpak-run.c`). `@@u` changes only the path format.
+- Deleting old grants needs the `delete` permission, which the reader doesn't have. It would also stop history from reopening files after a reboot.
+
+The grants from the file chooser also carry `grant-permissions`, so a compromised reader could pass these files on to other Flatpak apps as well.
+
+What remains is host-side: a user can list grants with `flatpak documents` and drop one with `flatpak document-unexport --doc-id <id>`. A lasting fix would need the portal to let an app drop its own permissions, or let `OpenFile` ask for read-only.
 
 The rest of the sandbox is tight: no network, no filesystem, no session-bus names beyond the portals. Remaining grants are `--device=dri` (GPU drivers are kernel attack surface; needed for accelerated rendering), `--share=ipc` and `--socket=fallback-x11` (only matter on an X11 session, where X11 offers no isolation between apps).
 
