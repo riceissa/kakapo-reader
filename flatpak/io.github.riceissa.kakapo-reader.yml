@@ -21,7 +21,8 @@ finish-args:
 modules:
   # The runtime has no mupdf. Built as static libraries with the third-party
   # libraries it bundles, linked into the reader, then dropped (cleanup).
-  # Same version as Ubuntu's libmupdf-dev, which the native build uses.
+  # The latest MuPDF release (the native build uses whatever the system
+  # has). Check it with ./test.sh --flatpak.
   - name: mupdf
     buildsystem: simple
     build-commands:
@@ -29,7 +30,8 @@ modules:
       # The licenses of what MuPDF bundles into the reader (see NOTICE).
       # flatpak-builder installs MuPDF's own COPYING by itself.
       - |
-        for f in thirdparty/brotli/LICENSE thirdparty/extract/COPYING \
+        for f in thirdparty/brotli/LICENSE thirdparty/cmark-gfm/COPYING \
+                 thirdparty/extract/COPYING \
                  thirdparty/freetype/LICENSE.TXT thirdparty/freetype/docs/FTL.TXT \
                  thirdparty/gumbo-parser/COPYING thirdparty/harfbuzz/COPYING \
                  thirdparty/jbig2dec/LICENSE thirdparty/lcms2/LICENSE \
@@ -45,8 +47,8 @@ modules:
       - /lib/*.a
     sources:
       - type: archive
-        url: https://mupdf.com/downloads/archive/mupdf-1.27.0-source.tar.gz
-        sha256: ae2442416de499182d37a526c6fa2bacc7a3bed5a888d113ca04844484dfe7c6
+        url: https://mupdf.com/downloads/archive/mupdf-1.28.7-source.tar.gz
+        sha256: 4052527c5064dc15033f8c2d842665afd409be520c9f52945ef703e5dec9d3ea
 
   - name: kakapo-reader
     buildsystem: simple

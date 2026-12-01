@@ -7,7 +7,7 @@ any later version. A built Kakapo Reader (the binary, the Flatpak) is
 therefore distributed under AGPL-3.0-or-later as a whole, and whoever
 distributes one must also offer its complete source: this repository plus
 the MuPDF source it was built from (the Flatpak uses unmodified MuPDF
-1.27.0: https://mupdf.com/downloads/archive/mupdf-1.27.0-source.tar.gz).
+1.28.7: https://mupdf.com/downloads/archive/mupdf-1.28.7-source.tar.gz).
 
 The Flatpak links MuPDF statically, together with the libraries and fonts
 MuPDF bundles. Their licenses are installed with it, in
@@ -23,6 +23,7 @@ MuPDF bundles. Their licenses are installed with it, in
   zlib                        zlib
   libjpeg                     IJG (Independent JPEG Group)
   Gumbo                       Apache-2.0
+  cmark-gfm                   BSD-2-Clause, MIT
   Noto, Source Han Serif,
   Charis SIL, URW fonts       SIL Open Font License 1.1
   Droid Sans Fallback         Apache-2.0
