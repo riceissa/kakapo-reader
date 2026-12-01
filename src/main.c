@@ -12,7 +12,8 @@
 //   - / Ctrl+-                zoom out
 //   Ctrl+0                    reset zoom to 100%
 //   Toolbar - [100%] +        zoom out / in; click the box to type a percentage
-//   Left-drag                 select text (can span pages)
+//   Left-drag                 select text (can span pages); started off the text
+//                             (margins, between lines, around the pages), pan instead
 //   Double / triple click     select a word / line (drag to extend by words / lines)
 //   Click a link              follow it (web links open in the browser)
 //   Ctrl+click a link         open where it goes in a new pane to the right
@@ -123,6 +124,7 @@ constexpr float REFLOW_EM     = 11.0f;
 constexpr float PAGE_GAP_PT    = 8.0f;  // space between pages, in document points
 constexpr int   SCROLL_STEP_PX = 60;    // one Up/Down press, in screen pixels
 constexpr float WHEEL_STEP_PX  = 80.0f;  // one mouse wheel notch, in logical pixels
+constexpr float TEXT_SLACK_PX  = 4.0f;   // how near a line's ends counts as on it, in logical pixels
                                          // (scaled up on HiDPI so it feels the same)
 constexpr int   PAGE_CACHE_SLOTS = 8;   // rendered pages kept as textures
 constexpr int   TOOLTIP_DELAY_MS = 500; // how long the mouse rests on something before its tooltip shows
@@ -607,23 +609,30 @@ static fz_stext_page *reader_get_stext(Reader *r, int i) {
     return r->stext[i];
 }
 
-static bool blocks_have_text_at(fz_stext_block *block, fz_point p) {
+// slack widens each line sideways (in points), so just before its first
+// letter or after its last still counts.
+static bool blocks_have_text_at(fz_stext_block *block, fz_point p, float slack) {
     for (; block; block = block->next) {
         if (block->type == FZ_STEXT_BLOCK_STRUCT) {
-            if (block->u.s.down && blocks_have_text_at(block->u.s.down->first_block, p)) return true;
-        } else if (block->type == FZ_STEXT_BLOCK_TEXT && fz_is_point_inside_rect(p, block->bbox)) {
+            if (block->u.s.down && blocks_have_text_at(block->u.s.down->first_block, p, slack)) return true;
+        } else if (block->type == FZ_STEXT_BLOCK_TEXT) {
+            fz_rect b = block->bbox;
+            if (p.x < b.x0 - slack || p.x > b.x1 + slack || p.y < b.y0 || p.y > b.y1) continue;
             for (fz_stext_line *line = block->u.t.first_line; line; line = line->next) {
-                if (fz_is_point_inside_rect(p, line->bbox)) return true;
+                fz_rect l = line->bbox;
+                if (p.x >= l.x0 - slack && p.x <= l.x1 + slack && p.y >= l.y0 && p.y <= l.y1) return true;
             }
         }
     }
     return false;
 }
 
-// Whether there's a line of text under this position (for the I-beam cursor).
+// Whether there's a line of text under this position: there a left drag
+// selects (and the cursor is an I-beam); elsewhere it pans.
 static bool reader_text_at(Reader *r, TextPos pos) {
     fz_stext_page *stext = reader_get_stext(r, pos.page);
-    return stext && blocks_have_text_at(stext->first_block, pos.p);
+    float slack = TEXT_SLACK_PX * r->pixel_ratio / r->scale;
+    return stext && blocks_have_text_at(stext->first_block, pos.p, slack);
 }
 
 // --- Word snapping -----------------------------------------------------------
@@ -1685,6 +1694,7 @@ int main(int argc, char **argv) {
     SDL_Cursor *cursor_resize = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_EW_RESIZE);
     SDL_Cursor *cursor_resize_ns = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_NS_RESIZE);
     SDL_Cursor *cursor_hand = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_POINTER);
+    SDL_Cursor *cursor_move = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_MOVE);
     StatusLabel status_label = {};
     StatusLabel tooltip = {};      // under a toolbar box the mouse rests on
     StatusLabel notice = {};       // a short message at the focused pane's top-left (I)
@@ -1712,6 +1722,9 @@ int main(int argc, char **argv) {
     float sb_grab = 0.0f;       // where on the thumb it was grabbed (output pixels from its top)
     bool  hb_dragging = false;  // dragging the focused pane's horizontal scrollbar thumb
     float hb_grab = 0.0f;       // where on that thumb it was grabbed (output pixels from its left)
+    bool  panning = false;      // left button held after a press off the text: the page follows the mouse
+    bool  pan_moved = false;    // and it has moved since (otherwise the release is a click)
+    float pan_x = 0.0f, pan_y = 0.0f; // where the mouse was last frame (output pixels)
     bool running = true;
     while (running && tab_count > 0) {
         Tab *tab = &tabs[active_tab];
@@ -1824,10 +1837,18 @@ int main(int argc, char **argv) {
             hscrollbar_drag_to(reader, g, abs_mx - hb_grab);
             reader_clamp_scroll(reader, fg.view.w, fg.view.h);
         }
+        if (panning && (abs_mx != pan_x || abs_my != pan_y)) {
+            reader->center_x -= (abs_mx - pan_x) / reader->scale;
+            reader->scroll_y -= (abs_my - pan_y) / reader->scale;
+            reader_clamp_scroll(reader, fg.view.w, fg.view.h);
+            pan_x = abs_mx;
+            pan_y = abs_my;
+            pan_moved = true;
+        }
 
         // What the mouse is over, unless a drag owns it: a divider, or a
         // pane and the part of it (sidebar, its edge, view, scrollbars).
-        bool dragging = reader->selecting || sb_dragging || hb_dragging || side_dragging || divider_dragging || tab_drag >= 0;
+        bool dragging = reader->selecting || panning || sb_dragging || hb_dragging || side_dragging || divider_dragging || tab_drag >= 0;
         bool mouse_free = !dragging && !open_dialog.active && !props.active && !menu.open && !palette.open;
         Pane *hover_divider = mouse_free ? pane_divider_at(tab->root, abs_mx, abs_my, divider_grab) : nullptr;
         Pane *hover = mouse_free && !hover_divider ? pane_at(tab->root, abs_mx, abs_my) : nullptr;
@@ -1961,6 +1982,7 @@ int main(int argc, char **argv) {
         const Pane *divider_shown = divider_dragging ? divider_dragging : hover_divider;
         SDL_Cursor *want = (over_side_edge || side_dragging) ? cursor_resize
                          : divider_shown ? (divider_shown->split == SPLIT_V ? cursor_resize : cursor_resize_ns)
+                         : panning ? cursor_move
                          : hover_link ? cursor_hand
                          : (over_text || over_field || reader->selecting) ? cursor_ibeam : cursor_arrow;
         if (want && want != cursor_shown) {
@@ -2470,7 +2492,7 @@ int main(int argc, char **argv) {
                     SDL_CaptureMouse(true);
                     break;
                 }
-                if (e.button.button == SDL_BUTTON_RIGHT && reader->doc && !reader->selecting) {
+                if (e.button.button == SDL_BUTTON_RIGHT && reader->doc && !reader->selecting && !panning) {
                     // The right-click menu (see menu.c). Outside the
                     // selection, the selection goes first, as in a browser.
                     bool on_page = false;
@@ -2490,12 +2512,20 @@ int main(int argc, char **argv) {
                     TextPos pos = reader_hit_test(reader, bx - (float)fg.view.x, by - (float)fg.view.y, fg.view.w, &on_page);
                     // A link is followed on release if the mouse didn't move.
                     if (on_page && e.button.clicks == 1) pressed_link = reader_link_at(reader, pos);
-                    // Double click: words; triple (or more): lines. Only on
-                    // text, otherwise mupdf would snap to the nearest word
-                    // even from far away in a margin.
+                    // Off the text (a margin, between lines, beside or
+                    // between the pages), a drag pans instead of selecting.
+                    if (!on_page || !reader_text_at(reader, pos)) {
+                        panning = true;
+                        pan_moved = false;
+                        pan_x = bx;
+                        pan_y = by;
+                        SDL_CaptureMouse(true); // keep panning if dragged outside the window
+                        break;
+                    }
+                    // On text: select. Double click: words; triple (or
+                    // more): lines.
                     enum select_mode mode = e.button.clicks >= 3 ? SELECT_LINES
                                           : e.button.clicks == 2 ? SELECT_WORDS : SELECT_CHARS;
-                    if (mode != SELECT_CHARS && !reader_text_at(reader, pos)) mode = SELECT_CHARS;
                     reader->sel_mode = mode;
                     reader->sel_anchor = pos;
                     reader->sel_head = pos;
@@ -2529,28 +2559,39 @@ int main(int argc, char **argv) {
                         reader_remember(reader, sb_start);
                     }
                 }
-                if (e.button.button == SDL_BUTTON_LEFT && reader->selecting) {
-                    reader->sel_head = reader_hit_test(reader, (float)e.button.x * pixel_ratio - (float)fg.view.x,
-                                                       (float)e.button.y * pixel_ratio - (float)fg.view.y, fg.view.w, nullptr);
-                    reader->selecting = false;
+                // A click without a drag on the page just clears the
+                // selection (but a double/triple click on text selects
+                // even without one), and follows a link if it's on one.
+                bool clicked = false;
+                TextPos up_pos = {};
+                if (e.button.button == SDL_BUTTON_LEFT && (reader->selecting || panning)) {
+                    up_pos = reader_hit_test(reader, (float)e.button.x * pixel_ratio - (float)fg.view.x,
+                                             (float)e.button.y * pixel_ratio - (float)fg.view.y, fg.view.w, nullptr);
                     SDL_CaptureMouse(false);
-                    // A click without a drag just clears the selection (but a
-                    // double/triple click selects even without one).
-                    if (reader->sel_mode == SELECT_CHARS &&
-                        reader->sel_anchor.page == reader->sel_head.page &&
-                        reader->sel_anchor.p.x == reader->sel_head.p.x &&
-                        reader->sel_anchor.p.y == reader->sel_head.p.y) {
-                        reader->has_selection = false;
-                        if (pressed_link && reader_link_at(reader, reader->sel_head) == pressed_link) {
-                            // Ctrl+click: its destination in a new pane to the
-                            // right (Ctrl+Shift: below).
-                            SDL_Keymod mod = SDL_GetModState();
-                            if (mod & SDL_KMOD_CTRL) {
-                                tab_follow_link_in_split(tab, pressed_link, (mod & SDL_KMOD_SHIFT) ? SPLIT_H : SPLIT_V,
-                                                         divider, pane_min);
-                            } else {
-                                reader_follow_link(reader, pressed_link);
-                            }
+                }
+                if (e.button.button == SDL_BUTTON_LEFT && panning) {
+                    panning = false;
+                    clicked = !pan_moved;
+                }
+                if (e.button.button == SDL_BUTTON_LEFT && reader->selecting) {
+                    reader->sel_head = up_pos;
+                    reader->selecting = false;
+                    clicked = reader->sel_mode == SELECT_CHARS &&
+                              reader->sel_anchor.page == reader->sel_head.page &&
+                              reader->sel_anchor.p.x == reader->sel_head.p.x &&
+                              reader->sel_anchor.p.y == reader->sel_head.p.y;
+                }
+                if (clicked) {
+                    reader->has_selection = false;
+                    if (pressed_link && reader_link_at(reader, up_pos) == pressed_link) {
+                        // Ctrl+click: its destination in a new pane to the
+                        // right (Ctrl+Shift: below).
+                        SDL_Keymod mod = SDL_GetModState();
+                        if (mod & SDL_KMOD_CTRL) {
+                            tab_follow_link_in_split(tab, pressed_link, (mod & SDL_KMOD_SHIFT) ? SPLIT_H : SPLIT_V,
+                                                     divider, pane_min);
+                        } else {
+                            reader_follow_link(reader, pressed_link);
                         }
                     }
                 }

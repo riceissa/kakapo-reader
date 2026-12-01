@@ -1461,6 +1461,44 @@ TEST(selection_goes_across_pages) {
     CHECK_STR(clipboard(), "end of page four\nstart of page five");
 }
 
+TEST(dragging_off_the_text_pans) {
+    launch(doc("sample.pdf"));
+    Reader *r = reader();
+    for (int i = 0; i < 5; i++) type("+"); // 200%: wider than the pane, so it pans sideways too
+    r->center_x = 0; // to the left edge (clamped)
+    show(2, 0);
+    drag(text_start(2, "The kakapo"), text_start(2, "It was once"));
+    CHECK(r->has_selection);
+
+    // From a margin: the page follows the mouse, and the selection stays.
+    float x0 = r->center_x, y0 = r->scroll_y;
+    SDL_FPoint a = screen_point(2, (fz_point){ 30, 150 }); // left of the text
+    button_event(true, SDL_BUTTON_LEFT, a.x, a.y, 1);
+    step();
+    mouse_move(a.x - 50, a.y - 40);
+    CHECK_INT(T.cursor, SDL_SYSTEM_CURSOR_MOVE);
+    mouse_move(a.x - 100, a.y - 80);
+    button_event(false, SDL_BUTTON_LEFT, a.x - 100, a.y - 80, 1);
+    step();
+    CHECK_NEAR(r->center_x, x0 + 100 / r->scale, 0.01);
+    CHECK_NEAR(r->scroll_y, y0 + 80 / r->scale, 0.01);
+    CHECK(r->has_selection);
+    CHECK(!r->selecting);
+
+    // Beside the pages too, and a double click there doesn't select.
+    ctrl(SDL_SCANCODE_0);
+    PaneGeometry g = geometry();
+    y0 = r->scroll_y;
+    drag((SDL_FPoint){ g.view.x + 5, g.view.y + 300 }, (SDL_FPoint){ g.view.x + 5, g.view.y + 200 });
+    CHECK_NEAR(r->scroll_y, y0 + 100 / r->scale, 0.01);
+    CHECK(r->has_selection);
+    // A click off the text, without a drag, still clears the selection.
+    click_at(screen_point(2, (fz_point){ 30, 400 }));
+    CHECK(!r->has_selection);
+    double_click((SDL_FPoint){ g.view.x + 5, g.view.y + 300 });
+    CHECK(!r->has_selection);
+}
+
 TEST(double_click_selects_japanese_words_by_kind_of_character) {
     launch(doc("book.epub"));
     show(2, 0);
@@ -2823,6 +2861,7 @@ static const Test TESTS[] = {
     T_(ctrl_c_copies_lines_joined_into_paragraphs),
     T_(double_click_selects_a_word_and_triple_click_a_line),
     T_(selection_goes_across_pages),
+    T_(dragging_off_the_text_pans),
     T_(double_click_selects_japanese_words_by_kind_of_character),
     T_(clicking_a_link_jumps_and_back_forward_return),
     T_(the_cursor_says_what_a_click_does),
