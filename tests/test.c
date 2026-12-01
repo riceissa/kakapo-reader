@@ -2413,6 +2413,54 @@ TEST(file_picker_offers_markdown_when_mupdf_opens_it) {
     }
 }
 
+// The Flatpak's MuPDF is built without what a reader never uses (see the
+// manifest; security audit F4): PDF JavaScript, the Office and plain-text
+// handlers, and DOCX output. The system's MuPDF (the native build) has
+// them all, so there the checks are the other way round. test.sh
+// --flatpak defines KAKAPO_TEST_FLATPAK_MUPDF.
+TEST(flatpak_mupdf_leaves_out_what_a_reader_never_uses) {
+#ifdef KAKAPO_TEST_FLATPAK_MUPDF
+    bool trimmed = true;
+#else
+    bool trimmed = false;
+#endif
+    char txt[PATH_MAX];
+    snprintf(txt, sizeof(txt), "%s/notes.txt", T.out);
+    write_text_file(txt, "Some plain text.\n");
+    launch(txt, doc("sample.pdf"));
+    CHECK_INT(tab_count, trimmed ? 1 : 2);
+    CHECK_STR(tab_name(tab_count - 1), "sample.pdf");
+
+    fz_context *ctx = fz_new_context(nullptr, nullptr, FZ_STORE_DEFAULT);
+    fz_register_document_handlers(ctx);
+    CHECK((fz_recognize_document(ctx, "x.docx") == nullptr) == trimmed);
+    CHECK((fz_recognize_document(ctx, "x.txt") == nullptr) == trimmed);
+    CHECK(fz_recognize_document(ctx, "x.svg") != nullptr); // the Fairytale skin's pictures
+
+    // JavaScript stays off even when asked for.
+    fz_document *d = fz_open_document(ctx, doc("sample.pdf"));
+    pdf_document *pdf = pdf_specifics(ctx, d);
+    REQUIRE(pdf);
+    pdf_enable_js(ctx, pdf);
+    CHECK(pdf_js_supported(ctx, pdf) == !trimmed);
+    fz_drop_document(ctx, d);
+
+    bool docx = false;
+    fz_document_writer *w = nullptr;
+    fz_var(docx);
+    fz_var(w);
+    char out[PATH_MAX];
+    snprintf(out, sizeof(out), "%s/out.docx", T.out);
+    fz_try(ctx) {
+        w = fz_new_document_writer(ctx, out, "docx", nullptr);
+        docx = true;
+        fz_close_document_writer(ctx, w);
+    }
+    fz_always(ctx) fz_drop_document_writer(ctx, w);
+    fz_catch(ctx) {}
+    CHECK(docx == !trimmed);
+}
+
 TEST(open_dialog_dims_the_document_behind_it) {
     launch(doc("sample.pdf"));
     uint32_t before = window_bg_color();
@@ -3162,6 +3210,7 @@ static const Test TESTS[] = {
     T_(open_dialog_keeps_the_document_when_a_file_wont_open),
     T_(opening_another_file_after_hovering_a_link),
     T_(file_picker_offers_markdown_when_mupdf_opens_it),
+    T_(flatpak_mupdf_leaves_out_what_a_reader_never_uses),
     T_(open_dialog_dims_the_document_behind_it),
     T_(ctrl_p_quick_opens_recently_read_files),
     T_(session_restores_tabs_panes_and_places),

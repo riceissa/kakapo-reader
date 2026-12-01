@@ -23,19 +23,30 @@ modules:
   # libraries it bundles, linked into the reader, then dropped (cleanup).
   # The latest MuPDF release (the native build uses whatever the system
   # has). Check it with ./test.sh --flatpak.
+  #
+  # Built without what a reader never uses, so a hostile file can't reach
+  # it (security audit F4): the MuJS interpreter for PDF JavaScript, the
+  # Office (docx/xlsx/pptx) and plain-text document handlers, and the
+  # DOCX/ODT/OCR output code (extract). The FZ_ENABLE_* switches are in
+  # MuPDF's include/mupdf/fitz/config.h; none of them changes its headers.
+  # Keep SVG: the Fairytale skin draws with it. The test
+  # flatpak_mupdf_leaves_out_what_a_reader_never_uses checks this.
   - name: mupdf
     buildsystem: simple
     build-commands:
-      - make -j$FLATPAK_BUILDER_N_JOBS build=release HAVE_X11=no HAVE_GLUT=no prefix=/app install-libs
+      - >-
+        make -j$FLATPAK_BUILDER_N_JOBS build=release HAVE_X11=no HAVE_GLUT=no
+        mujs=no extract=no
+        XCFLAGS="-DFZ_ENABLE_OFFICE=0 -DFZ_ENABLE_TXT=0 -DFZ_ENABLE_OCR_OUTPUT=0 -DFZ_ENABLE_ODT_OUTPUT=0"
+        prefix=/app install-libs
       # The licenses of what MuPDF bundles into the reader (see NOTICE).
       # flatpak-builder installs MuPDF's own COPYING by itself.
       - |
         for f in thirdparty/brotli/LICENSE thirdparty/cmark-gfm/COPYING \
-                 thirdparty/extract/COPYING \
                  thirdparty/freetype/LICENSE.TXT thirdparty/freetype/docs/FTL.TXT \
                  thirdparty/gumbo-parser/COPYING thirdparty/harfbuzz/COPYING \
                  thirdparty/jbig2dec/LICENSE thirdparty/lcms2/LICENSE \
-                 thirdparty/libjpeg/README thirdparty/mujs/COPYING \
+                 thirdparty/libjpeg/README \
                  thirdparty/openjpeg/LICENSE thirdparty/zlib/LICENSE \
                  resources/fonts/droid/NOTICE resources/fonts/han/LICENSE.txt \
                  resources/fonts/noto/COPYING resources/fonts/sil/OFL.txt \

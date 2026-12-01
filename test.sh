@@ -36,9 +36,10 @@ if [ "$1" = "--flatpak" ]; then
         exit 1
     fi
     # This script again, inside the SDK with /app as built above. The flags
-    # are the ones the manifest gives the kakapo-reader module.
+    # are the ones the manifest gives the kakapo-reader module, plus one
+    # telling the tests which MuPDF they have.
     exec flatpak-builder --run build/flatpak-test-app "flatpak/$APP_ID.yml" \
-        env CFLAGS="-I/app/include" LDFLAGS="-L/app/lib" MUPDF_LIBS="-lmupdf -lmupdf-third" \
+        env CFLAGS="-I/app/include -DKAKAPO_TEST_FLATPAK_MUPDF" LDFLAGS="-L/app/lib" MUPDF_LIBS="-lmupdf -lmupdf-third" \
             KAKAPO_TEST_BIN=build/flatpak-test/kakapo-test ./test.sh "$@"
 fi
 

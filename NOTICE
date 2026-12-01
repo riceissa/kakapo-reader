@@ -7,18 +7,18 @@ any later version. A built Kakapo Reader (the binary, the Flatpak) is
 therefore distributed under AGPL-3.0-or-later as a whole, and whoever
 distributes one must also offer its complete source: this repository plus
 the MuPDF source it was built from (the Flatpak uses unmodified MuPDF
-1.28.7: https://mupdf.com/downloads/archive/mupdf-1.28.7-source.tar.gz).
+1.28.7: https://mupdf.com/downloads/archive/mupdf-1.28.7-source.tar.gz,
+built with the options in flatpak/io.github.riceissa.kakapo-reader.yml).
 
 The Flatpak links MuPDF statically, together with the libraries and fonts
 MuPDF bundles. Their licenses are installed with it, in
 /app/share/licenses/io.github.riceissa.kakapo-reader/:
 
-  MuPDF, jbig2dec, extract    AGPL-3.0-or-later
+  MuPDF, jbig2dec             AGPL-3.0-or-later
   FreeType                    FreeType License (FTL)
   HarfBuzz                    MIT ("Old MIT")
   Little CMS (lcms2)          MIT
   Brotli                      MIT
-  MuJS                        ISC
   OpenJPEG                    BSD-2-Clause
   zlib                        zlib
   libjpeg                     IJG (Independent JPEG Group)
