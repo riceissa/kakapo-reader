@@ -1524,6 +1524,36 @@ TEST(dragging_off_the_text_pans) {
     CHECK(!r->has_selection);
 }
 
+// A pan belongs to the pane it started in: switching tabs with the button
+// held ends it, so the mouse doesn't move (or hit-test) another tab's
+// page, or the blank page of a new one.
+TEST(switching_tabs_mid_pan_ends_the_pan) {
+    launch(doc("sample.pdf"), doc("labels.pdf"));
+    alt(SDL_SCANCODE_1);
+    SDL_FPoint a = screen_point(0, (fz_point){ 30, 150 }); // left of the text
+    button_event(true, SDL_BUTTON_LEFT, a.x, a.y, 1);
+    step();
+    alt(SDL_SCANCODE_2);
+    Reader *other = reader();
+    REQUIRE(other == tabs[1].focus->reader);
+    float y0 = other->scroll_y;
+    mouse_move(a.x, a.y - 80);
+    button_event(false, SDL_BUTTON_LEFT, a.x, a.y - 80, 1);
+    step();
+    CHECK_NEAR(other->scroll_y, y0, 0.01);
+
+    // Into a new tab: its reader has no document to hit-test.
+    alt(SDL_SCANCODE_1);
+    button_event(true, SDL_BUTTON_LEFT, a.x, a.y, 1);
+    step();
+    ctrl(SDL_SCANCODE_T);
+    CHECK(reader()->doc == nullptr);
+    mouse_move(a.x, a.y - 80);
+    button_event(false, SDL_BUTTON_LEFT, a.x, a.y - 80, 1);
+    step();
+    CHECK_INT(tab_count, 3);
+}
+
 TEST(double_click_selects_japanese_words_by_kind_of_character) {
     launch(doc("book.epub"));
     show(2, 0);
@@ -3038,6 +3068,7 @@ static const Test TESTS[] = {
     T_(double_click_selects_a_word_and_triple_click_a_line),
     T_(selection_goes_across_pages),
     T_(dragging_off_the_text_pans),
+    T_(switching_tabs_mid_pan_ends_the_pan),
     T_(double_click_selects_japanese_words_by_kind_of_character),
     T_(clicking_a_link_jumps_and_back_forward_return),
     T_(the_cursor_says_what_a_click_does),

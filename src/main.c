@@ -2951,6 +2951,7 @@ int main(int argc, char **argv) {
                 sb_dragging = false;
                 hb_dragging = false;
                 side_dragging = false;
+                panning = false;
                 divider_dragging = nullptr;
                 toolbar_end_edit(&toolbar);
                 pressed_link = nullptr;
