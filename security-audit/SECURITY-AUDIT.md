@@ -24,18 +24,20 @@ Not done:
 
 ## Summary
 
-| # | Severity | Finding | Status |
-|---|----------|---------|--------|
-| F1 | High (exposure) | Any file, whatever its extension, reaches every MuPDF parser | Confirmed |
-| F2 | Medium | Use-after-free when a document is closed after its links were loaded | Confirmed |
-| F3 | Medium (containment) | The Flatpak keeps read-write access to every document ever opened | Confirmed |
-| F4 | Medium (hardening) | The Flatpak's MuPDF is built with everything on, including MuJS | Confirmed |
-| F5 | Low | `fz_try` hygiene: one missing `fz_var`, partial state after a throw, uncaught throws | By code reading |
-| F6 | Low | External links: opened without asking, `mailto:` parameters, inherited file descriptors | Partly confirmed |
-| F7 | Low | Denial of service: no render abort, no memory cap, crash loop through session restore | By code reading |
-| F8 | Low | File names with a newline inject lines into the session and history files | By code reading |
-| F9 | Info | Build flags: native build relies on distro defaults; Flatpak binary lacks the CET marker | Confirmed |
-| F10 | Info (local) | Single-instance socket falls back to a predictable path in `/tmp` | By code reading |
+| # | Severity | Finding | Status | Fixed? |
+|---|----------|---------|--------|--------|
+| F1 | High (exposure) | Any file, whatever its extension, reaches every MuPDF parser | Confirmed | No |
+| F2 | Medium | Use-after-free when a document is closed after its links were loaded | Confirmed | Yes (`0c398ee`) |
+| F3 | Medium (containment) | The Flatpak keeps read-write access to every document ever opened | Confirmed | No |
+| F4 | Medium (hardening) | The Flatpak's MuPDF is built with everything on, including MuJS | Confirmed | No |
+| F5 | Low | `fz_try` hygiene: one missing `fz_var`, partial state after a throw, uncaught throws | By code reading | Partly: a and b fixed (`26754d6`); c open |
+| F6 | Low | External links: opened without asking, `mailto:` parameters, inherited file descriptors | Partly confirmed | No |
+| F7 | Low | Denial of service: no render abort, no memory cap, crash loop through session restore | By code reading | No |
+| F8 | Low | File names with a newline inject lines into the session and history files | By code reading | No |
+| F9 | Info | Build flags: native build relies on distro defaults; Flatpak binary lacks the CET marker | Confirmed | No |
+| F10 | Info (local) | Single-instance socket falls back to a predictable path in `/tmp` | By code reading | No |
+| N1 | Not security | Test harness: `context_menu_at` returns a `Menu` pointing into a dead stack frame (see Notes) | Confirmed | No |
+| N2 | Not security | Crash releasing a pan after switching tabs, e.g. Ctrl+T (see Notes) | Confirmed | Yes (`740451d`) |
 
 ---
 
