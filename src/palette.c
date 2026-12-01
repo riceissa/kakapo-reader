@@ -56,6 +56,8 @@ enum command : int {
     CMD_DOC_THEME_TOGGLE, // I
     CMD_DOC_THEME_AUTO, CMD_DOC_THEME_LIGHT, CMD_DOC_THEME_DARK, // in theme_mode order
     CMD_UI_THEME_AUTO,  CMD_UI_THEME_LIGHT,  CMD_UI_THEME_DARK,  // same
+    CMD_SKIN_DEFAULT, CMD_SKIN_FAIRYTALE, // in enum skin order
+    CMD_HONK, // hidden: see palette_refresh
     CMD_QUIT,
     // Palette entries that carry an argument.
     CMD_GOTO_PAGE_N,   // PaletteItem.page
@@ -142,6 +144,11 @@ static const CommandInfo COMMANDS[CMD_COUNT] = {
                                 "light mode, day mode, appearance, colors" },
     [CMD_UI_THEME_DARK]     = { "Interface theme: Dark","",
                                 "dark mode, night mode, appearance, colors" },
+    [CMD_SKIN_DEFAULT]      = { "Skin: Default",        "",
+                                "appearance, look, style, theme, plain, normal, standard, gray, grey" },
+    [CMD_SKIN_FAIRYTALE]    = { "Skin: Fairytale",      "",
+                                "appearance, look, style, theme, pink, cream, cute, girly, pretty, clouds, rainbow, kawaii" },
+    [CMD_HONK]              = { "Honk!",                "", "" },
     [CMD_QUIT]              = { "Quit",                 "Ctrl+Q",
                                 "exit, close window, close app, leave" },
 };
@@ -357,6 +364,14 @@ static void palette_refresh(Palette *p) {
         p->matches[p->match_count++] = (PaletteMatch){ .item = p->item_count, .score = 1000 };
     }
 
+    // A secret, in the Fairytale skin: "honk" or "goose" (that word alone)
+    // calls the goose (fairytale.c). It takes the slot "Go to page N" would.
+    if (theme.skin == SKIN_FAIRYTALE &&
+        (strcmp(pq.q, "honk") == 0 || strcmp(pq.q, "honk!") == 0 || strcmp(pq.q, "goose") == 0)) {
+        p->items[p->item_count] = (PaletteItem){ .cmd = CMD_HONK, .name = COMMANDS[CMD_HONK].name, .keys = "" };
+        p->matches[p->match_count++] = (PaletteMatch){ .item = p->item_count, .score = 1000 };
+    }
+
     for (int i = 0; i < p->item_count; i++) {
         PaletteMatch m = pq.q[0] ? palette_score(&p->items[i], &pq) : (PaletteMatch){ .score = 0 };
         if (m.score < 0) continue;
@@ -441,6 +456,9 @@ static void palette_begin(Palette *p, const Reader *r, bool split, int tabs, boo
     for (int k = 0; k < 3; k++) {
         if ((enum theme_mode)k != theme_ui_mode) list[n++] = (enum command)(CMD_UI_THEME_AUTO + k);
     }
+    for (int k = 0; k < SKIN_COUNT; k++) {
+        if ((enum skin)k != theme_skin) list[n++] = (enum command)(CMD_SKIN_DEFAULT + k);
+    }
     list[n++] = CMD_QUIT;
 
     // Recently used first, then the rest in order.
@@ -512,7 +530,7 @@ static void palette_end(Palette *p) {
 static void palette_pick(Palette *p, int i) {
     p->result = p->items[p->matches[i].item];
     enum command c = p->result.cmd;
-    if (c == CMD_GOTO_PAGE_N || c == CMD_OPEN_RECENT_FILE) return;
+    if (c == CMD_GOTO_PAGE_N || c == CMD_OPEN_RECENT_FILE || c == CMD_HONK) return; // (keep the secret)
     // Remember it as used most recently (each command is in the list once).
     int at = 0;
     while (at < palette_used_count && palette_used[at] != c) at++;
@@ -694,6 +712,7 @@ static void palette_render(Palette *p, SDL_Renderer *renderer, PaletteLayout l, 
         }
 
         dev = fz_new_draw_device(ctx, fz_identity, pix);
+        if (theme.skin == SKIN_FAIRYTALE) fairytale_palette_goose(dev, fz_make_rect(0, l.list_y, (float)w, (float)h), pr);
         ui_draw_text(dev, p->query, p->query_len, text_x0 - shift, pad + text_dy, size, theme.text);
         if (p->query_len == 0) {
             ui_draw_text(dev, "Type a command, a page number or a file name", -1, text_x0 + pad * 0.3f,

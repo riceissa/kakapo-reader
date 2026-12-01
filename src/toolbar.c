@@ -396,7 +396,26 @@ static void toolbar_render(Toolbar *t, SDL_Renderer *renderer, int w, int h, flo
     fz_try(ctx) {
         pix = fz_new_pixmap(ctx, fz_device_rgb(ctx), w, h, nullptr, 0);
         pixmap_fill_rect(pix, 0, 0, w, h, theme.panel);
-        pixmap_fill_rect(pix, 0, h - line, w, line, theme.border);
+        if (theme.skin == SKIN_FAIRYTALE) {
+            int band = SDL_max(2, (int)SDL_roundf(3.0f * pr));
+            pixmap_fill_rainbow(pix, 0, h - band, w, band, theme.dark, theme.panel);
+        } else {
+            pixmap_fill_rect(pix, 0, h - line, w, line, theme.border);
+        }
+        if (theme.skin == SKIN_FAIRYTALE) {
+            // In the empty stretch between the zoom and search boxes, if it fits.
+            float gap_x0 = l.zoom_in.x + l.zoom_in.w + 12.0f * pr;
+            float gap_x1 = l.search_box.x - 12.0f * pr - (status[0] ? ui_text_width(status, -1, size) + 12.0f * pr : 0.0f);
+            float dw = 220.0f * pr, dh = 34.0f * pr;
+            if (gap_x1 - gap_x0 >= dw) {
+                float x = SDL_roundf((gap_x0 + gap_x1 - dw) / 2.0f), y = SDL_roundf(((float)h - dh) / 2.0f);
+                fz_device *deco = fz_new_draw_device(ctx, fz_identity, pix);
+                ui_draw_svg(deco, theme.dark ? FAIRYTALE_TOOLBAR_DARK : FAIRYTALE_TOOLBAR_LIGHT,
+                            fz_make_rect(x, y, x + dw, y + dh), 1.0f);
+                fz_close_device(ctx, deco);
+                fz_drop_device(ctx, deco);
+            }
+        }
         draw_sidebar_icon(pix, l.sidebar_button, sidebar_open, pr, line);
 
         if (has_doc) {

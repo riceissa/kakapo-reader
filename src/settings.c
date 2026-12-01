@@ -7,11 +7,17 @@
 //
 //   interface_theme <auto|light|dark>   see theme.c
 //   document_theme <auto|light|dark>
+//   skin <default|fairytale>             see theme.c
 
 static const char *const THEME_MODE_NAMES[] = {
     [THEME_MODE_AUTO]  = "auto",
     [THEME_MODE_LIGHT] = "light",
     [THEME_MODE_DARK]  = "dark",
+};
+
+static const char *const SKIN_NAMES[] = {
+    [SKIN_DEFAULT]   = "default",
+    [SKIN_FAIRYTALE] = "fairytale",
 };
 
 static bool settings_path(char *out, size_t size, bool create) {
@@ -40,6 +46,11 @@ static void settings_load(void) {
             theme_ui_mode = settings_parse_theme(line + 16, theme_ui_mode);
         } else if (strncmp(line, "document_theme ", 15) == 0) {
             theme_doc_mode = settings_parse_theme(line + 15, theme_doc_mode);
+        } else if (strncmp(line, "skin ", 5) == 0) {
+            int k = 0;
+            while (k < SKIN_COUNT && strcmp(line + 5, SKIN_NAMES[k]) != 0) k++;
+            if (k < SKIN_COUNT) theme_skin = (enum skin)k;
+            else fprintf(stderr, "warning: unknown skin in settings file: %s\n", line + 5);
         }
     }
     fclose(f);
@@ -61,6 +72,7 @@ static void settings_save(void) {
     fprintf(f, "# kakapo-reader settings\n");
     fprintf(f, "interface_theme %s\n", THEME_MODE_NAMES[theme_ui_mode]);
     fprintf(f, "document_theme %s\n", THEME_MODE_NAMES[theme_doc_mode]);
+    fprintf(f, "skin %s\n", SKIN_NAMES[theme_skin]);
     bool ok = fclose(f) == 0;
     if (!ok || rename(tmp, path) != 0) {
         fprintf(stderr, "warning: could not save settings to '%s': %s\n", path, strerror(errno));

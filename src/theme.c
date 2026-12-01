@@ -49,6 +49,10 @@
 // built-in cursor. So in a Flatpak we read them from the portal and set
 // those before SDL_Init, which starts libdecor (theme_cursor_for_title_bar).
 //
+// Skins change how the interface looks in light and in dark: Default, or
+// Fairytale (fairytale.c). Never the pages: those look the same in every
+// skin.
+//
 // In the dark document theme pages are recolored after rendering: white paper
 // becomes a soft near-black and black ink a soft off-white (not a plain
 // inversion, which is harshly contrasted), keeping the hue of colored
@@ -58,8 +62,19 @@
 #include <pthread.h>
 #include <stdatomic.h>
 
+// Skins: how the interface looks, light and dark. The theme modes pick
+// light or dark; the skin picks which light and which dark. Skins only
+// change the interface, never the pages (doc_theme is always the default
+// skin's). Saved by settings.c.
+enum skin : int {
+    SKIN_DEFAULT,
+    SKIN_FAIRYTALE, // pink and cream, clouds and rainbows; a night sky when dark
+    SKIN_COUNT,
+};
+
 typedef struct {
     bool     dark;
+    enum skin skin;
     uint32_t window_bg;    // behind and between pages
     uint32_t panel;        // toolbar, sidebar, active tab, dialogs
     uint32_t panel_dark;   // tab bar behind the tabs
@@ -119,6 +134,50 @@ static const Theme THEME_DARK = {
     .ink          = 0xD2D0CC, // off-white, slightly warm
 };
 
+static const Theme THEME_FAIRYTALE_LIGHT = {
+    .dark         = false,
+    .skin         = SKIN_FAIRYTALE,
+    .window_bg    = 0xF4E4EA, // pale rose
+    .panel        = 0xFFF8EF, // cream
+    .panel_dark   = 0xFCE4EE, // pink
+    .field        = 0xFFFFFF,
+    .border       = 0xEDC6D6,
+    .text         = 0x4A2C3A, // plum, readable on cream
+    .dim          = 0x9A7488,
+    .invalid      = 0xD03060,
+    .accent       = 0xE0559A,
+    .selected     = 0xFFD6E8,
+    .scroll_track = 0xFBEDF2,
+    .scroll_thumb = 0xF0B8CF,
+    .scroll_hover = 0xE893B8,
+    .scroll_drag  = 0xDA6FA0,
+    .text_selection       = 0x286EFF,
+    .text_selection_alpha = 80,
+};
+
+static const Theme THEME_FAIRYTALE_DARK = {
+    .dark         = true,
+    .skin         = SKIN_FAIRYTALE,
+    .window_bg    = 0x1A1426, // night
+    .panel        = 0x2A2040,
+    .panel_dark   = 0x1E1731,
+    .field        = 0x1A1426,
+    .border       = 0x4A3A66,
+    .text         = 0xF3E8F1,
+    .dim          = 0xA897B8,
+    .invalid      = 0xFF7A9A,
+    .accent       = 0xFF9CCB,
+    .selected     = 0x55356A,
+    .scroll_track = 0x1E1731,
+    .scroll_thumb = 0x5A4878,
+    .scroll_hover = 0x7D68A0,
+    .scroll_drag  = 0xA690C8,
+    .text_selection       = 0x4B64A5,
+    .text_selection_alpha = 255,
+    .paper        = 0x1E1E1E,
+    .ink          = 0xD2D0CC,
+};
+
 enum theme_mode : int {
     THEME_MODE_AUTO, // the desktop's preference
     THEME_MODE_LIGHT,
@@ -127,6 +186,7 @@ enum theme_mode : int {
 
 static enum theme_mode theme_ui_mode  = THEME_MODE_AUTO;
 static enum theme_mode theme_doc_mode = THEME_MODE_AUTO;
+static enum skin       theme_skin     = SKIN_DEFAULT;
 
 static Theme theme     = THEME_LIGHT; // the interface
 static Theme doc_theme = THEME_LIGHT; // the pages
@@ -154,8 +214,9 @@ static ThemeChange theme_update(void) {
     bool system = theme_system_dark();
     bool ui  = theme_ui_mode  == THEME_MODE_AUTO ? system : theme_ui_mode  == THEME_MODE_DARK;
     bool doc = theme_doc_mode == THEME_MODE_AUTO ? system : theme_doc_mode == THEME_MODE_DARK;
-    ThemeChange c = { .ui = ui != theme.dark, .doc = doc != doc_theme.dark };
-    theme     = ui  ? THEME_DARK : THEME_LIGHT;
+    ThemeChange c = { .ui = ui != theme.dark || theme_skin != theme.skin, .doc = doc != doc_theme.dark };
+    if (theme_skin == SKIN_FAIRYTALE) theme = ui ? THEME_FAIRYTALE_DARK : THEME_FAIRYTALE_LIGHT;
+    else                              theme = ui ? THEME_DARK : THEME_LIGHT;
     doc_theme = doc ? THEME_DARK : THEME_LIGHT;
     return c;
 }

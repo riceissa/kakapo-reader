@@ -74,6 +74,14 @@ static void tab_bar_render(TabBar *bar, SDL_Renderer *renderer, int w, int h, fl
         }
 
         dev = fz_new_draw_device(ctx, fz_identity, pix);
+        if (theme.skin == SKIN_FAIRYTALE) {
+            // Right of the tabs, if there's room.
+            float dw = 200.0f * pr;
+            if ((float)w - (float)count * tab_w >= dw) {
+                ui_draw_svg(dev, theme.dark ? FAIRYTALE_TAB_BAR_DARK : FAIRYTALE_TAB_BAR_LIGHT,
+                            fz_make_rect((float)w - dw, 0.0f, (float)w, (float)(h - line)), 1.0f);
+            }
+        }
         for (int i = 0; i < count; i++) {
             SDL_FRect c = tab_close_rect(w, pr, count, i);
             char label[PATH_MAX];

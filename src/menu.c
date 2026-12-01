@@ -7,8 +7,8 @@
 // can't be picked now. main.c fills in the rows when it opens a menu,
 // and runs a pick.
 //
-// The toolbar menu has document properties and the theme entries, two
-// radio groups under headings (see theme.c).
+// The toolbar menu has document properties, the theme entries and the
+// skin entries, three radio groups under headings (see theme.c).
 //
 // The right-click menu depends on what's under the mouse. On selected
 // text: copy it (joined into paragraphs or line for line, as Ctrl+C /
@@ -31,6 +31,7 @@ enum menu_item : int {
     MENU_PROPERTIES,
     MENU_UI_AUTO, MENU_UI_LIGHT, MENU_UI_DARK,    // in theme_mode order
     MENU_DOC_AUTO, MENU_DOC_LIGHT, MENU_DOC_DARK, // same
+    MENU_SKIN_DEFAULT, MENU_SKIN_FAIRYTALE,       // in enum skin order
     // Right-click menu.
     MENU_COPY_CLEAN, MENU_COPY_RAW, MENU_SEARCH_SELECTION,
     MENU_LINK_OPEN, MENU_LINK_SPLIT_V, MENU_LINK_SPLIT_H, MENU_LINK_COPY,
@@ -98,6 +99,10 @@ static void menu_open_toolbar(Menu *m, bool has_doc) {
     menu_add(m, MENU_ROW_RADIO,   MENU_DOC_AUTO,   "Auto",                "",       false);
     menu_add(m, MENU_ROW_RADIO,   MENU_DOC_LIGHT,  "Light",               "",       false);
     menu_add(m, MENU_ROW_RADIO,   MENU_DOC_DARK,   "Dark",                "",       false);
+    menu_add_separator(m);
+    menu_add(m, MENU_ROW_HEADING, MENU_NONE,       "Skin",                "",       false);
+    menu_add(m, MENU_ROW_RADIO,   MENU_SKIN_DEFAULT,   "Default",         "",       false);
+    menu_add(m, MENU_ROW_RADIO,   MENU_SKIN_FAIRYTALE, "Fairytale",       "",       false);
     m->for_toolbar = true;
     m->open = true;
     m->version++;
@@ -176,6 +181,7 @@ static bool menu_item_enabled(const Menu *m, enum menu_item item) {
 static bool menu_item_checked(enum menu_item item) {
     if (item >= MENU_UI_AUTO && item <= MENU_UI_DARK)   return theme_ui_mode  == (enum theme_mode)(item - MENU_UI_AUTO);
     if (item >= MENU_DOC_AUTO && item <= MENU_DOC_DARK) return theme_doc_mode == (enum theme_mode)(item - MENU_DOC_AUTO);
+    if (item >= MENU_SKIN_DEFAULT && item <= MENU_SKIN_FAIRYTALE) return theme_skin == (enum skin)(item - MENU_SKIN_DEFAULT);
     return false;
 }
 

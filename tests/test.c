@@ -2646,6 +2646,102 @@ TEST(palette_works_with_the_mouse) {
     CHECK(palette.list_scroll > 0);
 }
 
+// --- Skins -----------------------------------------------------------------------------
+
+#define CHECK_COLOR_NEAR_PAPER(rgb) \
+    do { uint32_t w_ = (rgb); \
+         if (!color_near(paper_color(), w_, 3)) fail(__FILE__, __LINE__, "paper is #%06X, expected #%06X", paper_color(), w_); \
+    } while (0)
+
+#define CHECK_UI_COLORS(t) \
+    do { const Theme *t_ = (t); \
+         if (!color_near(window_bg_color(), t_->window_bg, 2)) fail(__FILE__, __LINE__, "window background is #%06X, expected #%06X", window_bg_color(), t_->window_bg); \
+         if (!color_near(toolbar_color(), t_->panel, 2)) fail(__FILE__, __LINE__, "toolbar is #%06X, expected #%06X", toolbar_color(), t_->panel); \
+    } while (0)
+
+TEST(toolbar_menu_sets_the_skin_which_leaves_the_pages_alone) {
+    launch(doc("sample.pdf"));
+    toolbar_menu(MENU_SKIN_FAIRYTALE);
+    CHECK_INT(theme.skin, SKIN_FAIRYTALE);
+    CHECK_UI_COLORS(&THEME_FAIRYTALE_LIGHT);
+    CHECK_COLOR_NEAR_PAPER(0xFFFFFF);
+    CHECK_CONTAINS(read_file(settings_file()), "skin fairytale\n");
+    // Its dark look; dark pages are recolored as in the default skin.
+    toolbar_menu(MENU_UI_DARK);
+    CHECK_UI_COLORS(&THEME_FAIRYTALE_DARK);
+    toolbar_menu(MENU_DOC_DARK);
+    CHECK_COLOR_NEAR_PAPER(THEME_DARK.paper);
+    toolbar_menu(MENU_SKIN_DEFAULT);
+    CHECK_INT(theme.skin, SKIN_DEFAULT);
+    CHECK_UI_COLORS(&THEME_DARK);
+    CHECK_COLOR_NEAR_PAPER(THEME_DARK.paper);
+    CHECK_CONTAINS(read_file(settings_file()), "skin default\n");
+}
+
+TEST(palette_sets_the_skin_and_the_settings_file_keeps_it) {
+    write_file(settings_file(), "skin fairytale\n");
+    launch(doc("sample.pdf"));
+    CHECK_INT(theme.skin, SKIN_FAIRYTALE);
+    CHECK_UI_COLORS(&THEME_FAIRYTALE_LIGHT);
+    // Only the other skin is offered.
+    ctrl(SDL_SCANCODE_K);
+    type("skin");
+    CHECK(palette_find("Skin: Default") >= 0);
+    CHECK_INT(palette_find("Skin: Fairytale"), -1);
+    key(SDL_SCANCODE_ESCAPE, 0);
+    palette_run("skin default");
+    CHECK_INT(theme.skin, SKIN_DEFAULT);
+    CHECK_UI_COLORS(&THEME_LIGHT);
+    palette_run("pink");
+    CHECK_INT(theme.skin, SKIN_FAIRYTALE);
+    CHECK_CONTAINS(read_file(settings_file()), "skin fairytale\n");
+}
+
+// Whether the goose's pink bow shows anywhere along the bottom of the window.
+static bool goose_bow_showing(void) {
+    int w, h;
+    output_size(&w, &h);
+    for (int y = h - 130; y < h; y += 2) {
+        for (int x = 0; x < w; x += 2) {
+            if (color_near(pixel((float)x, (float)y), 0xFF8CC2, 4)) return true;
+        }
+    }
+    return false;
+}
+
+TEST(honk_calls_the_goose_only_in_the_fairytale_skin) {
+    launch(doc("sample.pdf"));
+    ctrl(SDL_SCANCODE_K);
+    type("honk");
+    CHECK_INT(palette_find("Honk!"), -1); // a secret of the Fairytale skin
+    key(SDL_SCANCODE_ESCAPE, 0);
+
+    toolbar_menu(MENU_SKIN_FAIRYTALE);
+    ctrl(SDL_SCANCODE_K);
+    type("hon");
+    CHECK_INT(palette_find("Honk!"), -1); // the whole word
+    type("k");
+    CHECK_STR(palette_first(), "Honk!");
+    key(SDL_SCANCODE_ESCAPE, 0);
+    CHECK(!goose_bow_showing());
+    palette_run("Goose");
+    CHECK(goose_flight.active);
+    // She waddles in; keys and clicks don't stop her.
+    wait_ms(2400);
+    CHECK(goose_bow_showing());
+    key(SDL_SCANCODE_ESCAPE, 0);
+    key(SDL_SCANCODE_J, 0);
+    click(500, 400);
+    CHECK(goose_flight.active);
+    // ...and she's off.
+    for (int i = 0; i < 160 && goose_flight.active; i++) wait_ms(100);
+    CHECK(!goose_flight.active);
+    CHECK(!goose_bow_showing());
+    // She isn't listed among the recently used commands.
+    ctrl(SDL_SCANCODE_K);
+    CHECK_INT(palette_find("Honk!"), -1);
+}
+
 // --- Little things ------------------------------------------------------------------------
 
 TEST(toolbar_buttons_have_tooltips) {
@@ -2728,6 +2824,9 @@ static const Test TESTS[] = {
     T_(right_click_menu_back_forward_mark_and_panes),
     T_(i_switches_the_document_theme),
     T_(toolbar_menu_sets_both_themes),
+    T_(toolbar_menu_sets_the_skin_which_leaves_the_pages_alone),
+    T_(palette_sets_the_skin_and_the_settings_file_keeps_it),
+    T_(honk_calls_the_goose_only_in_the_fairytale_skin),
     T_(auto_themes_follow_the_desktop_live),
     T_(themes_are_read_from_the_settings_file),
     T_(document_properties_show_metadata_and_fonts),

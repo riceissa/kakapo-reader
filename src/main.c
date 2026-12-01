@@ -56,7 +56,8 @@
 //                             N / Shift+N, and the arrow buttons right of the search box)
 //   F12, toolbar button       toggle the table of contents sidebar (per pane)
 //   I                         switch the document theme between light and dark (the
-//                             toolbar menu also has Auto, and the interface theme; see theme.c)
+//                             toolbar menu also has Auto, the interface theme and the skin;
+//                             see theme.c)
 //   Drag the sidebar's edge   resize it (one width for all panes)
 //   Ctrl+D, toolbar menu      document properties: file, metadata, fonts (see properties.c)
 //   Ctrl+K                    command palette: search everything there is to do now, with
@@ -1082,6 +1083,7 @@ static void book_offset_changed(const Reader *r); // after the tabs
 [[nodiscard]] static bool reader_switch_document(Reader *r, const char *path, char *err, size_t err_size);
 
 #include "ui.c"
+#include "fairytale.c"
 #include "open_dialog.c"
 #include "tab_bar.c"
 #include "scrollbar.c"
@@ -2044,6 +2046,7 @@ int main(int argc, char **argv) {
         if (props.active) props_draw(&props, renderer, out_w, out_h, pixel_ratio);
         if (open_dialog.active) open_dialog_draw(&open_dialog, renderer, out_w, out_h, pixel_ratio);
         if (palette.open) palette_draw(&palette, renderer, palette_layout(&palette, out_w, bar_h, pixel_ratio), pixel_ratio);
+        goose_flight_draw(renderer, out_w, out_h, pixel_ratio); // over everything
         SDL_RenderPresent(renderer);
 
         // Block until something happens; a document viewer has no reason to
@@ -2058,6 +2061,7 @@ int main(int argc, char **argv) {
             Sint64 left = (Sint64)(notice_until - now) + 1;
             wake_ms = wake_ms < 0 ? left : SDL_min(wake_ms, left);
         }
+        if (goose_flight.active) wake_ms = wake_ms < 0 ? GOOSE_FRAME_MS : SDL_min(wake_ms, GOOSE_FRAME_MS);
         bool have_event = scanning ? SDL_PollEvent(&e)
                         : wake_ms >= 0 ? SDL_WaitEventTimeout(&e, (Sint32)wake_ms)
                         : wait_event(&e);
@@ -2274,6 +2278,9 @@ int main(int argc, char **argv) {
                             break;
                         case MENU_DOC_AUTO: case MENU_DOC_LIGHT: case MENU_DOC_DARK:
                             cmd = (enum command)(CMD_DOC_THEME_AUTO + (item - MENU_DOC_AUTO));
+                            break;
+                        case MENU_SKIN_DEFAULT: case MENU_SKIN_FAIRYTALE:
+                            cmd = (enum command)(CMD_SKIN_DEFAULT + (item - MENU_SKIN_DEFAULT));
                             break;
                         case MENU_COPY_CLEAN: cmd = CMD_COPY; break;
                         case MENU_COPY_RAW:   cmd = CMD_COPY_RAW; break;
@@ -2736,6 +2743,12 @@ int main(int argc, char **argv) {
                 settings_save();
                 theme_check = true;
                 break;
+            case CMD_SKIN_DEFAULT: case CMD_SKIN_FAIRYTALE:
+                theme_skin = (enum skin)(cmd - CMD_SKIN_DEFAULT);
+                settings_save();
+                theme_check = true;
+                break;
+            case CMD_HONK: goose_flight_start(); break;
             case CMD_COUNT: break;
             }
 
