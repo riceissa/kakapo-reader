@@ -44,7 +44,7 @@ enum command : int {
     CMD_PALETTE,
     CMD_OPEN, CMD_QUICK_OPEN, CMD_NEW_TAB,
     CMD_CLOSE_PANE, // Ctrl+W: the pane, or with its tab's last pane the tab, or with the last tab, quit
-    CMD_CLOSE_OTHER_PANES, CMD_CLOSE_TAB,
+    CMD_CLOSE_OTHER_PANES, CMD_CLOSE_TAB, CMD_REOPEN_CLOSED,
     CMD_SPLIT_RIGHT, CMD_SPLIT_DOWN,
     CMD_NEXT_TAB, CMD_PREV_TAB, CMD_LAST_USED_TAB,
     CMD_ZOOM_IN, CMD_ZOOM_OUT, CMD_ZOOM_RESET,
@@ -86,6 +86,8 @@ static const CommandInfo COMMANDS[CMD_COUNT] = {
                                 "only this pane, unsplit, single pane, maximize pane, keep this pane" },
     [CMD_CLOSE_TAB]         = { "Close tab",            "",
                                 "close document, close file, remove tab" },
+    [CMD_REOPEN_CLOSED]     = { "Reopen closed tab",    "Ctrl+Shift+T",
+                                "undo close, restore tab, restore pane, closed split, bring back, recently closed" },
     [CMD_SPLIT_RIGHT]       = { "Split right",          "Ctrl+Enter",
                                 "split vertically, side by side, new pane, two panes, compare, duplicate view" },
     [CMD_SPLIT_DOWN]        = { "Split down",           "Ctrl+Shift+Enter",
@@ -444,6 +446,7 @@ static void palette_begin(Palette *p, const Reader *r, bool split, int tabs, boo
     }
     list[n++] = CMD_NEW_TAB;
     list[n++] = CMD_CLOSE_TAB;
+    if (closed_count > 0) list[n++] = CMD_REOPEN_CLOSED;
     if (tabs > 1) {
         list[n++] = CMD_NEXT_TAB;
         list[n++] = CMD_PREV_TAB;

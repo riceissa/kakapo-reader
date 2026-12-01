@@ -2095,6 +2095,65 @@ TEST(ctrl_t_opens_a_new_tab_with_the_open_dialog) {
     CHECK_STR(tab_name(1), "labels.pdf");
 }
 
+static void ctrl_shift(SDL_Scancode sc) { key(sc, SDL_KMOD_LCTRL | SDL_KMOD_LSHIFT); }
+
+TEST(ctrl_shift_t_reopens_closed_tabs_where_they_were) {
+    launch(doc("sample.pdf"), doc("labels.pdf"), doc("wide.pdf"), doc("book.epub"));
+    // Tab 1: scrolled, split, the divider moved, the left pane focused.
+    alt(SDL_SCANCODE_2);
+    show(3, 0);
+    ctrl(SDL_SCANCODE_RETURN);
+    Pane *root = tab()->root, *left = root->child[0], *right = root->child[1];
+    key(SDL_SCANCODE_PAGEDOWN, 0);
+    root->ratio = 0.3f;
+    PaneGeometry lg = geometry_of(left);
+    click((float)lg.view.x + 10, (float)lg.view.y + 200);
+    CHECK(tab()->focus == left);
+    float left_y = left->reader->scroll_y, right_y = right->reader->scroll_y;
+
+    // Close it (middle click), then the last tab (Ctrl+W).
+    middle_click(tab_point(1).x, tab_point(1).y);
+    CHECK_INT(tab_count, 3);
+    alt(SDL_SCANCODE_9);
+    ctrl(SDL_SCANCODE_W);
+    CHECK_INT(tab_count, 2);
+    // A new tab cancelled with Esc is nothing to reopen.
+    ctrl(SDL_SCANCODE_T);
+    key(SDL_SCANCODE_ESCAPE, 0);
+    CHECK_INT(tab_count, 2);
+    alt(SDL_SCANCODE_1);
+
+    // The last closed comes back first, at the end where it was.
+    ctrl_shift(SDL_SCANCODE_T);
+    CHECK_INT(tab_count, 3);
+    CHECK_INT(active_tab, 2);
+    CHECK_STR(tab_name(2), "book.epub");
+    // Then the split one, second again, as it was.
+    ctrl_shift(SDL_SCANCODE_T);
+    CHECK_INT(tab_count, 4);
+    CHECK_INT(active_tab, 1);
+    CHECK_STR(tab_name(0), "sample.pdf");
+    CHECK_STR(tab_name(1), "labels.pdf");
+    CHECK_STR(tab_name(2), "wide.pdf");
+    CHECK_STR(tab_name(3), "book.epub");
+    CHECK(tab()->root == root);
+    CHECK_INT(pane_count(root), 2);
+    CHECK_INT(root->split, SPLIT_V);
+    CHECK_NEAR(root->ratio, 0.3f, 0.001);
+    CHECK(tab()->focus == left);
+    CHECK_NEAR(left->reader->scroll_y, left_y, 0.01);
+    CHECK_NEAR(right->reader->scroll_y, right_y, 0.01);
+    CHECK_NEAR(left->rect.w, 0.3f * (float)(root->rect.w - pane_divider_width(1.0f)), 2);
+    CHECK_INT(reader_current_page(reader()), 3); // and it draws
+    // Nothing more to reopen.
+    ctrl_shift(SDL_SCANCODE_T);
+    CHECK_INT(tab_count, 4);
+    // Ctrl+T without Shift still opens a new tab.
+    ctrl(SDL_SCANCODE_T);
+    CHECK_INT(tab_count, 5);
+    CHECK(reader()->doc == nullptr);
+}
+
 // --- Split panes ------------------------------------------------------------------------
 
 TEST(ctrl_enter_splits_and_each_pane_scrolls_on_its_own) {
@@ -2503,6 +2562,79 @@ TEST(palette_runs_commands_and_shows_their_keys) {
     CHECK(T.quit);
 }
 
+TEST(ctrl_shift_t_reopens_closed_panes_in_their_split) {
+    launch(doc("sample.pdf"), doc("labels.pdf"));
+    alt(SDL_SCANCODE_1);
+    // [A | [B / C]], C focused.
+    ctrl(SDL_SCANCODE_RETURN);
+    ctrl_shift(SDL_SCANCODE_RETURN);
+    Pane *root = tab()->root;
+    Pane *a = root->child[0], *bc = root->child[1];
+    Pane *b = bc->child[0], *c = bc->child[1];
+    CHECK(tab()->focus == c);
+    key(SDL_SCANCODE_END, 0);
+    float c_y = c->reader->scroll_y;
+    // Close C, then A.
+    ctrl(SDL_SCANCODE_W);
+    CHECK_INT(pane_count(tab()->root), 2);
+    CHECK(tab()->focus == b);
+    PaneGeometry ag = geometry_of(a);
+    click((float)ag.view.x + 10, (float)ag.view.y + 200);
+    ctrl(SDL_SCANCODE_W);
+    CHECK(tab()->root == b);
+    // From the other tab: reopening goes back to this one.
+    alt(SDL_SCANCODE_2);
+    ctrl_shift(SDL_SCANCODE_T);
+    CHECK_INT(active_tab, 0);
+    CHECK(tab()->root == root);
+    CHECK(root->child[0] == a && root->child[1] == b);
+    CHECK(tab()->focus == a);
+    ctrl_shift(SDL_SCANCODE_T);
+    CHECK(root->child[1] == bc);
+    CHECK(bc->child[0] == b && bc->child[1] == c);
+    CHECK_INT(bc->split, SPLIT_H);
+    CHECK(tab()->focus == c);
+    CHECK_NEAR(c->reader->scroll_y, c_y, 0.01);
+    CHECK_INT(pane_count(tab()->root), 3);
+
+    // "Close other panes" comes back in one go, around the pane kept.
+    PaneGeometry bg = geometry_of(b);
+    click((float)bg.view.x + 10, (float)bg.view.y + 100);
+    palette_run("close other panes");
+    CHECK(tab()->root == b);
+    ctrl(SDL_SCANCODE_RETURN); // b splits again meanwhile: what's beside it comes back beside that
+    Pane *b2 = tab()->focus;
+    ctrl_shift(SDL_SCANCODE_T);
+    CHECK_INT(pane_count(tab()->root), 4);
+    CHECK(tab()->root == root);
+    CHECK(root->child[0] == a && root->child[1] == bc);
+    CHECK(bc->child[0] == b && bc->child[1] == c);
+    CHECK(b->split == SPLIT_V && b->child[1] == b2);
+    CHECK(tab()->focus == b->child[0]); // the pane kept (its reader moved down with the split)
+    // A tab and its panes in one stack: closing the tab and reopening
+    // brings back all four.
+    ctrl(SDL_SCANCODE_W); // b's leaf
+    palette_run("close tab");
+    CHECK_INT(tab_count, 1);
+    ctrl_shift(SDL_SCANCODE_T);
+    CHECK_INT(tab_count, 2);
+    CHECK_INT(pane_count(tab()->root), 3);
+    ctrl_shift(SDL_SCANCODE_T);
+    CHECK_INT(pane_count(tab()->root), 4);
+}
+
+TEST(ctrl_shift_t_remembers_the_last_twenty_closed) {
+    launch(doc("sample.pdf"));
+    for (int i = 0; i < CLOSED_MAX + 1; i++) {
+        ctrl(SDL_SCANCODE_RETURN);
+        ctrl(SDL_SCANCODE_W);
+    }
+    CHECK_INT(closed_count, CLOSED_MAX);
+    for (int i = 0; i < CLOSED_MAX + 1; i++) ctrl_shift(SDL_SCANCODE_T);
+    CHECK_INT(pane_count(tab()->root), CLOSED_MAX + 1);
+    CHECK_INT(closed_count, 0);
+}
+
 TEST(palette_lists_only_what_can_be_done_now) {
     launch(doc("sample.pdf"));
     ctrl(SDL_SCANCODE_K);
@@ -2516,6 +2648,7 @@ TEST(palette_lists_only_what_can_be_done_now) {
     CHECK_INT(palette_find("Copy"), -1);               // nothing selected
     CHECK_INT(palette_find("Close pane"), -1);         // one pane
     CHECK_INT(palette_find("Next tab"), -1);           // one tab
+    CHECK_INT(palette_find("Reopen closed tab"), -1);  // nothing closed
     CHECK_INT(palette_find("Document theme: Auto"), -1); // what it is now
     CHECK(palette_find("Document theme: Dark") >= 0);
     CHECK_STR(palette_item(palette_find("Document theme: Dark"))->keys, "I");
@@ -2542,6 +2675,10 @@ TEST(palette_lists_only_what_can_be_done_now) {
     key(SDL_SCANCODE_ESCAPE, 0);
     palette_run("zoom res"); // in the new pane
     CHECK_INT(zoom_percent(reader()->zoom), 100);
+    ctrl(SDL_SCANCODE_W);
+    ctrl(SDL_SCANCODE_K);
+    CHECK_STR(palette_item(palette_find("Reopen closed tab"))->keys, "Ctrl+Shift+T");
+    key(SDL_SCANCODE_ESCAPE, 0);
 
     // With nothing open: only what makes sense without a document.
     static Palette p;
@@ -2891,9 +3028,12 @@ static const Test TESTS[] = {
     T_(tab_bar_clicks_close_and_drags),
     T_(ctrl_w_closes_tabs_and_the_last_one_quits),
     T_(ctrl_t_opens_a_new_tab_with_the_open_dialog),
+    T_(ctrl_shift_t_reopens_closed_tabs_where_they_were),
     T_(ctrl_enter_splits_and_each_pane_scrolls_on_its_own),
     T_(dragging_a_divider_resizes_panes),
     T_(panes_too_small_to_share_dont_split),
+    T_(ctrl_shift_t_reopens_closed_panes_in_their_split),
+    T_(ctrl_shift_t_remembers_the_last_twenty_closed),
     T_(open_dialog_lists_folders_then_documents),
     T_(open_dialog_filters_and_goes_into_folders),
     T_(open_dialog_keeps_the_document_when_a_file_wont_open),

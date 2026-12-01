@@ -96,11 +96,6 @@ typedef struct {
     float sidebar_w; // logical pixels
 } SessionWindow;
 
-static bool pane_has_doc(const Pane *p) {
-    if (p->split == SPLIT_NONE) return p->reader->doc != nullptr;
-    return pane_has_doc(p->child[0]) || pane_has_doc(p->child[1]);
-}
-
 // Write the pane tree under p (`tab` for the root). Blank panes are left
 // out: a split with only one side left is written as that side.
 static void session_write_pane(FILE *f, Pane *p, bool tab, int focus) {

@@ -35,6 +35,8 @@
 //                             Flatpak, the system file picker: see file_picker.c)
 //   Ctrl+P                    quick open: a recently read file in this tab (see history.c)
 //   Ctrl+T                    new tab (opens the open dialog; Esc closes the tab again)
+//   Ctrl+Shift+T              reopen the last closed tab or pane, splits and all (again
+//                             for the one before; "Close other panes" comes back at once)
 //   Ctrl+Enter                split the pane: the same document in a new pane to the right
 //   Ctrl+Shift+Enter          split the pane: a new pane below
 //   Click a pane              focus it (keys and the toolbar act on the focused pane)
@@ -1105,6 +1107,7 @@ static void book_offset_changed(const Reader *r); // after the tabs
 
 static void history_remember(const Reader *r); // history.c
 static void history_save(void);
+static void history_restore_book_offset(Reader *r);
 
 // --- Tabs and panes ----------------------------------------------------------
 //
@@ -1295,19 +1298,86 @@ static PaneGeometry pane_geometry(const Pane *p, float sidebar_w, float pr) {
     return g;
 }
 
-// Free a pane and everything under it, remembering each document's
-// position in the file history first.
+// Free a pane and everything under it.
 static void pane_free(Pane *p) {
     if (p->split != SPLIT_NONE) {
         pane_free(p->child[0]);
         pane_free(p->child[1]);
     } else {
-        if (p->reader->doc) history_remember(p->reader); // so reopening it later comes back here
         reader_close(p->reader);
         free(p->reader);
         if (p->sidebar.texture) SDL_DestroyTexture(p->sidebar.texture);
     }
     free(p);
+}
+
+static bool pane_has_doc(const Pane *p) {
+    if (p->split == SPLIT_NONE) return p->reader->doc != nullptr;
+    return pane_has_doc(p->child[0]) || pane_has_doc(p->child[1]);
+}
+
+// Is `node` (a leaf or a split) in the tree under p?
+static bool pane_contains(const Pane *p, const Pane *node) {
+    if (p == node) return true;
+    return p->split != SPLIT_NONE && (pane_contains(p->child[0], node) || pane_contains(p->child[1], node));
+}
+
+// --- Reopening closed tabs and panes (Ctrl+Shift+T) --------------------------
+//
+// Closing a tab or pane doesn't free it: it goes on the `closed` stack as it
+// was, documents open, scroll positions, back/forward history and all, and
+// Ctrl+Shift+T puts the newest back. Each document's position still goes
+// into the file history when it's closed (only the page textures go). The
+// oldest is freed once there are CLOSED_MAX. Not kept across sessions.
+//
+// A closed tab comes back where it was in the tab bar. A closed pane comes
+// back into its tab's tree: the split it was half of is kept with it (not
+// freed), and goes back around `anchor`, the pane (or split) that took that
+// split's place. Undoing in order, anchor is always there again, since
+// anything closed after it comes back first. Should it be gone anyway, the
+// pane comes back as a tab of its own.
+//
+// "Close other panes" closes one split side at a time, going up; those
+// entries have `more` set (except the first), so they come back together.
+
+constexpr int CLOSED_MAX = 20;
+
+typedef struct {
+    Pane *gone;      // what was closed: a tab's whole tree, or one side of a split
+    Reader *focus;   // the pane to focus when it's back, by its reader (a split
+                     // moves the reader down a level: the pane holding it changes)
+    int   tab_index; // a tab: where it was in the tab bar
+    Pane *split;     // a pane: the split it was half of (nullptr for a tab)
+    Pane *anchor;    // a pane: what took the split's place
+    bool  more;      // undo the entry below this one too
+} Closed;
+
+static Closed closed[CLOSED_MAX];
+static int    closed_count;
+
+// Put each document's position into the file history (so opening it again
+// later comes back there) and drop the page textures.
+static void pane_put_away(Pane *p) {
+    if (p->split != SPLIT_NONE) {
+        pane_put_away(p->child[0]);
+        pane_put_away(p->child[1]);
+        return;
+    }
+    if (p->reader->doc) history_remember(p->reader);
+    reader_invalidate_cache(p->reader);
+    p->reader->selecting = false;
+}
+
+static void closed_push(Closed c) {
+    pane_put_away(c.gone);
+    if (closed_count == CLOSED_MAX) {
+        pane_free(closed[0].gone);
+        free(closed[0].split);
+        memmove(&closed[0], &closed[1], (CLOSED_MAX - 1) * sizeof(closed[0]));
+        closed_count--;
+        closed[0].more = false; // what it came with is gone
+    }
+    closed[closed_count++] = c;
 }
 
 // Split t's focused pane: a new pane with the same document at the same
@@ -1361,13 +1431,13 @@ static bool tab_close_pane(Tab *t) {
     if (!parent) return false;
     bool was_first = parent->child[0] == p;
     Pane *sibling = parent->child[was_first ? 1 : 0];
-    pane_free(p);
-    history_save();
 
     sibling->parent = parent->parent;
     if (!parent->parent) t->root = sibling;
     else parent->parent->child[parent->parent->child[0] == parent ? 0 : 1] = sibling;
-    free(parent);
+    // parent keeps p as its child and its place in the tree, for reopening.
+    closed_push((Closed){ .gone = p, .focus = p->reader, .split = parent, .anchor = sibling });
+    history_save();
     // Focus the nearest pane: the one that was next to it.
     t->focus = was_first ? pane_first_leaf(sibling) : pane_last_leaf(sibling);
     return true;
@@ -1379,13 +1449,15 @@ static void tab_close_other_panes(Tab *t) {
     if (!keep->parent) return;
     // Going up: free the other side of each split, then the split itself
     // (keep takes its place).
+    bool first = true;
     while (keep->parent) {
         Pane *parent = keep->parent;
-        pane_free(parent->child[parent->child[0] == keep ? 1 : 0]);
+        Pane *other = parent->child[parent->child[0] == keep ? 1 : 0];
         keep->parent = parent->parent;
         if (!parent->parent) t->root = keep;
         else parent->parent->child[parent->parent->child[0] == parent ? 0 : 1] = keep;
-        free(parent);
+        closed_push((Closed){ .gone = other, .focus = keep->reader, .split = parent, .anchor = keep, .more = !first });
+        first = false;
     }
     history_save();
 }
@@ -1448,7 +1520,12 @@ static int tabs_add_blank(const Reader *like) {
 // last tab.
 static void tabs_close(int i) {
     tabs_end_cycle();
-    pane_free(tabs[i].root);
+    // A blank tab (the Ctrl+T dialog cancelled) has nothing to reopen.
+    if (pane_has_doc(tabs[i].root)) {
+        closed_push((Closed){ .gone = tabs[i].root, .focus = tabs[i].focus->reader, .tab_index = i });
+    } else {
+        pane_free(tabs[i].root);
+    }
     history_save();
     memmove(&tabs[i], &tabs[i + 1], (tab_count - i - 1) * sizeof(tabs[0]));
 
@@ -1496,6 +1573,66 @@ static void tabs_cycle(void) {
     }
     cycle_pos = (cycle_pos + 1) % tab_count;
     tabs_show(mru[cycle_pos]);
+}
+
+// Focus t's pane showing reader r, if it has one.
+static void tab_focus_reader(Tab *t, const Reader *r) {
+    for (Pane *p = pane_first_leaf(t->root); p; p = pane_next_leaf(p)) {
+        if (p->reader == r) t->focus = p;
+    }
+}
+
+// Put tree `root` back as tab `index` (or the last, if there are fewer
+// now), focus the pane showing `focus` and switch to it. Returns false if
+// there's no room.
+static bool tabs_insert(Pane *root, const Reader *focus, int index) {
+    if (tab_count == MAX_TABS) return false;
+    int i = tab_count++;
+    root->parent = nullptr;
+    tabs[i] = (Tab){ .root = root, .focus = pane_first_leaf(root) };
+    tab_focus_reader(&tabs[i], focus);
+    mru[i] = i;
+    tabs_move(i, SDL_min(index, i));
+    tabs_activate(SDL_min(index, i));
+    return true;
+}
+
+// Ctrl+Shift+T: reopen the last tab or pane closed (see `closed`), and
+// switch to it. Returns false if there's nothing to reopen (or no room).
+static bool tabs_reopen_closed(void) {
+    if (closed_count == 0) return false;
+    if (!closed[closed_count - 1].split && tab_count == MAX_TABS) return false;
+    bool more;
+    do {
+        Closed c = closed[--closed_count];
+        more = c.more;
+        for (Pane *p = pane_first_leaf(c.gone); p; p = pane_next_leaf(p)) {
+            history_restore_book_offset(p->reader); // may have been set elsewhere meanwhile
+            p->sidebar.drawn[0] = 0;                // the theme may have changed meanwhile
+        }
+        if (!c.split) {
+            tabs_insert(c.gone, c.focus, c.tab_index);
+            continue;
+        }
+        int t = 0;
+        while (t < tab_count && !pane_contains(tabs[t].root, c.anchor)) t++;
+        if (t == tab_count) {
+            // Its place is gone (shouldn't happen: see above): a tab of its own.
+            if (!tabs_insert(c.gone, c.focus, tab_count)) { closed[closed_count++] = c; return true; }
+            continue;
+        }
+        // c.split goes back where anchor is now, with anchor and gone as its children.
+        Pane *s = c.split, *a = c.anchor;
+        s->parent = a->parent;
+        if (!a->parent) tabs[t].root = s;
+        else a->parent->child[a->parent->child[0] == a ? 0 : 1] = s;
+        s->child[s->child[0] == c.gone ? 1 : 0] = a;
+        a->parent = s;
+        c.gone->parent = s;
+        tabs_activate(t);
+        tab_focus_reader(&tabs[t], c.focus);
+    } while (more && closed_count > 0);
+    return true;
 }
 
 static const char *tab_title(const Reader *r) {
@@ -2609,7 +2746,7 @@ int main(int argc, char **argv) {
                     case SDLK_G: cmd = shift ? CMD_FIND_PREV : CMD_FIND_NEXT; break;
                     case SDLK_F: cmd = CMD_FIND; break;
                     case SDLK_D: cmd = CMD_PROPERTIES; break;
-                    case SDLK_T: cmd = CMD_NEW_TAB; break;
+                    case SDLK_T: cmd = shift ? CMD_REOPEN_CLOSED : CMD_NEW_TAB; break;
                     case SDLK_K: cmd = CMD_PALETTE; break;
                     case SDLK_P: cmd = shift ? CMD_PALETTE : CMD_QUICK_OPEN; break; // as in VS Code
                     // Split: Ctrl+Enter to the right, Ctrl+Shift+Enter below.
@@ -2728,6 +2865,13 @@ int main(int argc, char **argv) {
                 tabs_activate(t);
                 dialog_for_new_tab = true;
             } break;
+            case CMD_REOPEN_CLOSED:
+                if (!tabs_reopen_closed()) {
+                    snprintf(notice_text, sizeof(notice_text), closed_count > 0 ? "Too many tabs to reopen one"
+                                                                                : "Nothing closed to reopen");
+                    notice_until = SDL_GetTicks() + NOTICE_MS;
+                }
+                break;
             case CMD_SPLIT_RIGHT: tab_split(tab, SPLIT_V, divider, pane_min); break;
             case CMD_SPLIT_DOWN:  tab_split(tab, SPLIT_H, divider, pane_min); break;
             case CMD_CLOSE_PANE: // with the tab's last pane, the tab; with the last tab, quit
