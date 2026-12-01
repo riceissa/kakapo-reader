@@ -135,7 +135,8 @@ constexpr int   SCROLL_STEP_PX = 60;    // one Up/Down press, in screen pixels
 constexpr float WHEEL_STEP_PX  = 80.0f;  // one mouse wheel notch, in logical pixels
 constexpr float TEXT_SLACK_PX  = 4.0f;   // how near a line's ends counts as on it, in logical pixels
                                          // (scaled up on HiDPI so it feels the same)
-constexpr int   PAGE_CACHE_SLOTS = 8;   // rendered pages kept as textures
+constexpr int   PAGE_CACHE_SLOTS = 8;   // rendered pages kept as textures (more while more are in view)
+constexpr int   PAGE_CACHE_MAX   = 64;  // at most, however small the pages are (see render.c)
 constexpr int   TOOLTIP_DELAY_MS = 500; // how long the mouse rests on something before its tooltip shows
 constexpr int   NOTICE_MS = 2500;       // how long a notice (e.g. the new document theme) stays up
 
@@ -158,8 +159,10 @@ constexpr int MAX_HIGHLIGHT_QUADS = 2048; // per page
 // A rendered page, uploaded to the GPU.
 typedef struct {
     int page;           // -1 = empty slot
-    SDL_Texture *texture;
+    SDL_Texture *texture; // nullptr (with page set): the page failed to render
     int w, h;
+    float    scale;     // what it was rendered for: the reader's scale
+    uint32_t gen;       // and render_gen (the page colors)
     uint64_t last_used; // for LRU eviction
 } PageTexture;
 
@@ -271,9 +274,13 @@ typedef struct {
     float center_x; // strip x at the horizontal center of the window, in points
     int   max_texture_size; // GPU limit; caps how far we can zoom in
 
-    PageTexture cache[PAGE_CACHE_SLOTS];
-    float    texture_scale; // scale the cached pages were rendered at
+    PageTexture cache[PAGE_CACHE_MAX];
     uint64_t frame;
+    // Pages are rendered on a thread of the document's own (render.c).
+    struct PageRenderer *render; // nullptr until the first page is wanted
+    bool     render_failed;      // couldn't start it: pages render on the main thread
+    uint32_t render_gen;         // bumped when the page colors change, which outdates every page
+    int      pages_missing;      // pages wanted last frame that aren't rendered yet
 
     // Extracted text per page, built the first time a page is selected
     // from and kept until exit. [page_count], nullptr = not built yet.
@@ -324,6 +331,8 @@ typedef struct {
     int     forward_count;
 } Reader;
 
+#include "render.c" // pages are rendered on a thread of their own
+
 // Page i's size. A page that fails to load gets the size of a US Letter
 // page. (On its own, out of reader_open's loop: variables changed inside
 // a fz_try must be fz_var'd, or an optimized build may lose the change.)
@@ -369,7 +378,7 @@ static bool path_is_one_line(const char *path) {
         snprintf(r->error, sizeof(r->error), "file names with line breaks aren't supported");
         return false;
     }
-    r->ctx = fz_new_context(nullptr, nullptr, FZ_STORE_DEFAULT);
+    r->ctx = fz_new_context(nullptr, render_locks(), FZ_STORE_DEFAULT); // locks: render.c's thread shares it
     if (!r->ctx) {
         snprintf(r->error, sizeof(r->error), "could not create mupdf context");
         return false;
@@ -437,7 +446,7 @@ static bool path_is_one_line(const char *path) {
     r->center_x = r->doc_w / 2.0f;
     r->zoom = ZOOM_DEFAULT;
 
-    for (int i = 0; i < PAGE_CACHE_SLOTS; i++) r->cache[i].page = -1;
+    for (int i = 0; i < PAGE_CACHE_MAX; i++) r->cache[i].page = -1;
     return true;
 }
 
@@ -525,63 +534,13 @@ static void reader_goto_page(Reader *r, int index) {
     r->scroll_y = r->page_top[index];
 }
 
+// Drop every rendered page (and any still being rendered).
 static void reader_invalidate_cache(Reader *r) {
-    for (int i = 0; i < PAGE_CACHE_SLOTS; i++) {
+    render_cancel(r);
+    for (int i = 0; i < PAGE_CACHE_MAX; i++) {
         if (r->cache[i].texture) SDL_DestroyTexture(r->cache[i].texture);
         r->cache[i] = (PageTexture){ .page = -1 };
     }
-}
-
-// Returns the texture for page `index` at the current scale, rendering it
-// into the least recently used cache slot if needed. nullptr on failure.
-static PageTexture *reader_get_page_texture(Reader *r, SDL_Renderer *renderer, int index) {
-    PageTexture *slot = &r->cache[0];
-    fz_var(slot);
-    for (int i = 0; i < PAGE_CACHE_SLOTS; i++) {
-        PageTexture *t = &r->cache[i];
-        if (t->page == index) {
-            t->last_used = r->frame;
-            return t;
-        }
-        if (t->last_used < slot->last_used) slot = t;
-    }
-
-    if (slot->texture) SDL_DestroyTexture(slot->texture);
-    *slot = (PageTexture){ .page = -1 };
-
-    fz_context *ctx = r->ctx;
-    fz_page   *page = nullptr;
-    fz_pixmap *pix  = nullptr;
-    fz_var(page);
-    fz_var(pix);
-
-    bool ok = true;
-    fz_try(ctx) {
-        page = fz_load_page(ctx, r->doc, index);
-        fz_matrix ctm = fz_scale(r->scale, r->scale);
-        pix = fz_new_pixmap_from_page(ctx, page, ctm, fz_device_rgb(ctx), 0);
-        theme_recolor_pixmap(pix);
-
-        int w = fz_pixmap_width(ctx, pix);
-        int h = fz_pixmap_height(ctx, pix);
-        slot->texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGB24, SDL_TEXTUREACCESS_STATIC, w, h);
-        if (!slot->texture) fz_throw(ctx, FZ_ERROR_GENERIC, "SDL_CreateTexture: %s", SDL_GetError());
-        SDL_UpdateTexture(slot->texture, nullptr, fz_pixmap_samples(ctx, pix), fz_pixmap_stride(ctx, pix));
-        slot->w = w;
-        slot->h = h;
-        slot->page = index;
-        slot->last_used = r->frame;
-    }
-    fz_always(ctx) {
-        fz_drop_pixmap(ctx, pix);
-        fz_drop_page(ctx, page);
-    }
-    fz_catch(ctx) {
-        fprintf(stderr, "error: could not render page %d: %s\n", index + 1, fz_caught_message(ctx));
-        ok = false;
-        fz_ignore_error(ctx); // reported above; tells mupdf it's handled
-    }
-    return ok ? slot : nullptr;
 }
 
 // Left edge of page i within the strip. Pages narrower than the widest one
@@ -996,35 +955,66 @@ static void search_draw_page(Reader *r, SDL_Renderer *renderer, int i, float pag
 
 static void reader_draw(Reader *r, SDL_Renderer *renderer, int out_w, int out_h) {
     r->frame++;
-    // Zoom changed (or the window moved to a screen of another density).
-    if (r->scale != r->texture_scale) {
-        reader_invalidate_cache(r);
-        r->texture_scale = r->scale;
-    }
-
     float view_top = r->scroll_y;
     float view_bottom = r->scroll_y + (float)out_h / r->scale;
 
+    // The pages in view, then the ones just past it each way, so the
+    // next scroll finds them ready: the render thread does them in this
+    // order (render.c).
+    int wanted[PAGE_CACHE_MAX];
+    int n = 0;
+    int first = -1, last = -1;
     for (int i = reader_current_page(r); i < r->page_count && r->page_top[i] < view_bottom; i++) {
         if (r->page_top[i] + page_height(r, i) < view_top) continue;
+        if (n == PAGE_CACHE_MAX - 2) break; // tiny pages: the rest stay blank
+        if (first < 0) first = i;
+        last = i;
+        wanted[n++] = i;
+    }
+    if (first >= 0) {
+        if (last + 1 < r->page_count) wanted[n++] = last + 1;
+        if (first > 0)                wanted[n++] = first - 1;
+    }
+    render_update(r, renderer, wanted, n);
 
-        PageTexture *t = reader_get_page_texture(r, renderer, i);
-        if (!t) continue;
-
+    int visible = first >= 0 ? last - first + 1 : 0;
+    for (int k = 0; k < visible; k++) {
+        int i = wanted[k];
         SDL_Rect dst = {
             .x = (int)SDL_floorf((float)out_w / 2.0f + (page_left(r, i) - r->center_x) * r->scale),
             .y = (int)SDL_floorf((r->page_top[i] - r->scroll_y) * r->scale),
-            .w = t->w,
-            .h = t->h,
         };
-        draw_texture(renderer, t->texture, dst);
+        PageTexture *t = cache_find(r, i, true);
+        if (t && !t->texture) continue; // it failed to render: leave it out
+        if (t) {
+            dst.w = t->w;
+            dst.h = t->h;
+        } else {
+            // Not rendered at this zoom yet: stretch one from another
+            // zoom (or in the old colors) if there is one, else a blank
+            // page, until it comes.
+            fz_irect b = fz_round_rect(fz_transform_rect(r->page_bounds[i], fz_scale(r->scale, r->scale)));
+            dst.w = b.x1 - b.x0;
+            dst.h = b.y1 - b.y0;
+            t = cache_find(r, i, false);
+        }
+        if (t) {
+            t->last_used = r->frame;
+            draw_texture(renderer, t->texture, dst);
+        } else {
+            uint32_t paper = doc_theme.dark ? doc_theme.paper : 0xFFFFFF;
+            SDL_SetRenderDrawColor(renderer, (paper >> 16) & 0xFF, (paper >> 8) & 0xFF, paper & 0xFF, 255);
+            fill_rect(renderer, dst);
+        }
         search_draw_page(r, renderer, i, (float)dst.x, (float)dst.y);
         reader_draw_selection(r, renderer, i, (float)dst.x, (float)dst.y);
     }
+    cache_drop_outdated(r);
 }
 
 // Free everything reader_open allocated (also after a failed open).
 static void reader_close(Reader *r) {
+    render_stop(r); // before the context and document go
     reader_invalidate_cache(r);
     if (r->ctx) { // what came from the document, then the document, then the context
         if (r->stext) {
@@ -1774,6 +1764,7 @@ int main(int argc, char **argv) {
     theme_update(); // and follow changes: SDL_EVENT_SYSTEM_THEME_CHANGED
     theme_listen();
     FILE_PICKER_EVENT = SDL_RegisterEvents(1);
+    RENDER_EVENT = SDL_RegisterEvents(1);
     bool use_picker = file_picker_wanted(); // the system picker instead of the overlay (see file_picker.c)
 
     // Window size and maximized state come back from the last session.
@@ -3003,7 +2994,7 @@ int main(int argc, char **argv) {
             }
             for (int i = 0; i < tab_count; i++) {
                 for (Pane *p = pane_first_leaf(tabs[i].root); p; p = pane_next_leaf(p)) {
-                    if (c.doc) reader_invalidate_cache(p->reader);
+                    if (c.doc) p->reader->render_gen++; // shown in the old colors until redone
                     if (c.ui) p->sidebar.drawn[0] = 0;
                 }
             }

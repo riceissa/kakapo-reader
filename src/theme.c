@@ -484,13 +484,15 @@ static void theme_sync_title_bar(bool dark) {
 // luminance picks a point between ink (dark pixels) and paper (light
 // pixels); its difference from gray is added back on, so colored text and
 // figures keep their hue instead of flipping to the opposite color.
-static void theme_recolor_pixmap(fz_pixmap *pix) {
-    if (!doc_theme.dark || pix->n < 3) return;
+// `t` is the page theme the page was asked for in (a copy of doc_theme:
+// this runs on the render thread, and doc_theme can change meanwhile).
+static void theme_recolor_pixmap(fz_pixmap *pix, const Theme *t) {
+    if (!t->dark || pix->n < 3) return;
     // What each gray level becomes, per channel, worked out once rather
     // than per pixel: a page has millions of pixels, and this runs for
     // every page rendered (each tab switch, zoom, scroll to a new page).
-    int paper[3] = { (doc_theme.paper >> 16) & 0xFF, (doc_theme.paper >> 8) & 0xFF, doc_theme.paper & 0xFF };
-    int ink[3]   = { (doc_theme.ink >> 16) & 0xFF,   (doc_theme.ink >> 8) & 0xFF,   doc_theme.ink & 0xFF };
+    int paper[3] = { (t->paper >> 16) & 0xFF, (t->paper >> 8) & 0xFF, t->paper & 0xFF };
+    int ink[3]   = { (t->ink >> 16) & 0xFF,   (t->ink >> 8) & 0xFF,   t->ink & 0xFF };
     unsigned char base[3][256];
     for (int c = 0; c < 3; c++) {
         for (int lum = 0; lum < 256; lum++) base[c][lum] = (unsigned char)(ink[c] + (paper[c] - ink[c]) * lum / 255);

@@ -63,6 +63,8 @@ static bool        test_SetCursor(SDL_Cursor *cursor);
 static void        test_ShowOpenFileDialog(SDL_DialogFileCallback callback, void *userdata, SDL_Window *window,
                                            const SDL_DialogFileFilter *filters, int nfilters,
                                            const char *default_location, bool allow_many);
+static void        test_run_display_list(fz_context *ctx, fz_display_list *list, fz_device *dev, fz_matrix ctm,
+                                         fz_rect scissor, fz_cookie *cookie);
 
 // Every MuPDF context (the reader's, the documents', the tests') gets an
 // allocator that fills memory with 0x41 before freeing it, so code that
@@ -95,6 +97,7 @@ static fz_alloc_context test_fz_alloc = { nullptr, test_fz_malloc, test_fz_reall
 #define SDL_CreateSystemCursor test_CreateSystemCursor
 #define SDL_SetCursor          test_SetCursor
 #define SDL_ShowOpenFileDialog test_ShowOpenFileDialog
+#define fz_run_display_list    test_run_display_list
 #undef _DEFAULT_SOURCE // main.c defines it again
 #define main reader_main
 #include "../src/main.c"
@@ -106,6 +109,7 @@ static fz_alloc_context test_fz_alloc = { nullptr, test_fz_malloc, test_fz_reall
 #undef SDL_CreateSystemCursor
 #undef SDL_SetCursor
 #undef SDL_ShowOpenFileDialog
+#undef fz_run_display_list
 
 #include "make_docs.c"
 
@@ -151,6 +155,12 @@ static struct {
     SDL_Renderer *renderer;
     SDL_Surface  *frame;    // what the reader last drew, XRGB8888
 
+    // Page rendering (render.c): while renders_held, pages wait to be
+    // rendered (until no one wants them any more); with ignore_renders,
+    // a step doesn't wait for the pages in view to be rendered.
+    SDL_AtomicInt renders_held;
+    bool ignore_renders;
+
     int failures;
 } T;
 
@@ -195,11 +205,21 @@ static void test_ShowOpenFileDialog(SDL_DialogFileCallback callback, void *userd
     callback(userdata, files, 0);
 }
 
+// Rendering a page (on the reader's render thread), unless the test holds
+// renders back: then it waits, as a very slow page would, until it's let
+// go or the reader stops wanting the page.
+static void test_run_display_list(fz_context *ctx, fz_display_list *list, fz_device *dev, fz_matrix ctm,
+                                  fz_rect scissor, fz_cookie *cookie) {
+    while (SDL_GetAtomicInt(&T.renders_held) && !(cookie && cookie->abort)) SDL_Delay(1);
+    fz_run_display_list(ctx, list, dev, ctm, scissor, cookie);
+}
+
 // Whether the reader has more to do before what it shows is final.
 static bool reader_busy(void) {
     if (tab_count == 0) return false;
     for (Pane *p = pane_first_leaf(tabs[active_tab].root); p; p = pane_next_leaf(p)) {
         if (search_scanning(p->reader)) return true;
+        if (p->reader->pages_missing > 0 && !T.ignore_renders) return true; // pages still rendering
     }
     return false;
 }
@@ -1122,6 +1142,158 @@ TEST(toolbar_zoom_buttons_and_box) {
     key(SDL_SCANCODE_HOME, 0);
     type("-");
     CHECK(zoom_percent(r->zoom) < (int)(ZOOM_MAX * 100));
+}
+
+// --- Rendering pages -----------------------------------------------------------------
+
+// Whether page i is rendered, for how it's shown now, in the focused pane.
+static bool rendered(int page) {
+    PageTexture *t = cache_find(reader(), page, true);
+    return t && t->texture;
+}
+
+// Hold back renders, as if every page were very slow; steps don't wait for them.
+static void hold_renders(void) {
+    SDL_SetAtomicInt(&T.renders_held, 1);
+    T.ignore_renders = true;
+}
+
+// Let them go, and wait until the pages in view are rendered.
+static void release_renders(void) {
+    SDL_SetAtomicInt(&T.renders_held, 0);
+    T.ignore_renders = false;
+    step();
+}
+
+// How many dark (text) pixels page i's "Page N" heading has on screen.
+static int heading_ink(int page) {
+    char heading[16];
+    snprintf(heading, sizeof(heading), "Page %d", page + 1);
+    // Its first match: search ignores case, and the filler lines below
+    // say "page N" too.
+    fz_quad quad = {};
+    fz_stext_page *stext = reader_get_stext(reader(), page);
+    CHECK(stext && fz_search_stext_page(reader()->ctx, stext, heading, nullptr, &quad, 1) == 1);
+    fz_rect q = fz_rect_from_quad(quad);
+    SDL_FPoint a = screen_point(page, (fz_point){ q.x0, q.y0 });
+    SDL_FPoint b = screen_point(page, (fz_point){ q.x1, q.y1 });
+    return count_pixels((SDL_FRect){ a.x, a.y, b.x - a.x, b.y - a.y }, is_dark);
+}
+
+TEST(pages_before_and_after_the_view_are_rendered_ahead) {
+    launch(doc("sample.pdf"));
+    Reader *r = reader();
+    CHECK(r->render != nullptr); // on the render thread
+    // Only page 1 is in view (a page is taller than the window).
+    CHECK(rendered(0));
+    CHECK(rendered(1));
+    CHECK(!rendered(2));
+    show(5, 0);
+    CHECK_INT(current_page(), 5);
+    CHECK(rendered(4));
+    CHECK(rendered(5));
+    CHECK(rendered(6));
+    // Two pages in view: one more each way.
+    show(8, 600);
+    CHECK(rendered(7));
+    CHECK(rendered(8));
+    CHECK(rendered(9));
+    CHECK(rendered(10));
+    // Not past the ends.
+    key(SDL_SCANCODE_END, 0);
+    CHECK(rendered(10));
+    CHECK(rendered(11));
+}
+
+TEST(a_page_not_rendered_yet_is_blank_and_scrolling_goes_on) {
+    launch(doc("sample.pdf"));
+    Reader *r = reader();
+    hold_renders();
+    // Far from the pages rendered so far: the reader moves there at once,
+    // without waiting for the page, and shows it blank.
+    show(8, 0);
+    CHECK_INT(current_page(), 8);
+    CHECK(!rendered(8));
+    CHECK(r->pages_missing > 0);
+    CHECK_INT(heading_ink(8), 0);
+    SDL_FPoint margin = screen_point(8, (fz_point){ 20, 20 });
+    CHECK_COLOR(margin.x, margin.y, 0xFFFFFF); // a blank page, not the window behind it
+    // And keeps going while it's still rendering.
+    key(SDL_SCANCODE_RIGHT, 0);
+    CHECK_INT(current_page(), 9);
+    CHECK_INT(heading_ink(9), 0);
+    // Once it's rendered, it shows.
+    release_renders();
+    CHECK(rendered(9));
+    CHECK(heading_ink(9) > 50);
+    CHECK_INT(r->pages_missing, 0);
+}
+
+TEST(a_blank_page_is_dark_in_the_dark_theme) {
+    setenv("READER_THEME", "dark", 1);
+    launch(doc("sample.pdf"));
+    hold_renders();
+    show(8, 0);
+    SDL_FPoint margin = screen_point(8, (fz_point){ 20, 20 });
+    CHECK_COLOR(margin.x, margin.y, THEME_DARK.paper);
+    release_renders();
+    CHECK_COLOR(margin.x, margin.y, THEME_DARK.paper);
+}
+
+TEST(zooming_shows_the_old_page_stretched_until_the_new_one_is_rendered) {
+    launch(doc("sample.pdf"));
+    Reader *r = reader();
+    show(3, 0);
+    hold_renders();
+    type("+");
+    CHECK_INT(zoom_percent(r->zoom), 110);
+    CHECK(!rendered(3));
+    CHECK(heading_ink(3) > 50); // not blank
+    release_renders();
+    CHECK(rendered(3));
+    CHECK(heading_ink(3) > 50);
+    // The old one is gone once it's not needed.
+    int textures = 0;
+    for (int k = 0; k < PAGE_CACHE_MAX; k++) textures += r->cache[k].page == 3;
+    CHECK_INT(textures, 1);
+}
+
+TEST(pages_no_longer_wanted_stop_rendering) {
+    launch(doc("labels.pdf"), doc("sample.pdf"));
+    CHECK_INT(tab_count, 2);
+    Reader *r = reader();
+    CHECK(r->page_count == 12); // sample.pdf
+    hold_renders();
+    show(8, 0);
+    CHECK(r->pages_missing > 0);
+    // Away from it again: page 9 isn't wanted any more, so the render
+    // waiting on it stops (a held render goes on only once it's stopped).
+    show(0, 0);
+    CHECK_INT(r->pages_missing, 0);
+    // A tab put away stops its renders too, and closing one with a render
+    // under way doesn't wait for it.
+    show(8, 0);
+    ctrl(SDL_SCANCODE_W);
+    CHECK_INT(tab_count, 1);
+    release_renders();
+}
+
+TEST(many_small_pages_in_view_all_get_rendered) {
+    launch(doc("sample.pdf"));
+    Reader *r = reader();
+    click_rect(toolbar().zoom_box);
+    type("10");
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_INT(zoom_percent(r->zoom), 10);
+    // From the middle of a page, at 10%: more pages wanted (in view and
+    // one each way) than the cache usually keeps. They all get rendered
+    // (the step would time out if they pushed each other out for good).
+    show(3, 600);
+    int first = current_page(), last = first;
+    while (last + 1 < r->page_count && r->page_top[last + 1] < r->scroll_y + view_h_pt()) last++;
+    CHECK(last - first + 3 > PAGE_CACHE_SLOTS);
+    for (int i = first - 1; i <= last + 1; i++) CHECK(rendered(i));
+    CHECK_INT(r->pages_missing, 0);
 }
 
 // --- Scrollbars ------------------------------------------------------------------
@@ -3201,6 +3373,12 @@ static const Test TESTS[] = {
     T_(plus_minus_and_ctrl_keys_zoom),
     T_(zoom_stops_at_the_ends_of_its_range),
     T_(toolbar_zoom_buttons_and_box),
+    T_(pages_before_and_after_the_view_are_rendered_ahead),
+    T_(a_page_not_rendered_yet_is_blank_and_scrolling_goes_on),
+    T_(a_blank_page_is_dark_in_the_dark_theme),
+    T_(zooming_shows_the_old_page_stretched_until_the_new_one_is_rendered),
+    T_(pages_no_longer_wanted_stop_rendering),
+    T_(many_small_pages_in_view_all_get_rendered),
     T_(scrollbar_track_click_jumps_and_thumb_drags),
     T_(horizontal_scrollbar_when_pages_are_wider_than_the_pane),
     T_(a_wide_page_makes_the_whole_document_scroll_sideways),
