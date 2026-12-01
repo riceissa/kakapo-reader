@@ -1007,15 +1007,15 @@ static void reader_draw(Reader *r, SDL_Renderer *renderer, int out_w, int out_h)
 // Free everything reader_open allocated (also after a failed open).
 static void reader_close(Reader *r) {
     reader_invalidate_cache(r);
-    if (r->ctx) {
+    if (r->ctx) { // what came from the document, then the document, then the context
         if (r->stext) {
             for (int i = 0; i < r->page_count; i++) fz_drop_stext_page(r->ctx, r->stext[i]);
         }
+        if (r->links) {
+            for (int i = 0; i < r->page_count; i++) fz_drop_link(r->ctx, r->links[i]);
+        }
         fz_drop_document(r->ctx, r->doc);
         fz_drop_context(r->ctx);
-    }
-    if (r->ctx && r->links) {
-        for (int i = 0; i < r->page_count; i++) fz_drop_link(r->ctx, r->links[i]);
     }
     arena_release(&r->search.hit_arena);
     arena_release(&r->search.quad_arena);

@@ -43,6 +43,7 @@
 #include <errno.h>
 #include <ftw.h>
 #include <limits.h>
+#include <malloc.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
@@ -62,6 +63,30 @@ static bool        test_SetCursor(SDL_Cursor *cursor);
 static void        test_ShowOpenFileDialog(SDL_DialogFileCallback callback, void *userdata, SDL_Window *window,
                                            const SDL_DialogFileFilter *filters, int nfilters,
                                            const char *default_location, bool allow_many);
+
+// Every MuPDF context (the reader's, the documents', the tests') gets an
+// allocator that fills memory with 0x41 before freeing it, so code that
+// uses memory MuPDF already freed reads garbage and crashes, instead of
+// working by luck because nothing has reused the block yet.
+static void *test_fz_malloc(void *user, size_t size) { return malloc(size); }
+static void  test_fz_free(void *user, void *p) {
+    if (p) memset(p, 0x41, malloc_usable_size(p));
+    __asm__ volatile("" ::: "memory"); // or the compiler drops the memset as a dead store
+    free(p);
+}
+static void *test_fz_realloc(void *user, void *old, size_t size) {
+    if (!old) return malloc(size);
+    size_t old_size = malloc_usable_size(old);
+    void  *p        = malloc(size);
+    if (!p) return nullptr;
+    memcpy(p, old, old_size < size ? old_size : size);
+    test_fz_free(user, old);
+    return p;
+}
+static fz_alloc_context test_fz_alloc = { nullptr, test_fz_malloc, test_fz_realloc, test_fz_free };
+#undef fz_new_context
+#define fz_new_context(alloc, locks, max_store) \
+    fz_new_context_imp((alloc) ? (alloc) : &test_fz_alloc, locks, max_store, FZ_VERSION)
 
 #define SDL_GetMouseState      test_GetMouseState
 #define SDL_GetModState        test_GetModState
@@ -2286,6 +2311,20 @@ TEST(open_dialog_keeps_the_document_when_a_file_wont_open) {
     CHECK(reader()->scroll_y > y);
 }
 
+// Replacing a document whose links were loaded (hovering a link loads its
+// page's) frees them without touching freed memory: they used to be
+// dropped after the context they belong to.
+TEST(opening_another_file_after_hovering_a_link) {
+    launch(doc("sample.pdf"));
+    SDL_FPoint link = text_point(0, "go to page seven");
+    mouse_move(link.x, link.y);
+    REQUIRE(reader()->links_loaded[0]);
+    ctrl(SDL_SCANCODE_O);
+    type("book.epub");
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_STR(tab_name(0), "book.epub");
+}
+
 // The system picker (the Flatpak's) offers Markdown only when MuPDF can
 // open it, which is since 1.28.
 TEST(file_picker_offers_markdown_when_mupdf_opens_it) {
@@ -3037,6 +3076,7 @@ static const Test TESTS[] = {
     T_(open_dialog_lists_folders_then_documents),
     T_(open_dialog_filters_and_goes_into_folders),
     T_(open_dialog_keeps_the_document_when_a_file_wont_open),
+    T_(opening_another_file_after_hovering_a_link),
     T_(file_picker_offers_markdown_when_mupdf_opens_it),
     T_(open_dialog_dims_the_document_behind_it),
     T_(ctrl_p_quick_opens_recently_read_files),
