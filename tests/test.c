@@ -59,6 +59,9 @@ static SDL_Window *test_GetMouseFocus(void);
 static bool        test_RenderPresent(SDL_Renderer *renderer);
 static SDL_Cursor *test_CreateSystemCursor(SDL_SystemCursor id);
 static bool        test_SetCursor(SDL_Cursor *cursor);
+static void        test_ShowOpenFileDialog(SDL_DialogFileCallback callback, void *userdata, SDL_Window *window,
+                                           const SDL_DialogFileFilter *filters, int nfilters,
+                                           const char *default_location, bool allow_many);
 
 #define SDL_GetMouseState      test_GetMouseState
 #define SDL_GetModState        test_GetModState
@@ -66,6 +69,7 @@ static bool        test_SetCursor(SDL_Cursor *cursor);
 #define SDL_RenderPresent      test_RenderPresent
 #define SDL_CreateSystemCursor test_CreateSystemCursor
 #define SDL_SetCursor          test_SetCursor
+#define SDL_ShowOpenFileDialog test_ShowOpenFileDialog
 #undef _DEFAULT_SOURCE // main.c defines it again
 #define main reader_main
 #include "../src/main.c"
@@ -76,6 +80,7 @@ static bool        test_SetCursor(SDL_Cursor *cursor);
 #undef SDL_RenderPresent
 #undef SDL_CreateSystemCursor
 #undef SDL_SetCursor
+#undef SDL_ShowOpenFileDialog
 
 #include "make_docs.c"
 
@@ -102,6 +107,13 @@ static struct {
     SDL_Cursor *cursors[SDL_SYSTEM_CURSOR_COUNT];
     SDL_SystemCursor cursor; // shown now
     float sidebar_w;         // the reader keeps it in main(); geometry() needs it
+
+    // The system file picker (READER_FILE_PICKER=system): how often it was
+    // shown, its first filter's pattern, and the file it answers with
+    // (empty: Cancel).
+    int  pickers;
+    char picker_filter[256];
+    char pick[PATH_MAX];
 
     // Handshake between the test thread and the reader's main thread.
     SDL_Semaphore *launch;  // test -> main: start the reader
@@ -146,6 +158,16 @@ static bool test_SetCursor(SDL_Cursor *cursor) {
     }
     if ((uintptr_t)cursor < 0x2000) return true;
     return SDL_SetCursor(cursor);
+}
+
+// The system file picker, answered at once with T.pick (or Cancel).
+static void test_ShowOpenFileDialog(SDL_DialogFileCallback callback, void *userdata, SDL_Window *window,
+                                    const SDL_DialogFileFilter *filters, int nfilters,
+                                    const char *default_location, bool allow_many) {
+    T.pickers++;
+    snprintf(T.picker_filter, sizeof(T.picker_filter), "%s", nfilters > 0 ? filters[0].pattern : "");
+    const char *files[] = { T.pick[0] ? T.pick : nullptr, nullptr };
+    callback(userdata, files, 0);
 }
 
 // Whether the reader has more to do before what it shows is final.
@@ -2167,6 +2189,29 @@ TEST(open_dialog_keeps_the_document_when_a_file_wont_open) {
     CHECK(reader()->scroll_y > y);
 }
 
+// The system picker (the Flatpak's) offers Markdown only when MuPDF can
+// open it, which is since 1.28.
+TEST(file_picker_offers_markdown_when_mupdf_opens_it) {
+    bool markdown = FZ_VERSION_MAJOR > 1 || FZ_VERSION_MINOR >= 28;
+    setenv("READER_FILE_PICKER", "system", 1);
+    if (markdown) {
+        snprintf(T.pick, sizeof(T.pick), "%s/notes.md", T.out);
+        write_text_file(T.pick, "# Notes\n\nSome *Markdown* text.\n");
+    }
+    launch(doc("sample.pdf"));
+    ctrl(SDL_SCANCODE_O);
+    step(); // the picker's answer comes back as an event
+    CHECK_INT(T.pickers, 1);
+    CHECK_CONTAINS(T.picker_filter, "pdf;epub");
+    if (markdown) {
+        CHECK_CONTAINS(T.picker_filter, ";md");
+        CHECK_STR(tab_name(0), "notes.md");
+    } else {
+        CHECK_LACKS(T.picker_filter, ";md");
+        CHECK_STR(tab_name(0), "sample.pdf");
+    }
+}
+
 TEST(open_dialog_dims_the_document_behind_it) {
     launch(doc("sample.pdf"));
     uint32_t before = window_bg_color();
@@ -2702,6 +2747,7 @@ static const Test TESTS[] = {
     T_(open_dialog_lists_folders_then_documents),
     T_(open_dialog_filters_and_goes_into_folders),
     T_(open_dialog_keeps_the_document_when_a_file_wont_open),
+    T_(file_picker_offers_markdown_when_mupdf_opens_it),
     T_(open_dialog_dims_the_document_behind_it),
     T_(ctrl_r_opens_recently_read_files),
     T_(session_restores_tabs_panes_and_places),
