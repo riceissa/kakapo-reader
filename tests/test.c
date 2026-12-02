@@ -65,6 +65,7 @@ static void        test_ShowOpenFileDialog(SDL_DialogFileCallback callback, void
                                            const char *default_location, bool allow_many);
 static void        test_run_display_list(fz_context *ctx, fz_display_list *list, fz_device *dev, fz_matrix ctm,
                                          fz_rect scissor, fz_cookie *cookie);
+static fz_page    *test_load_page(fz_context *ctx, fz_document *doc, int number);
 
 // Every MuPDF context (the reader's, the documents', the tests') gets an
 // allocator that fills memory with 0x41 before freeing it, so code that
@@ -109,6 +110,7 @@ static fz_alloc_context test_fz_alloc = { nullptr, test_fz_malloc, test_fz_reall
 #define SDL_SetCursor          test_SetCursor
 #define SDL_ShowOpenFileDialog test_ShowOpenFileDialog
 #define fz_run_display_list    test_run_display_list
+#define fz_load_page           test_load_page
 #undef _DEFAULT_SOURCE // main.c defines it again
 #define main reader_main
 #include "../src/main.c"
@@ -121,6 +123,7 @@ static fz_alloc_context test_fz_alloc = { nullptr, test_fz_malloc, test_fz_reall
 #undef SDL_SetCursor
 #undef SDL_ShowOpenFileDialog
 #undef fz_run_display_list
+#undef fz_load_page
 
 #include "make_docs.c"
 
@@ -172,6 +175,7 @@ static struct {
     // a step doesn't wait for the pages in view to be rendered.
     SDL_AtomicInt renders_held;
     bool ignore_renders;
+    SDL_AtomicInt pages_loaded; // how many times the reader loaded a page (any thread)
 
     int failures;
 } T;
@@ -225,6 +229,12 @@ static void test_run_display_list(fz_context *ctx, fz_display_list *list, fz_dev
                                   fz_rect scissor, fz_cookie *cookie) {
     while (SDL_GetAtomicInt(&T.renders_held) && !(cookie && cookie->abort)) SDL_Delay(1);
     fz_run_display_list(ctx, list, dev, ctm, scissor, cookie);
+}
+
+// Loading a page (to measure it, render it, read its text or links): counted.
+static fz_page *test_load_page(fz_context *ctx, fz_document *doc, int number) {
+    SDL_AddAtomicInt(&T.pages_loaded, 1);
+    return fz_load_page(ctx, doc, number);
 }
 
 // Whether the reader has more to do before what it shows is final.
@@ -2745,6 +2755,34 @@ TEST(a_split_shows_the_pages_already_rendered_at_once) {
     CHECK_INT(r->pages_missing, 0);
 }
 
+// A new pane takes the first one's page layout instead of loading every
+// page to measure it again, which on a PDF with thousands of links takes
+// a while.
+TEST(a_split_takes_the_page_layout_without_loading_pages) {
+    launch(doc("labels.pdf"));
+    show(4, 0);
+    Reader *first = reader();
+    SDL_SetAtomicInt(&T.pages_loaded, 0);
+    ctrl(SDL_SCANCODE_RETURN);
+    Reader *r = reader();
+    REQUIRE(r != first);
+    CHECK_INT(SDL_GetAtomicInt(&T.pages_loaded), 0);
+    CHECK_INT(r->page_count, first->page_count);
+    CHECK(memcmp(r->page_bounds, first->page_bounds, r->page_count * sizeof(*r->page_bounds)) == 0);
+    CHECK(memcmp(r->page_top, first->page_top, r->page_count * sizeof(*r->page_top)) == 0);
+    CHECK_NEAR(r->doc_h, first->doc_h, 0.0);
+    CHECK_INT(current_page(), 4);
+    // The labels are its own, still there once the first pane is closed.
+    Pane *left = tab()->root->child[0];
+    click(left->rect.x + left->rect.w / 2.0f, left->rect.y + left->rect.h / 2.0f);
+    REQUIRE(reader() == first);
+    ctrl(SDL_SCANCODE_W);
+    REQUIRE(reader() == r);
+    char label[64];
+    reader_book_page(r, current_page(), label, sizeof(label));
+    CHECK_STR(label, "2"); // i ii iii 1 [2]
+}
+
 TEST(dragging_a_divider_resizes_panes) {
     launch(doc("sample.pdf"));
     ctrl(SDL_SCANCODE_RETURN);
@@ -4125,6 +4163,7 @@ static const Test TESTS[] = {
     T_(ctrl_shift_t_reopens_closed_tabs_where_they_were),
     T_(ctrl_enter_splits_and_each_pane_scrolls_on_its_own),
     T_(a_split_shows_the_pages_already_rendered_at_once),
+    T_(a_split_takes_the_page_layout_without_loading_pages),
     T_(dragging_a_divider_resizes_panes),
     T_(panes_too_small_to_share_dont_split),
     T_(ctrl_shift_t_reopens_closed_panes_in_their_split),

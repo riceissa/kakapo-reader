@@ -386,7 +386,11 @@ static bool path_is_one_line(const char *path) {
 
 // Open `path` into a zeroed Reader. On failure r->error says why; call
 // reader_close to free whatever was allocated.
-[[nodiscard]] static bool reader_open(Reader *r, const char *path) {
+// Open `path` into a zeroed r. With `like` (an open reader on the same
+// file), take its page layout and labels instead of measuring every page
+// again: measuring loads each page, and a page with many links (thousands
+// in an ebook with linked notes) takes a while to load.
+[[nodiscard]] static bool reader_open_like(Reader *r, const char *path, const Reader *like) {
     // Keep an absolute path (for the session file), but don't resolve
     // symlinks: the open dialog should start where the user opened it from.
     char cwd[PATH_MAX];
@@ -433,42 +437,62 @@ static bool path_is_one_line(const char *path) {
     r->links        = arena_push(a, r->page_count * sizeof(*r->links));
     r->links_loaded = arena_push(a, r->page_count * sizeof(*r->links_loaded));
 
-    // Measure every page so we know where each one sits in the strip.
-    float y = 0.0f;
-    for (int i = 0; i < r->page_count; i++) {
-        fz_rect b = measure_page(ctx, r->doc, i);
-        r->page_bounds[i] = b;
-        r->page_top[i] = y;
-        float w = b.x1 - b.x0;
-        float h = b.y1 - b.y0;
-        if (w > r->doc_w) r->doc_w = w;
-        if (h > r->max_page_h) r->max_page_h = h;
-        y += h + PAGE_GAP_PT;
-    }
-    r->doc_h = y - PAGE_GAP_PT;
-
-    // The PDF's own page labels, if it has any.
     pdf_document *pdf = pdf_specifics(ctx, r->doc);
     r->is_pdf = pdf != nullptr;
-    fz_try(ctx) {
-        if (pdf && pdf_dict_getp(ctx, pdf_trailer(ctx, pdf), "Root/PageLabels")) {
+    // Same page count: the same document, unless the file changed under
+    // `like` (then this pane takes its layout too, as it takes its pages).
+    if (like && like->page_count == r->page_count) {
+        memcpy(r->page_bounds, like->page_bounds, r->page_count * sizeof(*r->page_bounds));
+        memcpy(r->page_top, like->page_top, r->page_count * sizeof(*r->page_top));
+        r->doc_w      = like->doc_w;
+        r->doc_h      = like->doc_h;
+        r->max_page_h = like->max_page_h;
+        if (like->page_labels) {
             r->page_labels = arena_push(a, r->page_count * sizeof(*r->page_labels));
             for (int i = 0; i < r->page_count; i++) {
-                char label[64] = "";
-                pdf_page_label(ctx, pdf, i, label, sizeof(label));
-                r->page_labels[i] = arena_strdup(a, label);
+                if (like->page_labels[i]) r->page_labels[i] = arena_strdup(a, like->page_labels[i]);
             }
         }
-    }
-    fz_catch(ctx) {
-        fprintf(stderr, "warning: could not read page labels: %s\n", fz_caught_message(ctx));
-        fz_ignore_error(ctx); // reported above; tells mupdf it's handled
+    } else {
+        // Measure every page so we know where each one sits in the strip.
+        float y = 0.0f;
+        for (int i = 0; i < r->page_count; i++) {
+            fz_rect b = measure_page(ctx, r->doc, i);
+            r->page_bounds[i] = b;
+            r->page_top[i] = y;
+            float w = b.x1 - b.x0;
+            float h = b.y1 - b.y0;
+            if (w > r->doc_w) r->doc_w = w;
+            if (h > r->max_page_h) r->max_page_h = h;
+            y += h + PAGE_GAP_PT;
+        }
+        r->doc_h = y - PAGE_GAP_PT;
+
+        // The PDF's own page labels, if it has any.
+        fz_try(ctx) {
+            if (pdf && pdf_dict_getp(ctx, pdf_trailer(ctx, pdf), "Root/PageLabels")) {
+                r->page_labels = arena_push(a, r->page_count * sizeof(*r->page_labels));
+                for (int i = 0; i < r->page_count; i++) {
+                    char label[64] = "";
+                    pdf_page_label(ctx, pdf, i, label, sizeof(label));
+                    r->page_labels[i] = arena_strdup(a, label);
+                }
+            }
+        }
+        fz_catch(ctx) {
+            fprintf(stderr, "warning: could not read page labels: %s\n", fz_caught_message(ctx));
+            fz_ignore_error(ctx); // reported above; tells mupdf it's handled
+        }
     }
     r->center_x = r->doc_w / 2.0f;
     r->zoom = ZOOM_DEFAULT;
 
     for (int i = 0; i < PAGE_CACHE_MAX; i++) r->cache[i].page = -1;
     return true;
+}
+
+[[nodiscard]] static bool reader_open(Reader *r, const char *path) {
+    return reader_open_like(r, path, nullptr);
 }
 
 static float page_height(const Reader *r, int i) {
@@ -1093,10 +1117,10 @@ static void reader_close(Reader *r) {
 }
 
 // Open r's document again into a zeroed `copy`, at the same spot and with
-// the same view settings and back/forward history, and the pages r has
-// rendered (for a new split pane).
+// the same layout, view settings and back/forward history, and the pages
+// r has rendered (for a new split pane).
 [[nodiscard]] static bool reader_open_copy(Reader *copy, const Reader *r) {
-    if (!reader_open(copy, r->path)) return false;
+    if (!reader_open_like(copy, r->path, r)) return false;
     copy->zoom             = r->zoom;
     copy->scale            = r->scale;
     copy->pixel_ratio      = r->pixel_ratio;
