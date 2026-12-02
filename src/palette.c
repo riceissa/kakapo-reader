@@ -175,8 +175,7 @@ typedef struct {
 typedef struct {
     int item;
     int score;
-    const char *why;  // the other word that matched (in the item's `also`), or nullptr
-    int         why_len;
+    Str         why;  // the other word that matched (in the item's `also`), or {}
 } PaletteMatch;
 
 constexpr int PALETTE_MAX_ITEMS = CMD_COUNT + PALETTE_MAX_RECENT + 1;
@@ -221,9 +220,9 @@ static bool fuzzy_is_alnum(unsigned char c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c >= 0x80;
 }
 
-static bool fuzzy_word_start(const char *s, int i) {
+static bool fuzzy_word_start(Str s, ptrdiff_t i) {
     if (i == 0) return true;
-    unsigned char a = (unsigned char)s[i - 1], b = (unsigned char)s[i];
+    unsigned char a = (unsigned char)s.ptr[i - 1], b = (unsigned char)s.ptr[i];
     if (!fuzzy_is_alnum(a) && fuzzy_is_alnum(b)) return true;
     if (a >= 'a' && a <= 'z' && b >= 'A' && b <= 'Z') return true; // camelCase
     if (!(a >= '0' && a <= '9') && b >= '0' && b <= '9') return true;
@@ -234,27 +233,25 @@ static char fuzzy_lower(char c) {
     return c >= 'A' && c <= 'Z' ? (char)(c - 'A' + 'a') : c;
 }
 
-// Whether q (lowercase) is anywhere in the first n bytes of s, ignoring case.
-static bool fuzzy_contains(const char *s, int n, const char *q) {
-    int m = (int)strlen(q);
-    for (int i = 0; i + m <= n; i++) {
-        int k = 0;
-        while (k < m && fuzzy_lower(s[i + k]) == q[k]) k++;
-        if (k == m) return true;
+// Whether q (lowercase) is anywhere in s, ignoring case.
+static bool fuzzy_contains(Str s, Str q) {
+    for (ptrdiff_t i = 0; i + q.len <= s.len; i++) {
+        ptrdiff_t k = 0;
+        while (k < q.len && fuzzy_lower(s.ptr[i + k]) == q.ptr[k]) k++;
+        if (k == q.len) return true;
     }
     return false;
 }
 
-// How well `q` (lowercase, no spaces) matches the first `n` bytes of `s`,
-// or -1 if it doesn't. Each letter of q must be found in s in order, at
+// How well `q` (lowercase, no spaces) matches `s`, or -1 if it doesn't. Each letter of q must be found in s in order, at
 // the start of a word or right after the letter before it. Runs of
 // letters score more than letters scattered over words, and starting at
 // the very start of s more than anywhere else. If that fails, q anywhere
 // in s scores 1.
-static int fuzzy_score(const char *s, int n, const char *q) {
-    int m = (int)strlen(q);
-    if (m == 0) return 0;
-    if (m > n || n > 255) return -1;
+static int fuzzy_score(Str s, Str q) {
+    if (q.len == 0) return 0;
+    if (q.len > s.len || s.len > 255) return -1;
+    int m = (int)q.len, n = (int)s.len;
 
     // prev[j]: the best score with the previous letter of q at s[j] (-1: can't).
     int buf[2][256];
@@ -263,7 +260,7 @@ static int fuzzy_score(const char *s, int n, const char *q) {
         int best_before = -1; // best of prev[0 .. j-1]
         for (int j = 0; j < n; j++) {
             cur[j] = -1;
-            if (fuzzy_lower(s[j]) == q[k]) {
+            if (fuzzy_lower(s.ptr[j]) == q.ptr[k]) {
                 bool start = fuzzy_word_start(s, j);
                 if (k == 0) {
                     if (start) cur[j] = j == 0 ? 3 : 2;
@@ -279,15 +276,15 @@ static int fuzzy_score(const char *s, int n, const char *q) {
     int best = -1;
     for (int j = 0; j < n; j++) best = SDL_max(best, prev[j]);
     if (best >= 0) return best;
-    return fuzzy_contains(s, n, q) ? 1 : -1;
+    return fuzzy_contains(s, q) ? 1 : -1;
 }
 
 // The query as fuzzy_score wants it: lowercase, spaces dropped.
-static void palette_squeeze(char *out, size_t size, const char *s, int len) {
+static void palette_squeeze(char *out, size_t size, Str s) {
     size_t n = 0;
-    for (int i = 0; i < len && n + 1 < size; i++) {
-        if (s[i] == ' ' || s[i] == '\t') continue;
-        out[n++] = fuzzy_lower(s[i]);
+    for (ptrdiff_t i = 0; i < s.len && n + 1 < size; i++) {
+        if (str_is_space(s.ptr[i])) continue;
+        out[n++] = fuzzy_lower(s.ptr[i]);
     }
     out[n] = 0;
 }
@@ -300,27 +297,24 @@ typedef struct {
     int  word_count;
 } PaletteQuery;
 
-static PaletteQuery palette_query(const char *s, int len) {
+static PaletteQuery palette_query(Str s) {
     PaletteQuery pq = {};
-    palette_squeeze(pq.q, sizeof(pq.q), s, len);
-    for (int i = 0; i < len && pq.word_count < 8; ) {
-        while (i < len && s[i] == ' ') i++;
-        int start = i;
-        while (i < len && s[i] != ' ') i++;
-        if (i > start) palette_squeeze(pq.words[pq.word_count++], sizeof(pq.words[0]), s + start, i - start);
+    palette_squeeze(pq.q, sizeof(pq.q), s);
+    for (Str word; pq.word_count < 8 && (word = str_chop_word(&s)).len > 0; ) {
+        palette_squeeze(pq.words[pq.word_count++], sizeof(pq.words[0]), word);
     }
     return pq;
 }
 
-// How well the query matches the first n bytes of s: all of it in order
+// How well the query matches s: all of it in order
 // (fuzzy_score), or else each of its words somewhere, in any order
 // ("zoom reset" for "Reset zoom"), which scores less. -1: no match.
-static int palette_text_score(const char *s, int n, const PaletteQuery *pq) {
-    int score = fuzzy_score(s, n, pq->q);
+static int palette_text_score(Str s, const PaletteQuery *pq) {
+    int score = fuzzy_score(s, str_from_cstr(pq->q));
     if (score >= 0 || pq->word_count < 2) return score;
     score = 0;
     for (int k = 0; k < pq->word_count; k++) {
-        int w = fuzzy_score(s, n, pq->words[k]);
+        int w = fuzzy_score(s, str_from_cstr(pq->words[k]));
         if (w < 0) return -1;
         score += w;
     }
@@ -331,30 +325,28 @@ static int palette_text_score(const char *s, int n, const PaletteQuery *pq) {
 // other words, and for a recent file the whole path.
 static PaletteMatch palette_score(const PaletteItem *it, const PaletteQuery *pq) {
     PaletteMatch best = { .score = -1 };
-    int s = palette_text_score(it->name, (int)strlen(it->name), pq);
+    int s = palette_text_score(str_from_cstr(it->name), pq);
     if (s >= 0) best.score = s + 2;
-    if (it->path && best.score < 0 && fuzzy_contains(it->path, (int)strlen(it->path), pq->q)) best.score = 1;
-    for (const char *w = it->also; w && *w; ) {
-        while (*w == ' ' || *w == ',') w++;
-        const char *end = w;
-        while (*end && *end != ',') end++;
-        int sc = palette_text_score(w, (int)(end - w), pq);
-        if (sc > best.score) best = (PaletteMatch){ .score = sc, .why = w, .why_len = (int)(end - w) };
-        w = end;
+    if (it->path && best.score < 0 && fuzzy_contains(str_from_cstr(it->path), str_from_cstr(pq->q))) best.score = 1;
+    for (Str also = it->also ? str_from_cstr(it->also) : (Str){}; also.len > 0; ) {
+        Str w = str_trim_left(str_chop_by_delim(&also, ','));
+        if (w.len == 0) continue;
+        int sc = palette_text_score(w, pq);
+        if (sc > best.score) best = (PaletteMatch){ .score = sc, .why = w };
     }
     return best;
 }
 
 // "42", "p 42", "page 42", "go to 42": the page number, or 0.
-static int palette_page_number(const char *q, int len) {
-    while (len > 0 && q[len - 1] == ' ') len--;
-    int end = len;
-    while (len > 0 && q[len - 1] >= '0' && q[len - 1] <= '9') len--;
-    if (len == end || end - len > 9) return 0;
-    int n = atoi(q + len);
+static int palette_page_number(Str q) {
+    while (q.len > 0 && q.ptr[q.len - 1] == ' ') q.len--;
+    ptrdiff_t start = q.len;
+    while (start > 0 && q.ptr[start - 1] >= '0' && q.ptr[start - 1] <= '9') start--;
+    int n;
+    if (start == q.len || q.len - start > 9 || !str_to_int((Str){ q.ptr + start, q.len - start }, &n)) return 0;
     char before[256];
-    palette_squeeze(before, sizeof(before), q, len);
-    if (before[0] && fuzzy_score("go to page", 10, before) < 2) return 0;
+    palette_squeeze(before, sizeof(before), (Str){ q.ptr, start });
+    if (before[0] && fuzzy_score(S("go to page"), str_from_cstr(before)) < 2) return 0;
     return n;
 }
 
@@ -365,9 +357,10 @@ static void palette_refresh(Palette *p) {
     p->list_scroll = 0;
     p->match_count = 0;
 
-    PaletteQuery pq = palette_query(p->query, p->query_len);
+    Str query = { p->query, p->query_len };
+    PaletteQuery pq = palette_query(query);
 
-    int n = palette_page_number(p->query, p->query_len);
+    int n = palette_page_number(query);
     if (p->page_count > 0 && n >= 1 && n <= p->page_count) {
         snprintf(p->goto_name, sizeof(p->goto_name), "Go to page %d", n);
         PaletteItem *it = &p->items[p->item_count];
@@ -761,10 +754,10 @@ static void palette_render(Palette *p, SDL_Renderer *renderer, PaletteLayout l, 
             char name[512];
             ui_ellipsize(name, sizeof(name), it->name, SDL_max(0.0f, right - keys_w - pad * 2.0f - x), size);
             x = ui_draw_text(dev, name, -1, x, baseline, size, theme.text);
-            if (m->why) {
+            if (m->why.ptr) {
                 // Why it's here: the other word for it that matched.
                 char why[160];
-                snprintf(why, sizeof(why), "  (%.*s)", SDL_min(m->why_len, 120), m->why);
+                snprintf(why, sizeof(why), "  (%.*s)", (int)SDL_min(m->why.len, 120), m->why.ptr);
                 char shown[160];
                 ui_ellipsize(shown, sizeof(shown), why, SDL_max(0.0f, right - keys_w - pad * 2.0f - x), small);
                 ui_draw_text(dev, shown, -1, x, baseline, small, theme.dim);

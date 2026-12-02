@@ -77,6 +77,7 @@
 
 #define _DEFAULT_SOURCE // realpath, strcasecmp, dirent: POSIX bits hidden by -std=c23
 #include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -114,6 +115,7 @@ static bool in_flatpak(void) {
 }
 
 #include "arena.c"
+#include "str.c"
 #include "theme.c" // early: page rendering recolors for the dark theme
 
 // The app's identity on the desktop. APP_ID must match the .desktop file's

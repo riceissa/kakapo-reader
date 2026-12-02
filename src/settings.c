@@ -25,35 +25,35 @@ static bool settings_path(char *out, size_t size, bool create) {
 }
 
 // The mode called `name`, or `fallback` if none is.
-static enum theme_mode settings_parse_theme(const char *name, enum theme_mode fallback) {
+static enum theme_mode settings_parse_theme(Str name, enum theme_mode fallback) {
     for (int m = 0; m < (int)SDL_arraysize(THEME_MODE_NAMES); m++) {
-        if (strcmp(name, THEME_MODE_NAMES[m]) == 0) return (enum theme_mode)m;
+        if (str_eq(name, str_from_cstr(THEME_MODE_NAMES[m]))) return (enum theme_mode)m;
     }
-    fprintf(stderr, "warning: unknown theme in settings file: %s\n", name);
+    fprintf(stderr, "warning: unknown theme in settings file: " STR_FMT "\n", STR_ARG(name));
     return fallback;
 }
 
 static void settings_load(void) {
     char path[PATH_MAX];
     if (!settings_path(path, sizeof(path), false)) return;
-    FILE *f = fopen(path, "r");
-    if (!f) return; // nothing set yet
+    Arena scratch = {};
+    Str text;
+    if (!str_read_file(&scratch, path, &text)) return; // nothing set yet
 
-    char line[256];
-    while (fgets(line, sizeof(line), f)) {
-        line[strcspn(line, "\r\n")] = 0;
-        if (strncmp(line, "interface_theme ", 16) == 0) {
-            theme_ui_mode = settings_parse_theme(line + 16, theme_ui_mode);
-        } else if (strncmp(line, "document_theme ", 15) == 0) {
-            theme_doc_mode = settings_parse_theme(line + 15, theme_doc_mode);
-        } else if (strncmp(line, "skin ", 5) == 0) {
+    while (text.len > 0) {
+        Str line = str_chop_line(&text);
+        if (str_chop_prefix(&line, S("interface_theme "))) {
+            theme_ui_mode = settings_parse_theme(line, theme_ui_mode);
+        } else if (str_chop_prefix(&line, S("document_theme "))) {
+            theme_doc_mode = settings_parse_theme(line, theme_doc_mode);
+        } else if (str_chop_prefix(&line, S("skin "))) {
             int k = 0;
-            while (k < SKIN_COUNT && strcmp(line + 5, SKIN_NAMES[k]) != 0) k++;
+            while (k < SKIN_COUNT && !str_eq(line, str_from_cstr(SKIN_NAMES[k]))) k++;
             if (k < SKIN_COUNT) theme_skin = (enum skin)k;
-            else fprintf(stderr, "warning: unknown skin in settings file: %s\n", line + 5);
+            else fprintf(stderr, "warning: unknown skin in settings file: " STR_FMT "\n", STR_ARG(line));
         }
     }
-    fclose(f);
+    arena_release(&scratch);
 }
 
 static void settings_save(void) {

@@ -95,42 +95,50 @@ static void history_load(void) {
     history_loaded = true;
     char path[PATH_MAX];
     if (!history_path(path, sizeof(path))) return;
-    FILE *f = fopen(path, "r");
-    if (!f) return; // no history yet
+    Arena scratch = {};
+    Str text;
+    if (!str_read_file(&scratch, path, &text)) return; // no history yet
 
-    char line[PATH_MAX + 256];
     bool last_kept = false; // a "host" line belongs to the file line before it
-    while (fgets(line, sizeof(line), f)) {
-        line[strcspn(line, "\r\n")] = 0;
-        if (strncmp(line, "host /", 6) == 0) {
-            if (last_kept && !history[history_count - 1].host) history[history_count - 1].host = strdup(line + 5);
+    while (text.len > 0) {
+        Str line = str_chop_line(&text);
+        Str host = line;
+        if (str_chop_prefix(&host, S("host ")) && str_starts_with(host, S("/"))) {
+            if (last_kept && !history[history_count - 1].host) history[history_count - 1].host = str_dup(host);
             continue;
         }
         last_kept = false;
-        long long last;
-        int zoom_pct, page, sidebar, used = 0;
+        int64_t last;
+        int zoom_pct, page, sidebar, book = 0;
         float offset, center_x;
-        if (sscanf(line, "file %lld %d %d %f %f sidebar=%d %n", &last, &zoom_pct, &page, &offset, &center_x,
-                   &sidebar, &used) != 6 || used == 0 || !line[used]) {
+        if (!str_chop_prefix(&line, S("file ")) || !str_chop_int64(&line, &last) || !str_chop_int(&line, &zoom_pct) ||
+            !str_chop_int(&line, &page) || !str_chop_float(&line, &offset) || !str_chop_float(&line, &center_x)) {
             continue; // comment, blank or damaged line
         }
-        const char *file = line + used;
-        int book = 0, used2 = 0;
-        bool has_book = sscanf(file, "book=%d %n", &book, &used2) == 1 && used2 > 0;
-        if (has_book) file += used2;
-        if (!file[0] || history_find_path(file)) continue; // keep the first (most recent)
+        line = str_trim_left(line);
+        if (!str_chop_prefix(&line, S("sidebar=")) || !str_chop_int(&line, &sidebar)) continue;
+        line = str_trim_left(line);
+        bool has_book = str_chop_prefix(&line, S("book="));
+        if (has_book && !str_chop_int(&line, &book)) continue;
+        Str file = str_trim_left(line); // the rest of the line (it may have spaces)
+        if (file.len == 0) continue;
+        char *file_c = str_dup(file);
+        if (history_find_path(file_c)) { // keep the first (most recent)
+            free(file_c);
+            continue;
+        }
         if (history_count == history_cap) {
             history_cap = history_cap ? history_cap * 2 : 256;
             history = realloc(history, history_cap * sizeof(*history));
         }
         history[history_count++] = (HistoryEntry){
-            .path = strdup(file), .last_opened = last, .zoom_pct = zoom_pct, .page = page,
+            .path = file_c, .last_opened = last, .zoom_pct = zoom_pct, .page = page,
             .offset = offset, .center_x = center_x, .sidebar_open = sidebar != 0,
             .has_book_offset = has_book, .book_offset = book,
         };
         last_kept = true;
     }
-    fclose(f);
+    arena_release(&scratch);
 }
 
 // The real path behind document portal path `path`, as recorded while it

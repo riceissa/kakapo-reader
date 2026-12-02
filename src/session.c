@@ -81,14 +81,12 @@ static bool session_path(char *out, size_t size, bool create) {
     return session_path_in(SESSION_DIR, out, size, create);
 }
 
-// The session file to read: the current one, or else one saved under the
-// app's old name.
-static FILE *session_open_for_reading(void) {
+// The session file's text, into arena a: the current one, or else one
+// saved under the app's old name. False if there's neither.
+[[nodiscard]] static bool session_read(Arena *a, Str *text) {
     char path[PATH_MAX];
-    FILE *f = nullptr;
-    if (session_path_in(SESSION_DIR, path, sizeof(path), false)) f = fopen(path, "r");
-    if (!f && session_path_in(SESSION_LEGACY_DIR, path, sizeof(path), false)) f = fopen(path, "r");
-    return f;
+    if (session_path_in(SESSION_DIR, path, sizeof(path), false) && str_read_file(a, path, text)) return true;
+    return session_path_in(SESSION_LEGACY_DIR, path, sizeof(path), false) && str_read_file(a, path, text);
 }
 
 // The window as it should be restored. normal_w/h is the size when not
@@ -180,21 +178,23 @@ static void session_save(SessionWindow win) {
 // created; the tabs are opened afterwards by session_load). Leaves `win` as
 // is for lines that aren't there.
 static void session_load_window(SessionWindow *win) {
-    FILE *f = session_open_for_reading();
-    if (!f) return;
-    char line[PATH_MAX + 256];
-    while (fgets(line, sizeof(line), f)) {
+    Arena scratch = {};
+    Str text;
+    if (!session_read(&scratch, &text)) return;
+    while (text.len > 0) {
+        Str line = str_chop_line(&text);
         int w, h, maximized, sidebar_w;
-        if (sscanf(line, "window %d %d %d", &w, &h, &maximized) == 3) {
+        if (str_chop_prefix(&line, S("window ")) && str_chop_int(&line, &w) && str_chop_int(&line, &h) &&
+            str_chop_int(&line, &maximized)) {
             // Guard against a corrupt or hand-edited file making a useless window.
             win->normal_w  = SDL_clamp(w, 200, 16384);
             win->normal_h  = SDL_clamp(h, 200, 16384);
             win->maximized = maximized != 0;
-        } else if (sscanf(line, "sidebar_width %d", &sidebar_w) == 1) {
+        } else if (str_chop_prefix(&line, S("sidebar_width ")) && str_chop_int(&line, &sidebar_w)) {
             win->sidebar_w = SDL_clamp((float)sidebar_w, SIDEBAR_MIN_W_PX, 4096.0f);
         }
     }
-    fclose(f);
+    arena_release(&scratch);
 }
 
 // Try again to open missing reader r's document (see Reader.missing), and
@@ -224,19 +224,25 @@ static void session_load_window(SessionWindow *win) {
 // Open one pane from its fields ("<zoom %> <page> ... <path>"). If the
 // file can't be opened, the pane is kept as a missing one (with a
 // warning); nullptr only for a line that makes no sense.
-static Pane *session_open_pane(const char *fields) {
-    int zoom_pct, page, used = 0;
+static Pane *session_open_pane(Str fields) {
+    Str rest = fields;
+    int zoom_pct, page;
     float offset, center_x;
-    if (sscanf(fields, "%d %d %f %f %n", &zoom_pct, &page, &offset, &center_x, &used) != 4 || used == 0) {
-        fprintf(stderr, "warning: bad pane in session file: %s\n", fields);
+    if (!str_chop_int(&rest, &zoom_pct) || !str_chop_int(&rest, &page) || !str_chop_float(&rest, &offset) ||
+        !str_chop_float(&rest, &center_x)) {
+        fprintf(stderr, "warning: bad pane in session file: " STR_FMT "\n", STR_ARG(fields));
         return nullptr;
     }
-    const char *doc_path = fields + used;
-    int sidebar_open = 0, used2 = 0;
-    if (sscanf(doc_path, "sidebar=%d %n", &sidebar_open, &used2) == 1 && used2 > 0) doc_path += used2;
+    rest = str_trim_left(rest);
+    int sidebar_open = 0;
+    if (str_chop_prefix(&rest, S("sidebar=")) && !str_chop_int(&rest, &sidebar_open)) {
+        fprintf(stderr, "warning: bad pane in session file: " STR_FMT "\n", STR_ARG(fields));
+        return nullptr;
+    }
+    Str doc_path = str_trim_left(rest); // the rest of the line (it may have spaces)
 
     Reader *r = calloc(1, sizeof(*r));
-    snprintf(r->path, sizeof(r->path), "%s", doc_path);
+    snprintf(r->path, sizeof(r->path), STR_FMT, STR_ARG(doc_path));
     r->missing = true; // until it opens
     r->spot.zoom_pct     = zoom_percent(zoom_from_percent(zoom_pct));
     r->spot.page         = SDL_max(page, 0);
@@ -254,26 +260,25 @@ static Pane *session_open_pane(const char *fields) {
 // children from the lines that follow. Panes that can't be reopened drop
 // out; a split left with one child is just that child, and with none,
 // nullptr.
-static Pane *session_read_split(FILE *f, const char *fields, int depth) {
-    char how = 0;
-    float ratio = 0.5f;
-    if (sscanf(fields, " %c %f", &how, &ratio) != 2 || (how != 'h' && how != 'v') || depth > 32) {
-        fprintf(stderr, "warning: bad split in session file: %s\n", fields);
+static Pane *session_read_split(Str *text, Str fields, int depth) {
+    Str rest = fields;
+    Str how = str_chop_word(&rest);
+    float ratio;
+    if (!(str_eq(how, S("h")) || str_eq(how, S("v"))) || !str_chop_float(&rest, &ratio) || depth > 32) {
+        fprintf(stderr, "warning: bad split in session file: " STR_FMT "\n", STR_ARG(fields));
         return nullptr;
     }
     Pane *child[2] = {};
-    for (int k = 0; k < 2; k++) {
-        char line[PATH_MAX + 256];
-        if (!fgets(line, sizeof(line), f)) break;
-        line[strcspn(line, "\r\n")] = 0;
-        if      (strncmp(line, "split ", 6) == 0) child[k] = session_read_split(f, line + 6, depth + 1);
-        else if (strncmp(line, "pane ", 5) == 0)  child[k] = session_open_pane(line + 5);
-        else fprintf(stderr, "warning: expected a pane in session file: %s\n", line);
+    for (int k = 0; k < 2 && text->len > 0; k++) {
+        Str line = str_chop_line(text);
+        if      (str_chop_prefix(&line, S("split "))) child[k] = session_read_split(text, line, depth + 1);
+        else if (str_chop_prefix(&line, S("pane ")))  child[k] = session_open_pane(line);
+        else fprintf(stderr, "warning: expected a pane in session file: " STR_FMT "\n", STR_ARG(line));
     }
     if (!child[0] || !child[1]) return child[0] ? child[0] : child[1];
 
     Pane *p = calloc(1, sizeof(*p));
-    p->split = how == 'h' ? SPLIT_H : SPLIT_V;
+    p->split = how.ptr[0] == 'h' ? SPLIT_H : SPLIT_V;
     p->ratio = SDL_clamp(ratio, 0.05f, 0.95f);
     p->child[0] = child[0];
     p->child[1] = child[1];
@@ -284,38 +289,35 @@ static Pane *session_read_split(FILE *f, const char *fields, int depth) {
 // Open the tabs from the last session. Files that can't be opened are
 // kept as missing panes, with a warning.
 static void session_load(void) {
-    FILE *f = session_open_for_reading();
-    if (!f) return; // first run
+    Arena scratch = {};
+    Str text;
+    if (!session_read(&scratch, &text)) return; // first run
 
     int saved_active = 0;
     int saved_mru[MAX_TABS], saved_mru_count = 0;
     int new_index[MAX_TABS]; // saved tab number -> index in tabs[], or -1
     int saved_tabs = 0;
 
-    char line[PATH_MAX + 256];
-    while (fgets(line, sizeof(line), f)) {
-        line[strcspn(line, "\r\n")] = 0;
-
-        if (strncmp(line, "active ", 7) == 0) {
-            saved_active = atoi(line + 7);
-        } else if (strncmp(line, "mru", 3) == 0) {
-            char *p = line + 3;
-            int value, used;
-            while (saved_mru_count < MAX_TABS && sscanf(p, "%d%n", &value, &used) == 1) {
-                saved_mru[saved_mru_count++] = value;
-                p += used;
-            }
-        } else if (strncmp(line, "tab ", 4) == 0 && saved_tabs < MAX_TABS) {
+    while (text.len > 0) {
+        Str line = str_chop_line(&text);
+        if (str_chop_prefix(&line, S("active "))) {
+            if (!str_chop_int(&line, &saved_active)) saved_active = 0;
+        } else if (str_chop_prefix(&line, S("mru"))) {
+            int value;
+            while (saved_mru_count < MAX_TABS && str_chop_int(&line, &value)) saved_mru[saved_mru_count++] = value;
+        } else if (saved_tabs < MAX_TABS && str_chop_prefix(&line, S("tab "))) {
             int idx = saved_tabs++;
             new_index[idx] = -1;
             Pane *root = nullptr;
             int focus = 0;
-            if (strncmp(line + 4, "split ", 6) == 0) {
-                const char *f_at = strstr(line + 10, "focus=");
-                if (f_at) focus = atoi(f_at + 6);
-                root = session_read_split(f, line + 10, 0);
+            if (str_chop_prefix(&line, S("split "))) {
+                // "<h|v> <ratio> focus=<n>": the split reads the first two.
+                for (Str rest = line, word; (word = str_chop_word(&rest)).len > 0; ) {
+                    if (str_chop_prefix(&word, S("focus=")) && !str_to_int(word, &focus)) focus = 0;
+                }
+                root = session_read_split(&text, line, 0);
             } else {
-                root = session_open_pane(line + 4);
+                root = session_open_pane(line);
             }
             if (!root) continue;
             int i = tab_count++;
@@ -324,7 +326,7 @@ static void session_load(void) {
             new_index[idx] = i;
         }
     }
-    fclose(f);
+    arena_release(&scratch);
     if (tab_count == 0) return;
 
     // Rebuild the MRU order from the saved one, skipping tabs that didn't

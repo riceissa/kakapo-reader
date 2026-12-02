@@ -2919,6 +2919,67 @@ TEST(session_restores_tabs_panes_and_places) {
     CHECK_INT(active_tab, 1);
 }
 
+// Files edited by hand (or on Windows): "\r\n" line ends, paths with
+// spaces, extra spaces, and damaged lines, which are skipped.
+TEST(hand_edited_session_history_and_settings_files_are_read) {
+    const char *spaced = out_file("my books/a  b.pdf"); // two spaces
+    make_link(spaced, doc("sample.pdf"));
+    char text[PATH_MAX * 8];
+    snprintf(text, sizeof(text),
+             "# edited by hand\r\n"
+             "window 700 500 0\r\n"
+             "active 3\r\n"
+             "mru 3 1 2\r\n"
+             "tab 100 2x 0.00 306.00 sidebar=0 %s\r\n"    // damaged: tab 0 is skipped
+             "tab 100 0 0.00 306.00 sidebar=0 %s\r\n"     // 1: labels
+             "tab split h 0.3000 focus=1\r\n"             // 2: a split
+             "pane 100 1 0.00 306.00 sidebar=0 %s\r\n"
+             "pane 100 2 0.00 306.00 %s\r\n"              // no sidebar=, as saved by old versions
+             "tab  150   3 10.00 306.00  sidebar=1  %s\r\n", // 3: the spaced path
+             doc("sample.pdf"), doc("labels.pdf"), doc("sample.pdf"), doc("labels.pdf"), spaced);
+    write_file(session_file(), text);
+    snprintf(text, sizeof(text),
+             "file 2000 125 nan 0.00 0.00 sidebar=0 %s\r\n"        // damaged, though the most recent
+             "file 1000 200 2 0.00 0.00 sidebar=1 book=-3 %s\r\n",
+             doc("wide.pdf"), doc("wide.pdf"));
+    write_file(history_file(), text);
+    write_file(settings_file(), "interface_theme dark\r\ndocument_theme light\r\nskin nonsense\r\n");
+
+    launch(doc("wide.pdf"));
+    CHECK(theme.dark);
+    CHECK(!doc_theme.dark);
+    CHECK_INT(theme_skin, SKIN_DEFAULT); // the unknown one is ignored
+    CHECK_INT(tab_count, 4);
+    int w, h;
+    SDL_GetWindowSize(window(), &w, &h);
+    CHECK_INT(w, 700);
+    CHECK_INT(h, 500);
+
+    // wide.pdf, from the history's good line.
+    CHECK_STR(tab_name(active_tab), "wide.pdf");
+    CHECK_INT(current_page(), 2);
+    CHECK_INT(zoom_percent(reader()->zoom), 200);
+    CHECK(reader()->sidebar_open);
+    CHECK(reader()->has_book_offset);
+    CHECK_INT(reader()->book_offset, -3);
+
+    CHECK_STR(tab_name(0), "labels.pdf");
+    CHECK_INT(pane_count(tabs[1].root), 2);
+    CHECK_INT(tabs[1].root->split, SPLIT_H);
+    CHECK(tabs[1].focus == tabs[1].root->child[1]);
+    alt(SDL_SCANCODE_2);
+    CHECK_STR(reader()->path, doc("labels.pdf"));
+    CHECK_INT(current_page(), 2);
+
+    alt(SDL_SCANCODE_3);
+    CHECK_STR(tab_name(2), "a  b.pdf");
+    CHECK_STR(reader()->path, spaced);
+    CHECK(!reader()->missing);
+    CHECK_INT(current_page(), 3);
+    CHECK_INT(zoom_percent(reader()->zoom), 150);
+    CHECK(reader()->sidebar_open);
+}
+
 // --- Documents missing at startup ------------------------------------------------
 //
 // A file in the session that can't be opened (on a drive that isn't
@@ -3527,7 +3588,7 @@ TEST(palette_matches_fuzzily_and_by_other_words) {
     // Other words for things, and which one matched is shown.
     type("bookmark");
     CHECK_STR(palette_first(), "Mark this spot");
-    CHECK(palette.matches[0].why && strncmp(palette.matches[0].why, "bookmark", 8) == 0);
+    CHECK(str_eq(palette.matches[0].why, S("bookmark")));
     key(SDL_SCANCODE_HOME, 0);
     key(SDL_SCANCODE_DELETE, 0); // "ookmark": a substring of "bookmark"
     CHECK_STR(palette_first(), "Mark this spot");
@@ -3923,6 +3984,7 @@ static const Test TESTS[] = {
     T_(open_dialog_dims_the_document_behind_it),
     T_(ctrl_p_quick_opens_recently_read_files),
     T_(session_restores_tabs_panes_and_places),
+    T_(hand_edited_session_history_and_settings_files_are_read),
     T_(ctrl_r_and_f5_reload_a_changed_file_where_it_was),
     T_(reloading_a_file_reloads_every_pane_showing_it),
     T_(a_file_missing_at_startup_keeps_its_tab_until_ctrl_r_opens_it),
