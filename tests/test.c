@@ -70,13 +70,24 @@ static void        test_run_display_list(fz_context *ctx, fz_display_list *list,
 // allocator that fills memory with 0x41 before freeing it, so code that
 // uses memory MuPDF already freed reads garbage and crashes, instead of
 // working by luck because nothing has reused the block yet.
-static void *test_fz_malloc(void *user, size_t size) { return malloc(size); }
+//
+// fz_allocs_left > 0 makes every allocation after that many fail (MuPDF
+// retries a failed one after freeing what it can), on this thread only,
+// until it's set to 0: to see how the reader copes when MuPDF fails.
+static thread_local int fz_allocs_left;
+static bool fz_alloc_fails(void) {
+    if (fz_allocs_left == 1) return true;
+    if (fz_allocs_left > 1) fz_allocs_left--;
+    return false;
+}
+static void *test_fz_malloc(void *user, size_t size) { return fz_alloc_fails() ? nullptr : malloc(size); }
 static void  test_fz_free(void *user, void *p) {
     if (p) memset(p, 0x41, malloc_usable_size(p));
     __asm__ volatile("" ::: "memory"); // or the compiler drops the memset as a dead store
     free(p);
 }
 static void *test_fz_realloc(void *user, void *old, size_t size) {
+    if (fz_alloc_fails()) return nullptr;
     if (!old) return malloc(size);
     size_t old_size = malloc_usable_size(old);
     void  *p        = malloc(size);
@@ -824,7 +835,7 @@ static Menu context_menu_at(SDL_FPoint p) {
     PaneGeometry g = geometry();
     bool on_page = false;
     TextPos pos = reader_hit_test(r, p.x - (float)g.view.x, p.y - (float)g.view.y, g.view.w, &on_page);
-    char *selected = r->has_selection ? reader_selection_text(r, false) : nullptr;
+    char *selected = reader_selection_text_or_log(r, false);
     fz_link *link = on_page ? reader_link_at(r, pos) : nullptr;
     Menu m = {};
     menu_open_context(&m, p.x, p.y, r, selected, link, tab()->root->split != SPLIT_NONE);
@@ -1657,6 +1668,39 @@ TEST(ctrl_c_copies_lines_joined_into_paragraphs) {
     CHECK_CONTAINS(text, "offshore islands.\n\nEvery surviving bird");
     CHECK_CONTAINS(text, "closely. The recovery");
     CHECK_CONTAINS(text, "trees fruit.\n\n1. apples\n2. pears\n3. plums");
+}
+
+// When MuPDF fails partway through (here: running out of memory at each
+// allocation in turn), getting the selected text says so, instead of
+// looking like nothing is selected, and leaves the page's text as it was.
+TEST(getting_the_selected_text_reports_mupdf_errors) {
+    launch(doc("sample.pdf"));
+    Reader *r = reader();
+    char *text;
+    char err[256] = "";
+    CHECK(reader_selection_text(r, false, &text, err, sizeof(err)));
+    CHECK(text == nullptr); // nothing selected: not an error
+
+    show(2, 0);
+    drag(text_start(2, "The kakapo"), text_end(2, "offshore islands."));
+    for (int raw = 0; raw <= 1; raw++) {
+        int failures = 0;
+        for (int n = 1; n < 10000; n++) {
+            err[0] = 0;
+            fz_allocs_left = n;
+            bool ok = reader_selection_text(r, raw, &text, err, sizeof(err));
+            fz_allocs_left = 0;
+            if (ok) break;
+            failures++;
+            CHECK(text == nullptr);
+            CHECK(err[0] != 0);
+        }
+        CHECK(failures > 1); // it allocates more than its buffer
+        CHECK(text != nullptr);
+        if (!raw) CHECK_STR(text, PARAGRAPH_ONE); // the characters were put back
+        else CHECK_CONTAINS(text, "short lived com-\nmercial trade");
+        free(text);
+    }
 }
 
 static bool is_selected(uint32_t c) { // the translucent blue over white paper
@@ -3930,6 +3974,7 @@ static const Test TESTS[] = {
     T_(search_scrolls_sideways_to_a_match),
     T_(search_starts_from_where_you_are),
     T_(ctrl_c_copies_lines_joined_into_paragraphs),
+    T_(getting_the_selected_text_reports_mupdf_errors),
     T_(double_click_selects_a_word_and_triple_click_a_line),
     T_(selection_goes_across_pages),
     T_(dragging_off_the_text_pans),

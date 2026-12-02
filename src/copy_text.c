@@ -51,23 +51,29 @@ static void collect_lines(fz_context *ctx, PageLines *pl, fz_stext_block *block)
     }
 }
 
-// Which characters are selected, as indices in reading order (lo..hi, or
-// false if none). The page must have at most SELECT_CODE_COUNT. mupdf decides, so the copy matches the highlight
+// Which characters are selected, as indices in reading order: lo..hi,
+// with *found false if none are. The page must have at most
+// SELECT_CODE_COUNT. mupdf decides, so the copy matches the highlight
 // exactly: every character is renumbered with a private-use code point
 // (planes 15 and 16, 131072 of them), fz_copy_selection returns the
 // selected ones, and their numbers are read back out of its text. The
-// characters get their real values back before returning.
+// characters get their real values back before returning. False if mupdf
+// failed (err says why).
 constexpr int SELECT_CODE_BASE = 0xF0000;
 constexpr int SELECT_CODE_COUNT = 0x110000 - SELECT_CODE_BASE;
 
-[[nodiscard]] static bool selected_range(fz_context *ctx, fz_stext_page *stext, const PageLines *pl,
-                                         fz_point a, fz_point b, int *lo, int *hi) {
-    if (pl->chars == 0) return false;
-    int *saved = fz_malloc_array(ctx, pl->chars, int);
+[[nodiscard]] static bool selected_range(fz_context *ctx, fz_stext_page *stext, const PageLines *pl, fz_point a,
+                                         fz_point b, bool *found, int *lo, int *hi, char *err, size_t err_size) {
+    *found = false;
+    if (pl->chars == 0) return true;
+    int *saved = nullptr;
     char *text = nullptr;
-    bool found = false;
+    bool ok = true;
+    fz_var(saved);
     fz_var(text);
+    fz_var(ok);
     fz_try(ctx) {
+        saved = fz_malloc_array(ctx, pl->chars, int);
         int k = 0;
         for (int i = 0; i < pl->count; i++) {
             for (fz_stext_char *ch = pl->items[i].line->first_char; ch; ch = ch->next, k++) {
@@ -78,27 +84,32 @@ constexpr int SELECT_CODE_COUNT = 0x110000 - SELECT_CODE_BASE;
         text = fz_copy_selection(ctx, stext, a, b, 0);
     }
     fz_always(ctx) {
-        int k = 0;
-        for (int i = 0; i < pl->count; i++) {
-            for (fz_stext_char *ch = pl->items[i].line->first_char; ch; ch = ch->next, k++) ch->c = saved[k];
+        if (saved) { // all renumbered, or none if this failed
+            int k = 0;
+            for (int i = 0; i < pl->count; i++) {
+                for (fz_stext_char *ch = pl->items[i].line->first_char; ch; ch = ch->next, k++) ch->c = saved[k];
+            }
+            fz_free(ctx, saved);
         }
-        fz_free(ctx, saved);
     }
     fz_catch(ctx) {
-        fz_rethrow(ctx);
+        snprintf(err, err_size, "%s", fz_caught_message(ctx));
+        ok = false;
+        fz_ignore_error(ctx); // passed on in err
     }
+    if (!ok) return false;
 
     for (const char *s = text; *s;) {
         int c;
         s += fz_chartorune(&c, s);
         if (c < SELECT_CODE_BASE) continue; // the newlines it adds
         int k = c - SELECT_CODE_BASE;
-        if (!found) *lo = k;
+        if (!*found) *lo = k;
         *hi = k;
-        found = true;
+        *found = true;
     }
     fz_free(ctx, text);
-    return found;
+    return true;
 }
 
 static float char_x0(const fz_stext_char *ch) { return SDL_min(ch->quad.ul.x, ch->quad.ll.x); }
@@ -276,9 +287,13 @@ static void append_line_break(fz_context *ctx, fz_buffer *buf, const PageLines *
 
 // Append the selected text of one page to buf, its lines joined as above.
 // Starts with a newline if buf already has text (an earlier page's).
-static void copy_page_joined(fz_context *ctx, fz_stext_page *stext, fz_point a, fz_point b, fz_buffer *buf) {
+// False if mupdf failed (err says why).
+[[nodiscard]] static bool copy_page_joined(fz_context *ctx, fz_stext_page *stext, fz_point a, fz_point b,
+                                           fz_buffer *buf, char *err, size_t err_size) {
     PageLines pl = {};
+    bool ok = true;
     fz_var(pl); // collect_lines grows pl.items, which fz_always frees
+    fz_var(ok);
     fz_try(ctx) {
         collect_lines(ctx, &pl, stext->first_block);
         if (pl.chars > SELECT_CODE_COUNT) { // too many to number: copy line for line
@@ -288,8 +303,13 @@ static void copy_page_joined(fz_context *ctx, fz_stext_page *stext, fz_point a, 
             fz_free(ctx, text);
             break;
         }
+        bool found;
         int lo, hi;
-        if (!selected_range(ctx, stext, &pl, a, b, &lo, &hi)) break;
+        if (!selected_range(ctx, stext, &pl, a, b, &found, &lo, &hi, err, err_size)) {
+            ok = false;
+            break;
+        }
+        if (!found) break;
 
         Piece prev = {};
         int k = 0; // index of the line's first character
@@ -326,6 +346,9 @@ static void copy_page_joined(fz_context *ctx, fz_stext_page *stext, fz_point a, 
         fz_free(ctx, pl.items);
     }
     fz_catch(ctx) {
-        fz_rethrow(ctx);
+        snprintf(err, err_size, "%s", fz_caught_message(ctx));
+        ok = false;
+        fz_ignore_error(ctx); // passed on in err
     }
+    return ok;
 }

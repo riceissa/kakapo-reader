@@ -897,19 +897,21 @@ static void reader_draw_selection(Reader *r, SDL_Renderer *renderer, int i, floa
 
 // The selected text: with lines joined into paragraphs (see copy_text.c),
 // or with raw set, line for line as on the page. Pages are joined with a
-// newline. malloc'd; nullptr if nothing is selected or on an error.
-static char *reader_selection_text(Reader *r, bool raw) {
-    if (!r->has_selection) return nullptr;
+// newline. *out is malloc'd, or nullptr if nothing is selected. False if
+// mupdf failed (err says why); *out is nullptr then too.
+[[nodiscard]] static bool reader_selection_text(Reader *r, bool raw, char **out, char *err, size_t err_size) {
+    *out = nullptr;
+    if (!r->has_selection) return true;
     int first = SDL_min(r->sel_anchor.page, r->sel_head.page);
     int last  = SDL_max(r->sel_anchor.page, r->sel_head.page);
 
     fz_context *ctx = r->ctx;
     fz_buffer *buf = nullptr;
     char *text = nullptr;
-    char *result = nullptr;
+    bool ok = true;
     fz_var(buf);
     fz_var(text);
-    fz_var(result);
+    fz_var(ok);
     fz_try(ctx) {
         buf = fz_new_buffer(ctx, 1024);
         for (int i = first; i <= last; i++) {
@@ -917,7 +919,10 @@ static char *reader_selection_text(Reader *r, bool raw) {
             fz_stext_page *stext = reader_get_stext(r, i);
             if (!stext || !reader_selection_on_page(r, i, &a, &b)) continue;
             if (!raw) {
-                copy_page_joined(ctx, stext, a, b, buf);
+                if (!copy_page_joined(ctx, stext, a, b, buf, err, err_size)) {
+                    ok = false;
+                    break;
+                }
                 continue;
             }
             text = fz_copy_selection(ctx, stext, a, b, 0);
@@ -926,22 +931,34 @@ static char *reader_selection_text(Reader *r, bool raw) {
             fz_free(ctx, text);
             text = nullptr;
         }
-        result = strdup(fz_string_from_buffer(ctx, buf));
+        if (ok) *out = strdup(fz_string_from_buffer(ctx, buf));
     }
     fz_always(ctx) {
         fz_free(ctx, text);
         fz_drop_buffer(ctx, buf);
     }
     fz_catch(ctx) {
-        fprintf(stderr, "error: could not get the selected text: %s\n", fz_caught_message(ctx));
-        fz_ignore_error(ctx); // reported above; tells mupdf it's handled
+        snprintf(err, err_size, "%s", fz_caught_message(ctx));
+        ok = false;
+        fz_ignore_error(ctx); // passed on in err
     }
-    return result;
+    return ok;
+}
+
+// The selected text, as reader_selection_text gives it, or nullptr if
+// nothing is selected or it couldn't be read (that's reported here).
+static char *reader_selection_text_or_log(Reader *r, bool raw) {
+    char *text;
+    char err[256];
+    if (!reader_selection_text(r, raw, &text, err, sizeof(err))) {
+        fprintf(stderr, "error: could not get the selected text: %s\n", err);
+    }
+    return text;
 }
 
 // Put the selected text on the clipboard (see reader_selection_text).
 static void reader_copy_selection(Reader *r, bool raw) {
-    char *text = reader_selection_text(r, raw);
+    char *text = reader_selection_text_or_log(r, raw);
     if (!text) return;
     if (!SDL_SetClipboardText(text)) {
         fprintf(stderr, "error: could not set clipboard: %s\n", SDL_GetError());
@@ -2619,7 +2636,7 @@ int main(int argc, char **argv) {
                             // The selection on one line, in the search box,
                             // starting from the selection itself: Enter goes
                             // on to the next match.
-                            char *text = reader_selection_text(reader, false);
+                            char *text = reader_selection_text_or_log(reader, false);
                             if (!text) break;
                             char q[sizeof(reader->search.query)];
                             int n = 0;
@@ -2809,7 +2826,7 @@ int main(int argc, char **argv) {
                     if (reader->has_selection && !(on_page && reader_selection_contains(reader, pos))) {
                         reader->has_selection = false;
                     }
-                    char *selected = reader->has_selection ? reader_selection_text(reader, false) : nullptr;
+                    char *selected = reader_selection_text_or_log(reader, false);
                     if (selected && !selected[0]) { free(selected); selected = nullptr; }
                     fz_link *link = on_page ? reader_link_at(reader, pos) : nullptr;
                     menu_open_context(&menu, bx, by, reader, selected, link, tab->root->split != SPLIT_NONE);
