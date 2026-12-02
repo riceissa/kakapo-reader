@@ -249,6 +249,42 @@ static void cache_drop_outdated(Reader *r) {
     }
 }
 
+// Give `copy` (a new pane on r's document, at r's scale) r's rendered
+// pages, so it shows them at once instead of rendering them all again,
+// which on a slow document (a scanned book) takes a while. Each texture
+// is copied on the GPU: a texture can't have two owners, since each
+// pane's cache drops its own.
+static void cache_copy(Reader *copy, const Reader *r) {
+    int n = 0;
+    for (int k = 0; k < PAGE_CACHE_MAX; k++) {
+        const PageTexture *t = &r->cache[k];
+        if (!cache_exact(r, t) || copy->scale != t->scale) continue;
+        PageTexture *slot = &copy->cache[n++];
+        *slot = (PageTexture){ .page = t->page, .w = t->w, .h = t->h, .scale = t->scale,
+                               .gen = copy->render_gen };
+        if (!t->texture) continue; // it failed to render: no need to try again either
+        SDL_Renderer *renderer = SDL_GetRendererFromTexture(t->texture);
+        SDL_Texture *texture = renderer ? SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
+                                                            SDL_TEXTUREACCESS_TARGET, t->w, t->h) : nullptr;
+        SDL_Texture *target = renderer ? SDL_GetRenderTarget(renderer) : nullptr;
+        SDL_ScaleMode mode = SDL_SCALEMODE_LINEAR;
+        if (!texture || !SDL_GetTextureScaleMode(t->texture, &mode) ||
+            !SDL_SetTextureScaleMode(t->texture, SDL_SCALEMODE_NEAREST) || !SDL_SetRenderTarget(renderer, texture)) {
+            // Can't copy it: the new pane renders this one itself.
+            if (texture) SDL_DestroyTexture(texture);
+            *slot = (PageTexture){ .page = -1 };
+            n--;
+            continue;
+        }
+        SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_NONE); // as the RGB24 original draws
+        draw_texture(renderer, t->texture, (SDL_Rect){ 0, 0, t->w, t->h });
+        SDL_SetRenderTarget(renderer, target);
+        SDL_SetTextureScaleMode(t->texture, mode);
+        SDL_SetTextureScaleMode(texture, mode);
+        slot->texture = texture;
+    }
+}
+
 // --- Each frame -----------------------------------------------------------------
 
 // Page i's display list, made on the main thread (it reads the document).

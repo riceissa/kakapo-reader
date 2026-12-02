@@ -1073,7 +1073,8 @@ static void reader_close(Reader *r) {
 }
 
 // Open r's document again into a zeroed `copy`, at the same spot and with
-// the same view settings and back/forward history (for a new split pane).
+// the same view settings and back/forward history, and the pages r has
+// rendered (for a new split pane).
 [[nodiscard]] static bool reader_open_copy(Reader *copy, const Reader *r) {
     if (!reader_open(copy, r->path)) return false;
     copy->zoom             = r->zoom;
@@ -1089,6 +1090,7 @@ static void reader_close(Reader *r) {
     memcpy(copy->forward, r->forward, sizeof(r->forward));
     copy->back_count    = r->back_count;
     copy->forward_count = r->forward_count;
+    cache_copy(copy, r);
     return true;
 }
 

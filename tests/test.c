@@ -2619,6 +2619,31 @@ TEST(ctrl_enter_splits_and_each_pane_scrolls_on_its_own) {
     CHECK_INT(tab_count, 1);
 }
 
+TEST(a_split_shows_the_pages_already_rendered_at_once) {
+    launch(doc("sample.pdf"));
+    show(2, 100);
+    Reader *first = reader();
+    // Every page from here on is very slow: the new pane has the ones the
+    // first already rendered, and doesn't render them again.
+    hold_renders();
+    ctrl(SDL_SCANCODE_RETURN);
+    Pane *left = tab()->root->child[0];
+    Reader *r = reader();
+    CHECK(left->reader == first && r != first);
+    CHECK_INT(r->pages_missing, 0);
+    CHECK(rendered(2) && rendered(3));
+    // Shown, not blank, and just as in the first pane (the panes are the
+    // same width, give or take the divider).
+    SDL_Rect lv = geometry_of(left).view, rv = geometry().view;
+    int w = SDL_min(lv.w, rv.w);
+    int ink_left  = count_pixels((SDL_FRect){ (float)lv.x, (float)lv.y, (float)w, (float)lv.h }, is_dark);
+    int ink_right = count_pixels((SDL_FRect){ (float)rv.x, (float)rv.y, (float)w, (float)rv.h }, is_dark);
+    CHECK(ink_right > 1000);
+    CHECK_NEAR(ink_right, ink_left, ink_left / 20);
+    release_renders();
+    CHECK_INT(r->pages_missing, 0);
+}
+
 TEST(dragging_a_divider_resizes_panes) {
     launch(doc("sample.pdf"));
     ctrl(SDL_SCANCODE_RETURN);
@@ -3883,6 +3908,7 @@ static const Test TESTS[] = {
     T_(the_first_blank_tab_takes_the_file_opened),
     T_(ctrl_shift_t_reopens_closed_tabs_where_they_were),
     T_(ctrl_enter_splits_and_each_pane_scrolls_on_its_own),
+    T_(a_split_shows_the_pages_already_rendered_at_once),
     T_(dragging_a_divider_resizes_panes),
     T_(panes_too_small_to_share_dont_split),
     T_(ctrl_shift_t_reopens_closed_panes_in_their_split),
