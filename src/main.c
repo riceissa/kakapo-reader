@@ -52,7 +52,8 @@
 //   Click / middle-click tab  switch to / close it (or click its X)
 //   Drag a tab                move it along the tab bar
 //   Scrollbars                drag the thumb; click the track to jump there (the
-//                             horizontal one shows when the pages are wider than the pane)
+//                             horizontal one shows when the pages are wider than the pane,
+//                             the sidebar's when its table of contents doesn't fit)
 //   Click page box            type a page number in the toolbar, Enter to go
 //   Click book page box       (PDFs) the same with the book's own page numbers;
 //                             first tell it which book page this is (see toolbar.c)
@@ -2040,6 +2041,8 @@ int main(int argc, char **argv) {
     float sb_grab = 0.0f;       // where on the thumb it was grabbed (output pixels from its top)
     bool  hb_dragging = false;  // dragging the focused pane's horizontal scrollbar thumb
     float hb_grab = 0.0f;       // where on that thumb it was grabbed (output pixels from its left)
+    bool  side_sb_dragging = false; // dragging the focused pane's sidebar scrollbar thumb
+    float side_sb_grab = 0.0f;      // where on that thumb it was grabbed (output pixels from its top)
     bool  panning = false;      // left button held after a press off the text: the page follows the mouse
     bool  pan_moved = false;    // and it has moved since (otherwise the release is a click)
     float pan_x = 0.0f, pan_y = 0.0f; // where the mouse was last frame (output pixels)
@@ -2162,6 +2165,13 @@ int main(int argc, char **argv) {
             hscrollbar_drag_to(reader, g, abs_mx - hb_grab);
             reader_clamp_scroll(reader, fg.view.w, fg.view.h);
         }
+        if (side_sb_dragging) {
+            int side_h = SDL_max(1, focus->rect.h);
+            SDL_FRect strip;
+            ScrollbarGeometry g = sidebar_scrollbar(reader, focus->rect.x, fg.view.y, fg.side_w, side_h, pixel_ratio, &strip);
+            if (g.scrollable) reader->outline_scroll = scrollbar_scroll_at(g, abs_my - side_sb_grab);
+            sidebar_clamp_scroll(reader, (float)side_h, pixel_ratio);
+        }
         if (panning && (abs_mx != pan_x || abs_my != pan_y)) {
             reader->center_x -= (abs_mx - pan_x) / reader->scale;
             reader->scroll_y -= (abs_my - pan_y) / reader->scale;
@@ -2173,7 +2183,8 @@ int main(int argc, char **argv) {
 
         // What the mouse is over, unless a drag owns it: a divider, or a
         // pane and the part of it (sidebar, its edge, view, scrollbars).
-        bool dragging = reader->selecting || panning || sb_dragging || hb_dragging || side_dragging || divider_dragging || tab_drag >= 0;
+        bool dragging = reader->selecting || panning || sb_dragging || hb_dragging || side_sb_dragging || side_dragging ||
+                        divider_dragging || tab_drag >= 0;
         bool mouse_free = !dragging && !open_dialog.active && !props.active && !menu.open && !palette.open;
         Pane *hover_divider = mouse_free ? pane_divider_at(tab->root, abs_mx, abs_my, divider_grab) : nullptr;
         Pane *hover = mouse_free && !hover_divider ? pane_at(tab->root, abs_mx, abs_my) : nullptr;
@@ -2181,7 +2192,18 @@ int main(int argc, char **argv) {
         bool over_scrollbar = hover && abs_mx >= (float)hg.sb_x && abs_my < (float)(hg.view.y + hg.view.h);
         bool over_hbar = hover && hg.hb_h > 0 && abs_my >= (float)hg.hb_y &&
                          abs_mx >= (float)hg.view.x && abs_mx < (float)hg.sb_x;
-        bool over_side_edge = hover && hg.side_w > 0 && SDL_fabsf(abs_mx - (float)(hover->rect.x + hg.side_w)) <= edge_grab;
+        // The sidebar's scrollbar (when it has one) sits against its edge;
+        // the edge can still be grabbed on the divider and right of it.
+        bool over_side_bar = false, over_side_thumb = false;
+        if (hover && hg.side_w > 0) {
+            SDL_FRect strip;
+            ScrollbarGeometry g = sidebar_scrollbar(hover->reader, hover->rect.x, hg.view.y, hg.side_w,
+                                                    SDL_max(1, hover->rect.h), pixel_ratio, &strip);
+            over_side_bar = g.scrollable && point_in_frect(abs_mx, abs_my, strip);
+            over_side_thumb = over_side_bar && abs_my >= g.thumb_pos && abs_my < g.thumb_pos + g.thumb_len;
+        }
+        bool over_side_edge = hover && hg.side_w > 0 && !over_side_bar &&
+                              SDL_fabsf(abs_mx - (float)(hover->rect.x + hg.side_w)) <= edge_grab;
         bool over_thumb = false;
         if (over_scrollbar && hover->reader->doc) {
             ScrollbarGeometry g = scrollbar_geometry(hover->reader, (float)hg.view.y, (float)hg.view.h, pixel_ratio);
@@ -2354,7 +2376,7 @@ int main(int argc, char **argv) {
             }
             if (g.side_w > 0) {
                 sidebar_draw(&p->sidebar, renderer, r, p->rect.x, g.view.y, g.side_w, SDL_max(1, p->rect.h), pixel_ratio,
-                             p == focus && side_dragging);
+                             p == focus && side_dragging, p == hover && over_side_thumb, p == focus && side_sb_dragging);
             }
             if (split && p == focus) {
                 // Which pane has focus: a line across its top, like the active tab's.
@@ -2778,6 +2800,25 @@ int main(int argc, char **argv) {
                 }
 
                 float side_edge = (float)(p->rect.x + fg.side_w);
+                SDL_FRect side_strip = {};
+                ScrollbarGeometry side_bar = {};
+                if (fg.side_w > 0) {
+                    side_bar = sidebar_scrollbar(reader, p->rect.x, fg.view.y, fg.side_w, SDL_max(1, p->rect.h),
+                                                 pixel_ratio, &side_strip);
+                }
+                if (side_bar.scrollable && point_in_frect(bx, by, side_strip)) {
+                    // The sidebar's scrollbar: as the document's (below).
+                    if (e.button.button != SDL_BUTTON_LEFT) break;
+                    bool on_thumb = by >= side_bar.thumb_pos && by < side_bar.thumb_pos + side_bar.thumb_len;
+                    side_sb_grab = on_thumb ? by - side_bar.thumb_pos : side_bar.thumb_len / 2.0f;
+                    if (!on_thumb) {
+                        reader->outline_scroll = scrollbar_scroll_at(side_bar, by - side_sb_grab);
+                        sidebar_clamp_scroll(reader, (float)SDL_max(1, p->rect.h), pixel_ratio);
+                    }
+                    side_sb_dragging = true;
+                    SDL_CaptureMouse(true);
+                    break;
+                }
                 if (fg.side_w > 0 && SDL_fabsf(bx - side_edge) <= edge_grab && e.button.button == SDL_BUTTON_LEFT) {
                     side_dragging = true;
                     SDL_CaptureMouse(true); // keep resizing if the mouse leaves the window
@@ -2871,6 +2912,10 @@ int main(int argc, char **argv) {
                 }
                 if (e.button.button == SDL_BUTTON_LEFT && side_dragging) {
                     side_dragging = false;
+                    SDL_CaptureMouse(false);
+                }
+                if (e.button.button == SDL_BUTTON_LEFT && side_sb_dragging) {
+                    side_sb_dragging = false;
                     SDL_CaptureMouse(false);
                 }
                 if (e.button.button == SDL_BUTTON_LEFT && hb_dragging) {
@@ -3148,6 +3193,7 @@ int main(int argc, char **argv) {
                 if (tab_drag < 0) SDL_CaptureMouse(false); // (pressing a tab to drag switches to it)
                 sb_dragging = false;
                 hb_dragging = false;
+                side_sb_dragging = false;
                 side_dragging = false;
                 panning = false;
                 divider_dragging = nullptr;

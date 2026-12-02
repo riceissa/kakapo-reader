@@ -2347,6 +2347,63 @@ TEST(sidebar_is_per_pane_and_its_edge_drags) {
     CHECK_CONTAINS(read_file(session_file()), "sidebar_width 360\n");
 }
 
+// The focused pane's sidebar scrollbar, and its strip.
+static ScrollbarGeometry sidebar_bar(SDL_FRect *strip) {
+    const Pane *p = tab()->focus;
+    PaneGeometry g = geometry();
+    return sidebar_scrollbar(p->reader, p->rect.x, g.view.y, g.side_w, p->rect.h, 1.0f, strip);
+}
+
+TEST(sidebar_scrollbar_when_the_contents_do_not_fit) {
+    launch(doc("sample.pdf"), doc("toc.pdf"));
+    Reader *r = reader();
+    key(SDL_SCANCODE_F12, 0);
+    CHECK_INT(r->outline_count, 60);
+    SDL_FRect strip;
+    ScrollbarGeometry sg = sidebar_bar(&strip);
+    CHECK(sg.scrollable);
+    float bar_x = strip.x + strip.w / 2.0f;
+    int max_scroll = 60 - sidebar_rows_fit(strip.h, 1.0f);
+    CHECK_COLOR(bar_x, sg.thumb_pos + 10.0f, THEME_LIGHT.scroll_thumb);
+    CHECK_COLOR(bar_x, strip.y + strip.h - 3.0f, THEME_LIGHT.scroll_track);
+    // Long titles stop short of it (the second row: the first is highlighted).
+    CHECK_INT(count_pixels((SDL_FRect){ strip.x - 4.0f, strip.y + SIDEBAR_ROW_PX, 4.0f, SIDEBAR_ROW_PX }, is_not_panel), 0);
+    // Over it the cursor is an arrow, not the edge's resize one.
+    mouse_move(strip.x + strip.w - 2.0f, 300);
+    CHECK_INT(T.cursor, SDL_SYSTEM_CURSOR_DEFAULT);
+
+    // Drag the thumb down 100 pixels: the list follows.
+    SDL_FPoint grab = { bar_x, sg.thumb_pos + 5.0f };
+    drag(grab, (SDL_FPoint){ grab.x, grab.y + 100.0f });
+    CHECK_NEAR(r->outline_scroll, 100.0f / (sg.track_len - sg.thumb_len) * sg.max_scroll, 0.01);
+    ScrollbarGeometry now = sidebar_bar(&strip);
+    CHECK_COLOR(bar_x, now.thumb_pos + now.thumb_len / 2.0f, THEME_LIGHT.scroll_hover); // the mouse is on it
+    // The track near the bottom: all the way down, where the last entry shows.
+    click(bar_x, strip.y + strip.h - 3.0f);
+    CHECK_NEAR(r->outline_scroll, max_scroll, 0.01);
+    click_at(sidebar_row("Entry 60, with a title long enough to run into the scrollbar"));
+    CHECK_INT(current_page(), 59);
+    // The track near the top: back up. The wheel still scrolls it too.
+    click(bar_x, strip.y + 3.0f);
+    CHECK_NEAR(r->outline_scroll, 0, 0.01);
+    wheel(50, 300, 0, -1);
+    CHECK_NEAR(r->outline_scroll, 3, 0.01);
+
+    // The edge still drags, just right of the scrollbar.
+    float edge = (float)geometry().side_w;
+    drag((SDL_FPoint){ edge + 2.0f, 300 }, (SDL_FPoint){ edge + 52.0f, 300 });
+    T.sidebar_w = SIDEBAR_W_PX + 50;
+    CHECK_INT(geometry().side_w, (int)SIDEBAR_W_PX + 50);
+
+    // A table of contents that fits has no scrollbar: the panel goes up
+    // to the divider.
+    ctrl(SDL_SCANCODE_PAGEDOWN);
+    key(SDL_SCANCODE_F12, 0);
+    CHECK_INT(reader()->outline_count, 6);
+    CHECK(!sidebar_bar(&strip).scrollable);
+    CHECK_COLOR(strip.x + strip.w / 2.0f, strip.y + strip.h - 30.0f, THEME_LIGHT.panel);
+}
+
 // --- Tabs ------------------------------------------------------------------------------
 
 TEST(tabs_switch_with_keys) {
@@ -2716,9 +2773,9 @@ TEST(panes_too_small_to_share_dont_split) {
 TEST(open_dialog_lists_folders_then_documents) {
     launch(doc("sample.pdf"));
     // It starts in the document's folder, listing sub/ first, then the
-    // documents by name (not notes.dat): sub/ book broken labels sample wide.
+    // documents by name (not notes.dat): sub/ book broken labels sample toc wide.
     ctrl(SDL_SCANCODE_O);
-    for (int i = 0; i < 5; i++) key(SDL_SCANCODE_DOWN, 0);
+    for (int i = 0; i < 6; i++) key(SDL_SCANCODE_DOWN, 0);
     shift(SDL_SCANCODE_RETURN); // in this pane (Enter: a new tab)
     CHECK_STR(tab_name(0), "wide.pdf");
     CHECK_INT(tab_count, 1);
@@ -4057,6 +4114,7 @@ static const Test TESTS[] = {
     T_(sidebar_says_when_there_is_no_table_of_contents),
     T_(sidebar_for_an_epub),
     T_(sidebar_is_per_pane_and_its_edge_drags),
+    T_(sidebar_scrollbar_when_the_contents_do_not_fit),
     T_(tabs_switch_with_keys),
     T_(ctrl_tab_goes_back_through_recently_used_tabs),
     T_(tab_bar_clicks_close_and_drags),

@@ -11,6 +11,8 @@
 //                search words, paragraphs to copy, text across a page break
 //   labels.pdf   8 pages labelled i, ii, iii, 1, 2, 3, 4, 5
 //   wide.pdf     a very wide page between two Letter pages
+//   toc.pdf      60 pages, each with an entry in a flat outline too long
+//                for the sidebar to show at once
 //   book.epub    3 chapters, nested nav, a link between chapters, Japanese text
 //   broken.pdf   not a PDF at all
 //   sub/nested.pdf, notes.dat   for the open dialog (the .dat isn't listed)
@@ -267,6 +269,26 @@ static void make_wide_pdf(fz_context *ctx, const char *path) {
     pdf_finish(&d, path);
 }
 
+static void make_toc_pdf(fz_context *ctx, const char *path) {
+    DocWriter d = pdf_begin(ctx);
+    constexpr int PAGES = 60;
+    for (int i = 0; i < PAGES; i++) {
+        pdf_begin_page(&d, 612, 792);
+        char text[64];
+        snprintf(text, sizeof(text), "Entry page %d", i + 1);
+        pdf_text(&d, 72, 90, 24, text);
+        pdf_end_page(&d);
+    }
+    fz_outline_iterator *it = fz_new_outline_iterator(ctx, &d.pdf->super);
+    for (int i = 0; i < PAGES; i++) {
+        char title[96];
+        snprintf(title, sizeof(title), "Entry %d, with a title long enough to run into the scrollbar", i + 1);
+        outline_insert(&d, it, title, i, 0);
+    }
+    fz_drop_outline_iterator(ctx, it);
+    pdf_finish(&d, path);
+}
+
 static void make_nested_pdf(fz_context *ctx, const char *path) {
     DocWriter d = pdf_begin(ctx);
     pdf_begin_page(&d, 612, 792);
@@ -373,6 +395,7 @@ static void make_docs(const char *dir) {
         snprintf(path, sizeof(path), "%s/sample.pdf", dir);     make_sample_pdf(ctx, path);
         snprintf(path, sizeof(path), "%s/labels.pdf", dir);     make_labels_pdf(ctx, path);
         snprintf(path, sizeof(path), "%s/wide.pdf", dir);       make_wide_pdf(ctx, path);
+        snprintf(path, sizeof(path), "%s/toc.pdf", dir);        make_toc_pdf(ctx, path);
         snprintf(path, sizeof(path), "%s/sub/nested.pdf", dir); make_nested_pdf(ctx, path);
         snprintf(path, sizeof(path), "%s/book.epub", dir);      make_book_epub(ctx, path);
     }

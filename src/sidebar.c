@@ -10,7 +10,9 @@
 // makes the tree easy to walk, show and hit-test. Click a title to jump
 // there, the triangle to expand/collapse; the wheel scrolls the list. The
 // entry for the current reading position is highlighted (or, if it's in a
-// collapsed section, the nearest visible parent).
+// collapsed section, the nearest visible parent). When the rows don't all
+// fit, a scrollbar like the document's (see scrollbar.c) runs down the
+// right edge, just inside the divider, and the titles make room for it.
 
 #include <math.h>
 
@@ -142,6 +144,15 @@ static void sidebar_clamp_scroll(Reader *r, float h, float pr) {
     r->outline_scroll = SDL_clamp(r->outline_scroll, 0.0f, max_scroll);
 }
 
+// The scrollbar of a sidebar at (x, y), w x h output pixels, scrolling by
+// rows, and its strip in *strip. Not scrollable when every row fits.
+static ScrollbarGeometry sidebar_scrollbar(const Reader *r, int x, int y, int w, int h, float pr, SDL_FRect *strip) {
+    int line = SDL_max(1, (int)pr), sb_w = scrollbar_width(pr);
+    *strip = (SDL_FRect){ (float)(x + w - line - sb_w), (float)y, (float)sb_w, (float)h };
+    return scrollbar_axis(r->outline_scroll, (float)sidebar_rows_fit((float)h, pr), (float)r->outline_visible_count,
+                          (float)y, (float)h, pr);
+}
+
 static void sidebar_scroll(Reader *r, float rows, float h, float pr) {
     r->outline_scroll += rows;
     sidebar_clamp_scroll(r, h, pr);
@@ -182,7 +193,10 @@ static void pixmap_fill_triangle(fz_pixmap *pix, float cx, float cy, float size,
     }
 }
 
-static void sidebar_render(Sidebar *sb, SDL_Renderer *renderer, Reader *r, int w, int h, float pr, int current, bool dragging) {
+// The list, without its scrollbar (drawn over it by sidebar_draw), which
+// takes the last `bar_w` pixels before the divider.
+static void sidebar_render(Sidebar *sb, SDL_Renderer *renderer, Reader *r, int w, int h, float pr, int current,
+                           int bar_w, bool dragging) {
     fz_context *ctx = ui.ctx;
     float size   = SIDEBAR_FONT_PX * pr;
     float row_h  = SDL_roundf(SIDEBAR_ROW_PX * pr);
@@ -227,7 +241,7 @@ static void sidebar_render(Sidebar *sb, SDL_Renderer *renderer, Reader *r, int w
             const OutlineItem *it = &r->outline[i];
             float x = pad + (it->depth + 1) * indent + SDL_roundf(2.0f * pr);
             char label[512];
-            ui_ellipsize(label, sizeof(label), it->title, (float)w - x - pad, size);
+            ui_ellipsize(label, sizeof(label), it->title, (float)(w - bar_w) - x - pad, size);
             uint32_t color = it->page < 0 ? theme.dim : theme.text;
             ui_draw_text(dev, label, -1, x, y0 + k * row_h + row_h * 0.5f + size * 0.35f, size, color);
         }
@@ -244,12 +258,18 @@ static void sidebar_render(Sidebar *sb, SDL_Renderer *renderer, Reader *r, int w
     }
 }
 
-// Draw the sidebar for reader r at (x, y), w x h output pixels.
-static void sidebar_draw(Sidebar *sb, SDL_Renderer *renderer, Reader *r, int x, int y, int w, int h, float pr, bool dragging) {
+// Draw the sidebar for reader r at (x, y), w x h output pixels. `dragging`
+// is its edge being dragged; bar_hover and bar_dragging are its
+// scrollbar's thumb under the mouse or being dragged.
+static void sidebar_draw(Sidebar *sb, SDL_Renderer *renderer, Reader *r, int x, int y, int w, int h, float pr,
+                         bool dragging, bool bar_hover, bool bar_dragging) {
     if (w < 1 || h < 1) return;
     outline_load(r);
     sidebar_clamp_scroll(r, (float)h, pr);
     int current = outline_current(r);
+    SDL_FRect strip;
+    ScrollbarGeometry bar = sidebar_scrollbar(r, x, y, w, h, pr, &strip);
+    int bar_w = bar.scrollable ? (int)strip.w : 0;
 
     // Redraw only when something shown changed. The visible-row signature
     // catches expand/collapse.
@@ -259,10 +279,11 @@ static void sidebar_draw(Sidebar *sb, SDL_Renderer *renderer, Reader *r, int x, 
     snprintf(key, sizeof(key), "%p %d %d %.3f %.3f %d %d %u %d", (void *)r->doc, w, h, pr, r->outline_scroll,
              current, r->outline_visible_count, sig, dragging);
     if (strcmp(key, sb->drawn) != 0 || !sb->texture) {
-        sidebar_render(sb, renderer, r, w, h, pr, current, dragging);
+        sidebar_render(sb, renderer, r, w, h, pr, current, bar_w, dragging);
         memcpy(sb->drawn, key, sizeof(key));
     }
     if (!sb->texture) return;
     SDL_Rect dst = { x, y, w, h };
     draw_texture(renderer, sb->texture, dst);
+    if (bar.scrollable) scrollbar_draw(renderer, bar, false, strip.x, strip.w, pr, bar_hover, bar_dragging);
 }
