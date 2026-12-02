@@ -2892,6 +2892,140 @@ TEST(session_restores_tabs_panes_and_places) {
     CHECK_INT(active_tab, 1);
 }
 
+// --- Documents missing at startup ------------------------------------------------
+//
+// A file in the session that can't be opened (on a drive that isn't
+// plugged in) keeps its tab or pane, as a missing one, until it opens again.
+
+// drive/sample.pdf in the test's folder: a file on a drive that isn't
+// plugged in until plug_in_drive().
+static const char *drive_doc(void) { return out_file("drive/sample.pdf"); }
+static void plug_in_drive(void)    { make_link(drive_doc(), doc("sample.pdf")); }
+
+// The session line the missing document is saved with (and written back as).
+static const char *missing_line(const char *what) {
+    static char line[PATH_MAX + 64];
+    snprintf(line, sizeof(line), "%s 150 5 10.00 306.00 sidebar=1 %s\n", what, drive_doc());
+    return line;
+}
+
+// A session of two tabs: labels.pdf, and the missing drive/sample.pdf
+// (at page 6, 150%, with its sidebar open). Tab `active` is active.
+static void write_session_with_a_missing_tab(int active) {
+    char text[PATH_MAX * 3];
+    snprintf(text, sizeof(text), "window %d %d 0\nactive %d\ntab 100 0 0.00 306.00 sidebar=0 %s\n%s",
+             WINDOW_W, WINDOW_H, active, doc("labels.pdf"), missing_line("tab"));
+    write_file(session_file(), text);
+}
+
+// The missing document opened, where it was left.
+#define CHECK_BACK_WHERE_IT_WAS() \
+    do { \
+        CHECK(!reader()->missing); \
+        CHECK(reader()->doc != nullptr); \
+        CHECK_INT(current_page(), 5); \
+        CHECK_INT(zoom_percent(reader()->zoom), 150); \
+        CHECK(reader()->sidebar_open); \
+        CHECK_CONTAINS(window_title(), "sample.pdf  [6 / "); \
+    } while (0)
+
+TEST(a_file_missing_at_startup_keeps_its_tab_until_ctrl_r_opens_it) {
+    if (T.phase == 0) {
+        write_session_with_a_missing_tab(1);
+        launch();
+        CHECK_INT(tab_count, 2);
+        CHECK_INT(active_tab, 1);
+        CHECK(reader()->missing);
+        CHECK(reader()->doc == nullptr);
+        CHECK_STR(tab_name(1), "sample.pdf");
+        CHECK_STR(window_title(), "Missing: sample.pdf");
+        // The pane says so (a box over the window's background).
+        PaneGeometry g = geometry();
+        CHECK(pixel((float)(g.view.x + g.view.w / 2), (float)(g.view.y + g.view.h / 3)) != theme.window_bg);
+        CHECK_COLOR((float)(g.view.x + 3), (float)(g.view.y + g.view.h / 3), theme.window_bg);
+        // Still not there: trying again, or going away and back, changes nothing.
+        ctrl(SDL_SCANCODE_R);
+        CHECK(reader()->missing);
+        alt(SDL_SCANCODE_1);
+        alt(SDL_SCANCODE_2);
+        CHECK(reader()->missing);
+        // And it's saved as it was.
+        quit();
+        const char *session = read_file(session_file());
+        CHECK_CONTAINS(session, missing_line("tab"));
+        CHECK_CONTAINS(session, "active 1\n");
+        next_phase();
+    }
+    // Restarted, still without the drive: still kept.
+    launch();
+    CHECK_INT(tab_count, 2);
+    CHECK_INT(active_tab, 1);
+    CHECK(reader()->missing);
+    plug_in_drive();
+    ctrl(SDL_SCANCODE_R);
+    CHECK_BACK_WHERE_IT_WAS();
+}
+
+TEST(switching_to_a_missing_tab_tries_it_again) {
+    write_session_with_a_missing_tab(0);
+    launch();
+    CHECK_INT(active_tab, 0);
+    CHECK(tabs[1].focus->reader->missing);
+    CHECK_STR(tab_name(1), "sample.pdf");
+    plug_in_drive();
+    alt(SDL_SCANCODE_2);
+    CHECK_BACK_WHERE_IT_WAS();
+}
+
+TEST(a_missing_pane_keeps_its_place_in_a_split_until_f5_opens_it) {
+    if (T.phase == 0) {
+        char text[PATH_MAX * 3];
+        snprintf(text, sizeof(text), "window %d %d 0\ntab split v 0.3000 focus=1\npane 100 0 0.00 306.00 sidebar=0 %s\n%s",
+                 WINDOW_W, WINDOW_H, doc("labels.pdf"), missing_line("pane"));
+        write_file(session_file(), text);
+        launch();
+        CHECK_INT(tab_count, 1);
+        CHECK_INT(pane_count(tab()->root), 2);
+        CHECK_INT(tab()->root->split, SPLIT_V);
+        CHECK(tab()->focus == tab()->root->child[1]);
+        CHECK(reader()->missing);
+        CHECK(tab()->root->child[0]->reader->doc != nullptr);
+        quit();
+        const char *session = read_file(session_file());
+        CHECK_CONTAINS(session, "tab split v 0.3000 focus=1\n");
+        CHECK_CONTAINS(session, missing_line("pane"));
+        next_phase();
+    }
+    launch();
+    CHECK_INT(pane_count(tab()->root), 2);
+    CHECK(reader()->missing);
+    plug_in_drive();
+    key(SDL_SCANCODE_F5, 0);
+    CHECK_BACK_WHERE_IT_WAS();
+    CHECK_INT(pane_count(tab()->root), 2);
+}
+
+TEST(a_missing_tab_closes_with_ctrl_w) {
+    write_session_with_a_missing_tab(1);
+    launch();
+    // Cancelling the open dialog closes the blank tab the reader starts
+    // with, not a missing one.
+    ctrl(SDL_SCANCODE_O);
+    key(SDL_SCANCODE_ESCAPE, 0);
+    CHECK_INT(tab_count, 2);
+    CHECK(reader()->missing);
+    ctrl(SDL_SCANCODE_W);
+    CHECK_INT(tab_count, 1);
+    CHECK_STR(tab_name(0), "labels.pdf");
+    // Ctrl+Shift+T brings it back, still missing.
+    key(SDL_SCANCODE_T, SDL_KMOD_LCTRL | SDL_KMOD_LSHIFT);
+    CHECK_INT(tab_count, 2);
+    CHECK(reader()->missing);
+    ctrl(SDL_SCANCODE_W);
+    quit();
+    CHECK_LACKS(read_file(session_file()), "drive/");
+}
+
 TEST(reopening_a_file_comes_back_where_it_was_left) {
     launch(doc("sample.pdf"));
     if (T.phase == 0) {
@@ -3617,6 +3751,10 @@ static const Test TESTS[] = {
     T_(open_dialog_dims_the_document_behind_it),
     T_(ctrl_p_quick_opens_recently_read_files),
     T_(session_restores_tabs_panes_and_places),
+    T_(a_file_missing_at_startup_keeps_its_tab_until_ctrl_r_opens_it),
+    T_(switching_to_a_missing_tab_tries_it_again),
+    T_(a_missing_pane_keeps_its_place_in_a_split_until_f5_opens_it),
+    T_(a_missing_tab_closes_with_ctrl_w),
     T_(reopening_a_file_comes_back_where_it_was_left),
     T_(a_second_launch_hands_its_files_to_the_running_reader),
     T_(a_second_launch_doesnt_pass_on_file_names_with_line_breaks),

@@ -28,6 +28,10 @@
 // The path is last so it can contain spaces. sidebar= is optional (older
 // session files don't have it). Positions are stored as page +
 // offset rather than an absolute scroll so they survive small layout changes.
+//
+// A file that can't be opened (on a drive that isn't plugged in, say)
+// keeps its place as a missing pane (see Reader.missing): its line is
+// written back as it was read, until it opens again or is closed.
 
 #include <errno.h>
 
@@ -113,8 +117,14 @@ static void session_write_pane(FILE *f, Pane *p, bool tab, int focus) {
         return;
     }
     const Reader *r = p->reader;
+    const char *what = tab ? "tab" : "pane";
+    if (r->missing) {
+        fprintf(f, "%s %d %d %.2f %.2f sidebar=%d %s\n", what, r->spot.zoom_pct, r->spot.page,
+                r->spot.offset, r->spot.center_x, r->spot.sidebar_open ? 1 : 0, r->path);
+        return;
+    }
     int page = reader_current_page(r);
-    fprintf(f, "%s %d %d %.2f %.2f sidebar=%d %s\n", tab ? "tab" : "pane",
+    fprintf(f, "%s %d %d %.2f %.2f sidebar=%d %s\n", what,
             zoom_percent(r->zoom), page,
             r->scroll_y - r->page_top[page], r->center_x, r->sidebar_open ? 1 : 0, r->path);
 }
@@ -153,7 +163,7 @@ static void session_save(SessionWindow win) {
         // The focused pane's number among the panes that get written.
         int focus = 0;
         for (Pane *p = pane_first_leaf(tabs[i].root); p && p != tabs[i].focus; p = pane_next_leaf(p)) {
-            if (p->reader->doc) focus++;
+            if (reader_has_doc(p->reader)) focus++;
         }
         session_write_pane(f, tabs[i].root, true, focus);
     }
@@ -187,8 +197,33 @@ static void session_load_window(SessionWindow *win) {
     fclose(f);
 }
 
-// Open one pane from its fields ("<zoom %> <page> ... <path>"). nullptr
-// (with a warning) if the file can't be opened anymore.
+// Try again to open missing reader r's document (see Reader.missing), and
+// go where it was left. If it still can't be opened, r stays missing and
+// r->error says why.
+[[nodiscard]] static bool reader_reopen(Reader *r) {
+    Reader fresh = {};
+    if (!reader_open(&fresh, r->path)) {
+        memcpy(r->error, fresh.error, sizeof(r->error));
+        reader_close(&fresh);
+        return false;
+    }
+    int page = SDL_clamp(r->spot.page, 0, fresh.page_count - 1);
+    fresh.zoom             = zoom_from_percent(r->spot.zoom_pct);
+    fresh.scroll_y         = fresh.page_top[page] + r->spot.offset;
+    fresh.center_x         = r->spot.center_x;
+    fresh.sidebar_open     = r->spot.sidebar_open;
+    fresh.pixel_ratio      = r->pixel_ratio;
+    fresh.max_texture_size = r->max_texture_size;
+    fresh.scale            = reader_compute_scale(&fresh);
+    reader_close(r);
+    *r = fresh;
+    printf("reopened '%s' (%d pages)\n", r->path, r->page_count);
+    return true;
+}
+
+// Open one pane from its fields ("<zoom %> <page> ... <path>"). If the
+// file can't be opened, the pane is kept as a missing one (with a
+// warning); nullptr only for a line that makes no sense.
 static Pane *session_open_pane(const char *fields) {
     int zoom_pct, page, used = 0;
     float offset, center_x;
@@ -201,18 +236,17 @@ static Pane *session_open_pane(const char *fields) {
     if (sscanf(doc_path, "sidebar=%d %n", &sidebar_open, &used2) == 1 && used2 > 0) doc_path += used2;
 
     Reader *r = calloc(1, sizeof(*r));
-    if (!reader_open(r, doc_path)) {
-        fprintf(stderr, "warning: could not reopen '%s': %s\n", doc_path, r->error);
-        reader_close(r);
-        free(r);
-        return nullptr;
+    snprintf(r->path, sizeof(r->path), "%s", doc_path);
+    r->missing = true; // until it opens
+    r->spot.zoom_pct     = zoom_percent(zoom_from_percent(zoom_pct));
+    r->spot.page         = SDL_max(page, 0);
+    r->spot.offset       = offset;
+    r->spot.center_x     = center_x;
+    r->spot.sidebar_open = sidebar_open != 0;
+    r->zoom = zoom_from_percent(zoom_pct); // (the toolbar and keys work on it meanwhile)
+    if (!reader_reopen(r)) {
+        fprintf(stderr, "warning: could not reopen '%s' (kept as missing): %s\n", r->path, r->error);
     }
-    r->zoom     = zoom_from_percent(zoom_pct);
-    page        = SDL_clamp(page, 0, r->page_count - 1);
-    r->scroll_y = r->page_top[page] + offset;
-    r->center_x = center_x;
-    r->sidebar_open = sidebar_open != 0;
-    printf("reopened '%s' (%d pages)\n", r->path, r->page_count);
     return pane_new_leaf(r);
 }
 
@@ -247,8 +281,8 @@ static Pane *session_read_split(FILE *f, const char *fields, int depth) {
     return p;
 }
 
-// Open the tabs from the last session. Files that can't be opened anymore
-// are skipped with a warning.
+// Open the tabs from the last session. Files that can't be opened are
+// kept as missing panes, with a warning.
 static void session_load(void) {
     FILE *f = session_open_for_reading();
     if (!f) return; // first run

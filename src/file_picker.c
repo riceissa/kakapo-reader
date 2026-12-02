@@ -68,7 +68,7 @@ static void file_picker_begin(SDL_Window *window, const char *near) {
 // true if a document was opened.
 static bool file_picker_handle(SDL_Window *window, char *path, int divider, float min_size) {
     file_picker.active = false;
-    bool blank = tab_count > 0 && !tabs[active_tab].focus->reader->doc;
+    bool blank = tab_count > 0 && !reader_has_doc(tabs[active_tab].focus->reader);
     bool opened = false;
     if (!path) {
         // Cancelled, like Esc in the overlay: the blank tab started with goes.

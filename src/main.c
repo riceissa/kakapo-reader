@@ -65,6 +65,8 @@
 //                             see theme.c)
 //   Drag the sidebar's edge   resize it (one width for all panes)
 //   Ctrl+D, toolbar menu      document properties: file, metadata, fonts (see properties.c)
+//   Ctrl+R, F5                try again to open a document that was missing at startup
+//                             (its drive not plugged in, say; see Reader.missing)
 //   Ctrl+K                    command palette: search everything there is to do now, with
 //                             its shortcut (also Ctrl+Shift+P, :, Alt+X; see palette.c)
 //   Ctrl+Q                    quit (tabs, panes and positions are saved; see session.c)
@@ -254,6 +256,19 @@ typedef struct {
     int page_count;
     char path[PATH_MAX];
     char error[512]; // why reader_open failed
+
+    // A document from the last session that can't be opened now (its
+    // drive isn't plugged in, say). doc is nullptr, path is the file and
+    // error says why; `spot` is where it was left, as the session file
+    // has it, kept to write back as is and to go to once it opens: Ctrl+R
+    // or F5 tries again, and so does switching to its tab (see
+    // reader_reopen in session.c). Ctrl+W closes it like any other.
+    bool missing;
+    struct {
+        int   zoom_pct, page;
+        float offset, center_x; // y in the page, center x in the strip (points)
+        bool  sidebar_open;
+    } spot;
 
     // Everything below that lives exactly as long as the document (page
     // arrays, page labels, the table of contents) comes from here, and
@@ -1114,6 +1129,7 @@ static void book_offset_changed(const Reader *r); // after the tabs
 #include "sidebar.c"
 #include "menu.c"
 #include "properties.c"
+#include "missing.c"
 
 static void history_remember(const Reader *r); // history.c
 static void history_save(void);
@@ -1161,6 +1177,7 @@ struct Pane {
     float      ratio;    // splits: the first child's share of the space
     Reader    *reader;   // leaves (allocated, so it stays put when the tree changes)
     Sidebar    sidebar;  // leaves: the drawn table of contents
+    MissingNote note;    // leaves: the drawn note, if its document is missing
     SDL_Rect   rect;     // output pixels, set by pane_layout every frame
 };
 
@@ -1318,12 +1335,20 @@ static void pane_free(Pane *p) {
         reader_close(p->reader);
         free(p->reader);
         if (p->sidebar.texture) SDL_DestroyTexture(p->sidebar.texture);
+        if (p->note.texture) SDL_DestroyTexture(p->note.texture);
     }
     free(p);
 }
 
+// Whether r has a document: open, or missing (see Reader.missing). What
+// doesn't is blank (the tab the reader starts with when there's nothing
+// to open), and isn't kept in the session.
+static bool reader_has_doc(const Reader *r) {
+    return r->doc || r->missing;
+}
+
 static bool pane_has_doc(const Pane *p) {
-    if (p->split == SPLIT_NONE) return p->reader->doc != nullptr;
+    if (p->split == SPLIT_NONE) return reader_has_doc(p->reader);
     return pane_has_doc(p->child[0]) || pane_has_doc(p->child[1]);
 }
 
@@ -1661,9 +1686,14 @@ static bool tabs_reopen_closed(void) {
 }
 
 static const char *tab_title(const Reader *r) {
-    if (!r->doc) return "New tab";
+    if (!reader_has_doc(r)) return "New tab";
     const char *slash = strrchr(r->path, '/');
     return slash ? slash + 1 : r->path;
+}
+
+// The name in the tab bar and the window title: a missing document says so.
+static void tab_label(const Reader *r, char *out, size_t size) {
+    snprintf(out, size, "%s%s", r->missing ? "Missing: " : "", tab_title(r));
 }
 
 #include "session.c"
@@ -1671,6 +1701,24 @@ static const char *tab_title(const Reader *r) {
 #include "history.c"
 #include "palette.c"
 #include "about.c"
+
+// Ctrl+R / F5, and switching to a tab: try again to open the tab's
+// missing documents (see Reader.missing). Returns whether any opened.
+static bool tab_reopen_missing(Tab *t) {
+    bool any = false;
+    for (Pane *p = pane_first_leaf(t->root); p; p = pane_next_leaf(p)) {
+        Reader *r = p->reader;
+        if (!r->missing) continue;
+        if (!reader_reopen(r)) {
+            fprintf(stderr, "warning: still can't open '%s': %s\n", r->path, r->error);
+            continue;
+        }
+        history_restore_book_offset(r); // the session has positions, not this
+        p->sidebar.drawn[0] = 0;
+        any = true;
+    }
+    return any;
+}
 
 // Open `path` in a new tab and switch to it, or just switch to it if it's
 // already open (focusing the pane it's in). Returns false (and says why on
@@ -1731,14 +1779,15 @@ static bool tabs_open_path(const char *path) {
 // Open `path` (picked in the open dialog, quick open, the palette or the
 // system picker) where `where` says, next to the active tab's focused
 // pane: in a new tab, in a new pane beside it, or in it. A pane with no
-// document (the blank tab the reader starts with) takes it in any case.
+// document (the blank tab the reader starts with; not a missing one)
+// takes it in any case.
 // The document starts at the default zoom, or where it was last left if
 // it was read before. On failure nothing changes and err says why.
 [[nodiscard]] static bool open_document(const char *path, enum open_where where, int divider, float min_size,
                                         char *err, size_t err_size) {
     Tab *t = &tabs[active_tab];
     Reader *here = t->focus->reader;
-    if (!here->doc || where == OPEN_HERE) return reader_open_here(here, path, err, err_size);
+    if (!reader_has_doc(here) || where == OPEN_HERE) return reader_open_here(here, path, err, err_size);
 
     enum split how = where == OPEN_IN_SPLIT_DOWN ? SPLIT_H : SPLIT_V;
     if (where == OPEN_IN_NEW_TAB && tab_count == MAX_TABS) {
@@ -1920,9 +1969,16 @@ int main(int argc, char **argv) {
     bool  panning = false;      // left button held after a press off the text: the page follows the mouse
     bool  pan_moved = false;    // and it has moved since (otherwise the release is a click)
     float pan_x = 0.0f, pan_y = 0.0f; // where the mouse was last frame (output pixels)
+    Pane *reopen_tried = tabs[active_tab].root; // the tab missing documents were last tried for (session_load just did)
     bool running = true;
     while (running && tab_count > 0) {
         Tab *tab = &tabs[active_tab];
+        // Switched to another tab: try its missing documents again (see
+        // Reader.missing), in case their drive has been plugged in since.
+        if (tab->root != reopen_tried) {
+            reopen_tried = tab->root;
+            if (tab_reopen_missing(tab)) tab_bar.dirty = true;
+        }
 
         // Output size is in real pixels (differs from window size on HiDPI).
         int out_w, out_h, window_w, window_h;
@@ -2191,7 +2247,7 @@ int main(int argc, char **argv) {
             snprintf(title, sizeof(title), "%s  [%d / %d]  %d%%", tab_title(reader), reader_current_page(reader) + 1,
                      reader->page_count, zoom_percent(reader->zoom));
         } else {
-            snprintf(title, sizeof(title), "%s", tab_title(reader));
+            tab_label(reader, title, sizeof(title));
         }
         if (strcmp(title, shown_title) != 0) {
             memcpy(shown_title, title, sizeof(title));
@@ -2219,6 +2275,8 @@ int main(int argc, char **argv) {
                     set_draw_color(renderer, theme.scroll_track);
                     fill_rect(renderer, (SDL_Rect){ g.sb_x, g.hb_y, g.sb_w, g.hb_h });
                 }
+            } else if (r->missing) {
+                missing_note_draw(&p->note, renderer, r, p->rect, pixel_ratio);
             }
             if (g.side_w > 0) {
                 sidebar_draw(&p->sidebar, renderer, r, p->rect.x, g.view.y, g.side_w, SDL_max(1, p->rect.h), pixel_ratio,
@@ -2233,8 +2291,12 @@ int main(int argc, char **argv) {
         }
         pane_draw_dividers(renderer, tab->root, divider_dragging);
         {
+            static char labels[MAX_TABS][PATH_MAX];
             const char *titles[MAX_TABS];
-            for (int i = 0; i < tab_count; i++) titles[i] = tab_title(tabs[i].focus->reader);
+            for (int i = 0; i < tab_count; i++) {
+                tab_label(tabs[i].focus->reader, labels[i], sizeof(labels[i]));
+                titles[i] = labels[i];
+            }
             tab_bar_draw(&tab_bar, renderer, out_w, pixel_ratio, titles, tab_count, active_tab);
         }
         toolbar_draw(&toolbar, renderer, out_w, tab_h, pixel_ratio, reader, reader->sidebar_open);
@@ -2336,7 +2398,7 @@ int main(int argc, char **argv) {
                 case OPEN_ACTION_NONE: break;
                 case OPEN_ACTION_CLOSE:
                     open_dialog_end(&open_dialog);
-                    if (!reader->doc) tabs_close(active_tab); // the blank tab started with: quit
+                    if (!reader_has_doc(reader)) tabs_close(active_tab); // the blank tab started with: quit
                     break;
                 case OPEN_ACTION_TOGGLE_RECENT:
                     if (open_dialog.recent_mode && use_picker) {
@@ -2375,7 +2437,7 @@ int main(int argc, char **argv) {
                     char *msg = e.user.data1;
                     if (strstr(msg, "open ") && open_dialog.active) {
                         open_dialog_end(&open_dialog);
-                        if (!reader->doc) tabs_close(active_tab);
+                        if (!reader_has_doc(reader)) tabs_close(active_tab);
                     }
                     single_instance_handle(window, msg);
                     free(msg);
@@ -2799,6 +2861,7 @@ int main(int argc, char **argv) {
                     case SDLK_G: cmd = shift ? CMD_FIND_PREV : CMD_FIND_NEXT; break;
                     case SDLK_F: cmd = CMD_FIND; break;
                     case SDLK_D: cmd = CMD_PROPERTIES; break;
+                    case SDLK_R: cmd = CMD_REOPEN_MISSING; break;
                     case SDLK_T: cmd = shift ? CMD_REOPEN_CLOSED : CMD_NEW_TAB; break;
                     case SDLK_K: cmd = CMD_PALETTE; break;
                     case SDLK_P: cmd = shift ? CMD_PALETTE : CMD_QUICK_OPEN; break; // as in VS Code
@@ -2831,6 +2894,7 @@ int main(int argc, char **argv) {
                 }
                 switch (key) {
                 case SDLK_F3: cmd = (e.key.mod & SDL_KMOD_SHIFT) ? CMD_FIND_PREV : CMD_FIND_NEXT; break;
+                case SDLK_F5: cmd = CMD_REOPEN_MISSING; break;
                 case SDLK_F12: cmd = CMD_SIDEBAR; break;
                 case SDLK_I: cmd = CMD_DOC_THEME_TOGGLE; break;
                 // Zoom without Ctrl too. + is Shift+= on most layouts (SDLK_EQUALS).
@@ -2904,6 +2968,16 @@ int main(int argc, char **argv) {
             case CMD_FIND_PREV: search_move(reader, -1); break;
             case CMD_PROPERTIES: if (reader->doc) props_begin(&props, reader); break;
             case CMD_ABOUT:      about_begin(&props, renderer); break;
+            case CMD_REOPEN_MISSING:
+                // The whole tab: a drive plugged in brings back all of its panes.
+                if (tab_reopen_missing(tab)) {
+                    described_link = nullptr;
+                    tab_bar.dirty = true;
+                } else if (reader->missing) {
+                    snprintf(notice_text, sizeof(notice_text), "Still can't open %.40s", tab_title(reader));
+                    notice_until = SDL_GetTicks() + NOTICE_MS;
+                }
+                break;
             case CMD_REOPEN_CLOSED:
                 if (!tabs_reopen_closed()) {
                     snprintf(notice_text, sizeof(notice_text), closed_count > 0 ? "Too many tabs to reopen one"

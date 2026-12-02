@@ -54,6 +54,7 @@ enum command : int {
     CMD_BACK, CMD_FORWARD, CMD_MARK,
     CMD_FIRST_PAGE, CMD_LAST_PAGE, CMD_NEXT_PAGE, CMD_PREV_PAGE, CMD_GOTO_PAGE,
     CMD_SIDEBAR, CMD_PROPERTIES,
+    CMD_REOPEN_MISSING, // Ctrl+R, F5
     CMD_COPY, CMD_COPY_RAW,
     CMD_DOC_THEME_TOGGLE, // I
     CMD_DOC_THEME_AUTO, CMD_DOC_THEME_LIGHT, CMD_DOC_THEME_DARK, // in theme_mode order
@@ -89,6 +90,8 @@ static const CommandInfo COMMANDS[CMD_COUNT] = {
                                 "only this pane, unsplit, single pane, maximize pane, keep this pane" },
     [CMD_CLOSE_TAB]         = { "Close tab",            "",
                                 "close document, close file, remove tab" },
+    [CMD_REOPEN_MISSING]    = { "Try opening again",    "Ctrl+R, F5",
+                                "reload, refresh, missing file, retry, drive, plugged in, reopen document" },
     [CMD_REOPEN_CLOSED]     = { "Reopen closed tab",    "Ctrl+Shift+T",
                                 "undo close, restore tab, restore pane, closed split, bring back, recently closed" },
     [CMD_SPLIT_RIGHT]       = { "Split right",          "Ctrl+Enter",
@@ -418,6 +421,7 @@ static void palette_begin(Palette *p, const Reader *r, bool split, int tabs, boo
     // to go first instead.
     enum command list[CMD_COUNT];
     int n = 0;
+    if (r->missing) list[n++] = CMD_REOPEN_MISSING;
     list[n++] = CMD_OPEN;
     list[n++] = CMD_QUICK_OPEN;
     if (doc) {
