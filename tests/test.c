@@ -2393,7 +2393,7 @@ TEST(ctrl_w_closes_tabs_and_the_last_one_quits) {
 TEST(ctrl_o_and_ctrl_t_open_a_file_in_a_new_tab) {
     launch(doc("sample.pdf"));
     show(3, 0);
-    type("+"); // 110%: a new tab of a file not read before starts at it
+    type("+"); // 110% here; a file not read before starts at 100% anyway
     // Esc closes the dialog, and nothing else changes.
     ctrl(SDL_SCANCODE_T);
     key(SDL_SCANCODE_ESCAPE, 0);
@@ -2405,7 +2405,7 @@ TEST(ctrl_o_and_ctrl_t_open_a_file_in_a_new_tab) {
     CHECK_INT(tab_count, 2);
     CHECK_INT(active_tab, 1);
     CHECK_STR(tab_name(1), "labels.pdf");
-    CHECK_INT(zoom_percent(reader()->zoom), 110);
+    CHECK_INT(zoom_percent(reader()->zoom), 100);
     // Ctrl+O does the same; the tab goes at the end.
     alt(SDL_SCANCODE_1);
     ctrl(SDL_SCANCODE_O);
@@ -2429,6 +2429,7 @@ TEST(ctrl_o_and_ctrl_t_open_a_file_in_a_new_tab) {
 TEST(enter_with_modifiers_opens_the_file_here_or_in_a_split) {
     launch(doc("sample.pdf"));
     show(3, 0);
+    type("+"); // 110%: the files opened below weren't read before, so 100%
     Reader *first = reader();
     // Ctrl+Enter: a new pane to the right, which gets focus.
     ctrl(SDL_SCANCODE_O);
@@ -2441,7 +2442,9 @@ TEST(enter_with_modifiers_opens_the_file_here_or_in_a_split) {
     CHECK(root->child[0]->reader == first);
     CHECK(tab()->focus == root->child[1]);
     CHECK_STR(reader()->path, doc("labels.pdf"));
+    CHECK_INT(zoom_percent(reader()->zoom), 100);
     CHECK_INT(reader_current_page(first), 3); // the other pane is as it was
+    CHECK_INT(zoom_percent(first->zoom), 110);
     // Ctrl+Shift+Enter: a new pane below this one.
     ctrl(SDL_SCANCODE_O);
     type("wide");
@@ -2452,6 +2455,7 @@ TEST(enter_with_modifiers_opens_the_file_here_or_in_a_split) {
     CHECK(tab()->focus == root->child[1]->child[1]);
     // Shift+Enter: in this pane, replacing its document (Back returns).
     Reader *here = reader();
+    type("+");
     ctrl(SDL_SCANCODE_O);
     type("book");
     shift(SDL_SCANCODE_RETURN);
@@ -2459,8 +2463,10 @@ TEST(enter_with_modifiers_opens_the_file_here_or_in_a_split) {
     CHECK_INT(pane_count(root), 3);
     CHECK(reader() == here);
     CHECK_STR(reader()->path, doc("book.epub"));
+    CHECK_INT(zoom_percent(reader()->zoom), 100);
     alt(SDL_SCANCODE_LEFT);
     CHECK_STR(reader()->path, doc("wide.pdf"));
+    CHECK_INT(zoom_percent(reader()->zoom), 110); // as it was left
     // A pane too small to split: the dialog says so and stays.
     for (int i = 0; i < 4; i++) ctrl(SDL_SCANCODE_RETURN); // split until it can't
     int panes = pane_count(root);

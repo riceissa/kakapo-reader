@@ -1034,9 +1034,10 @@ static void reader_close(Reader *r) {
     *r = (Reader){};
 }
 
-// Replace the open document with `path`, keeping the view settings and
-// back/forward history. If the new file can't be opened, the current one
-// stays and `err` says why.
+// Replace the open document with `path`, keeping the back/forward
+// history. The zoom starts at the default, as for any document opened
+// (the file history may restore its own). If the new file can't be
+// opened, the current one stays and `err` says why.
 [[nodiscard]] static bool reader_replace(Reader *r, const char *path, char *err, size_t err_size) {
     Reader fresh = {};
     if (!reader_open(&fresh, path)) {
@@ -1044,8 +1045,6 @@ static void reader_close(Reader *r) {
         reader_close(&fresh);
         return false;
     }
-    fresh.zoom             = r->zoom;
-    fresh.scale            = r->scale;
     fresh.pixel_ratio      = r->pixel_ratio;
     fresh.max_texture_size = r->max_texture_size;
     memcpy(fresh.back, r->back, sizeof(r->back));
@@ -1733,9 +1732,8 @@ static bool tabs_open_path(const char *path) {
 // system picker) where `where` says, next to the active tab's focused
 // pane: in a new tab, in a new pane beside it, or in it. A pane with no
 // document (the blank tab the reader starts with) takes it in any case.
-// A new tab or pane starts at the zoom of the pane it was opened from,
-// or where the document was last left if it was read before. On failure
-// nothing changes and err says why.
+// The document starts at the default zoom, or where it was last left if
+// it was read before. On failure nothing changes and err says why.
 [[nodiscard]] static bool open_document(const char *path, enum open_where where, int divider, float min_size,
                                         char *err, size_t err_size) {
     Tab *t = &tabs[active_tab];
@@ -1758,8 +1756,6 @@ static bool tabs_open_path(const char *path) {
         free(r);
         return false;
     }
-    r->zoom             = here->zoom;
-    r->scale            = here->scale;
     r->pixel_ratio      = here->pixel_ratio;
     r->max_texture_size = here->max_texture_size;
     printf("opened '%s' (%d pages)\n", r->path, r->page_count);
