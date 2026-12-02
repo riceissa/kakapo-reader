@@ -6,8 +6,9 @@
 # portals. The file chooser portal (Ctrl+O, see file_picker.c) and the
 # file manager ("Open With", double-click: flatpak run --file-forwarding,
 # which the exported .desktop file uses) both hand the reader just the
-# files picked, as /run/user/<uid>/doc/... paths, which stay valid across
-# restarts for the session and recent files.
+# files picked, as /run/user/<uid>/doc/... paths. The file chooser's stay
+# valid across restarts, for the session and recent files; the file
+# manager's only until logout (see history.c).
 id: io.github.riceissa.kakapo-reader
 runtime: org.freedesktop.Platform
 runtime-version: '25.08'  # SDL 3.2.x: only use SDL functions since 3.2.0

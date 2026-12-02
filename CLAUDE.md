@@ -27,9 +27,10 @@ builds `build/kakapo-reader.flatpak`, a single file to hand out (it
 installs by double-click and pulls its runtime from Flathub). The Flatpak and `./install.sh`
 share the `.desktop` name, so have only one installed. The sandbox has no
 file access: files come from the file chooser portal (kept across reboots)
-or the file manager (`--file-forwarding`: a new `/run/user/<uid>/doc/<id>`
-path after each logout, which is why history.c also matches the portal's
-host path).
+or the file manager (`--file-forwarding`: lent only until logout, then a new
+`/run/user/<uid>/doc/<id>` path, which is why history.c also matches the
+portal's host path; a session tab left on one comes back missing, and
+Ctrl+R opens the file picker in its real folder to choose it again).
 
 The session lives in `$XDG_STATE_HOME/kakapo-reader/session` (default
 `~/.local/state/...`). With no session and no file argument, the reader

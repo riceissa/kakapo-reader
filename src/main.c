@@ -3034,6 +3034,9 @@ int main(int argc, char **argv) {
                     // The whole tab: a drive plugged in brings back all of its panes.
                     described_link = nullptr;
                     tab_bar.dirty = true;
+                } else if (reader->missing && history_host(reader->path)) {
+                    // Lent until logout: choose it again (see file_picker_regrant).
+                    file_picker_regrant(window, reader, history_host(reader->path));
                 } else if (reader->missing) {
                     snprintf(notice_text, sizeof(notice_text), "Still can't open %.40s", tab_title(reader));
                     notice_until = SDL_GetTicks() + NOTICE_MS;

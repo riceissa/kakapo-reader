@@ -22,6 +22,10 @@ static Uint32 FILE_PICKER_EVENT; // event.user.data1 = malloc'd path, or nullptr
 static struct {
     bool active; // a picker is up
     char folder[PATH_MAX]; // where the dialog starts (SDL may read it until the answer)
+    // Up for file_picker_regrant: the missing reader to bring back, its
+    // path, and the real path of its file.
+    Reader *regrant;
+    char regrant_path[PATH_MAX], regrant_host[PATH_MAX];
 } file_picker;
 
 static bool file_picker_wanted(void) {
@@ -64,10 +68,56 @@ static void file_picker_begin(SDL_Window *window, const char *near) {
                            file_picker.folder[0] ? file_picker.folder : nullptr, false);
 }
 
+// Ctrl+R / F5 on missing reader r, whose file came through the document
+// portal and was only lent until logout (see history.c): the picker, in
+// the file's folder (host is its real path), to choose it again. Chosen,
+// it opens in r where it was left; another file opens as usual.
+static void file_picker_regrant(SDL_Window *window, Reader *r, const char *host) {
+    if (file_picker.active) return;
+    file_picker_begin(window, host);
+    file_picker.regrant = r;
+    snprintf(file_picker.regrant_path, sizeof(file_picker.regrant_path), "%s", r->path);
+    snprintf(file_picker.regrant_host, sizeof(file_picker.regrant_host), "%s", host);
+}
+
+// The picker's answer to file_picker_regrant: if `path` is the file it
+// was up for, bring its missing pane back with it and focus that. False
+// if it isn't, or that pane is gone (closed meanwhile).
+static bool file_picker_regranted(const char *path) {
+    Reader *r = file_picker.regrant;
+    file_picker.regrant = nullptr;
+    char host[PATH_MAX];
+    bool same = strcmp(path, file_picker.regrant_host) == 0 ||
+                (portal_host_path(path, host, sizeof(host)) && strcmp(host, file_picker.regrant_host) == 0);
+    if (!r || !same) return false;
+    for (int i = 0; i < tab_count; i++) {
+        for (Pane *p = pane_first_leaf(tabs[i].root); p; p = pane_next_leaf(p)) {
+            if (p->reader != r || !r->missing || strcmp(r->path, file_picker.regrant_path) != 0) continue;
+            snprintf(r->path, sizeof(r->path), "%s", path);
+            if (!reader_reopen(r)) {
+                fprintf(stderr, "error: could not open '%s': %s\n", path, r->error);
+                snprintf(r->path, sizeof(r->path), "%s", file_picker.regrant_path);
+                return false;
+            }
+            history_restore_book_offset(r); // the session has positions, not this
+            p->sidebar.drawn[0] = 0;
+            tabs_activate(i);
+            tabs[i].focus = p;
+            return true;
+        }
+    }
+    return false;
+}
+
 // Handle the picker's answer (takes path; nullptr if cancelled). Returns
 // true if a document was opened.
 static bool file_picker_handle(SDL_Window *window, char *path, int divider, float min_size) {
     file_picker.active = false;
+    if (file_picker.regrant && path && file_picker_regranted(path)) {
+        free(path);
+        return true;
+    }
+    file_picker.regrant = nullptr;
     bool blank = tab_count > 0 && !reader_has_doc(tabs[active_tab].focus->reader);
     bool opened = false;
     if (!path) {

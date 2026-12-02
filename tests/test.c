@@ -142,6 +142,7 @@ static struct {
     // (empty: Cancel).
     int  pickers;
     char picker_filter[256];
+    char picker_folder[PATH_MAX]; // where it was last shown ("" for nowhere in particular)
     char pick[PATH_MAX];
 
     // Handshake between the test thread and the reader's main thread.
@@ -201,6 +202,7 @@ static void test_ShowOpenFileDialog(SDL_DialogFileCallback callback, void *userd
                                     const char *default_location, bool allow_many) {
     T.pickers++;
     snprintf(T.picker_filter, sizeof(T.picker_filter), "%s", nfilters > 0 ? filters[0].pattern : "");
+    snprintf(T.picker_folder, sizeof(T.picker_folder), "%s", default_location ? default_location : "");
     const char *files[] = { T.pick[0] ? T.pick : nullptr, nullptr };
     callback(userdata, files, 0);
 }
@@ -2946,6 +2948,7 @@ TEST(a_file_missing_at_startup_keeps_its_tab_until_ctrl_r_opens_it) {
         // Still not there: trying again, or going away and back, changes nothing.
         ctrl(SDL_SCANCODE_R);
         CHECK(reader()->missing);
+        CHECK_INT(T.pickers, 0); // (no file picker: see a_file_lent_until_logout_is_chosen_again_with_ctrl_r)
         alt(SDL_SCANCODE_1);
         alt(SDL_SCANCODE_2);
         CHECK(reader()->missing);
@@ -3024,6 +3027,81 @@ TEST(a_missing_tab_closes_with_ctrl_w) {
     ctrl(SDL_SCANCODE_W);
     quit();
     CHECK_LACKS(read_file(session_file()), "drive/");
+}
+
+// In a Flatpak, a file opened from the file manager (flatpak run
+// --file-forwarding) is lent to the reader through the document portal
+// until logout: then its /run/user/<uid>/doc/<id>/ path is gone, though
+// the file is still there. Its tab comes back missing, the note names the
+// real file (the history recorded it), and Ctrl+R opens the file picker in
+// its folder: choosing it brings the tab back where it was, under its new
+// portal path. Portal files are stood in for by files with the portal's
+// xattr.
+
+// A copy of sample.pdf at `path` as the document portal shows it, lent
+// from `host`.
+static void make_portal_file(const char *path, const char *host) {
+    write_file(path, "");
+    FILE *in = fopen(doc("sample.pdf"), "rb"), *out = fopen(path, "wb");
+    REQUIRE(in && out);
+    char buf[65536];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), in)) > 0) fwrite(buf, 1, n, out);
+    fclose(in);
+    fclose(out);
+    REQUIRE(setxattr(path, "user.document-portal.host-path", host, strlen(host), 0) == 0);
+}
+
+TEST(a_file_lent_until_logout_is_chosen_again_with_ctrl_r) {
+    setenv("READER_FILE_PICKER", "system", 1);
+    char host[PATH_MAX], folder[PATH_MAX], old_path[PATH_MAX], new_path[PATH_MAX];
+    snprintf(host, sizeof(host), "%s", out_file("home/sample.pdf"));
+    snprintf(folder, sizeof(folder), "%s", out_file("home/"));
+    snprintf(old_path, sizeof(old_path), "%s", out_file("doc/1111/sample.pdf")); // gone at logout
+    snprintf(new_path, sizeof(new_path), "%s", out_file("doc/2222/sample.pdf")); // lent again
+    make_portal_file(new_path, host);
+    char text[PATH_MAX * 3];
+    snprintf(text, sizeof(text), "window %d %d 0\nactive 0\ntab 150 5 10.00 306.00 sidebar=1 %s\n",
+             WINDOW_W, WINDOW_H, old_path);
+    write_file(session_file(), text);
+    snprintf(text, sizeof(text), "file 1 150 5 10.00 306.00 sidebar=1 %s\nhost %s\n", old_path, host);
+    write_file(history_file(), text);
+
+    launch();
+    CHECK(reader()->missing);
+    CHECK_STR(history_host(reader()->path), host); // what the note shows
+    // Cancel: still missing.
+    ctrl(SDL_SCANCODE_R);
+    step(); // the picker's answer comes back as an event
+    CHECK_INT(T.pickers, 1);
+    CHECK_STR(T.picker_folder, folder);
+    CHECK_INT(tab_count, 1);
+    CHECK(reader()->missing);
+    // Another file opens as usual, in a new tab.
+    snprintf(T.pick, sizeof(T.pick), "%s", doc("labels.pdf"));
+    ctrl(SDL_SCANCODE_R);
+    step();
+    CHECK_INT(T.pickers, 2);
+    CHECK_INT(tab_count, 2);
+    CHECK_STR(tab_name(1), "labels.pdf");
+    CHECK(tabs[0].focus->reader->missing);
+    // The file itself comes back in its tab, where it was.
+    alt(SDL_SCANCODE_1);
+    snprintf(T.pick, sizeof(T.pick), "%s", new_path);
+    key(SDL_SCANCODE_F5, 0);
+    step();
+    CHECK_INT(T.pickers, 3);
+    CHECK_INT(tab_count, 2);
+    CHECK_INT(active_tab, 0);
+    CHECK_BACK_WHERE_IT_WAS();
+    CHECK_STR(reader()->path, new_path);
+    // Saved under its new path, and the history's entry moved to it.
+    quit();
+    CHECK_CONTAINS(read_file(session_file()), new_path);
+    CHECK_LACKS(read_file(session_file()), old_path);
+    const char *history_text = read_file(history_file());
+    CHECK_CONTAINS(history_text, new_path);
+    CHECK_LACKS(history_text, old_path);
 }
 
 // --- Reloading a changed file (Ctrl+R, F5) -----------------------------------------
@@ -3825,6 +3903,7 @@ static const Test TESTS[] = {
     T_(switching_to_a_missing_tab_tries_it_again),
     T_(a_missing_pane_keeps_its_place_in_a_split_until_f5_opens_it),
     T_(a_missing_tab_closes_with_ctrl_w),
+    T_(a_file_lent_until_logout_is_chosen_again_with_ctrl_r),
     T_(reopening_a_file_comes_back_where_it_was_left),
     T_(a_second_launch_hands_its_files_to_the_running_reader),
     T_(a_second_launch_doesnt_pass_on_file_names_with_line_breaks),

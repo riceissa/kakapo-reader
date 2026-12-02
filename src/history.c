@@ -13,13 +13,18 @@
 //
 // In a Flatpak, files come through the document portal as
 // /run/user/<uid>/doc/<id>/<name>, and the ones the file manager hands over
-// get a new <id> after every logout. So such a file line is followed by
+// get a new <id> after every logout (flatpak run --file-forwarding adds
+// them to the portal for the session only; the file chooser's stay). So
+// such a file line is followed by
 //
 //   host <the file's real path, outside the sandbox>
 //
 // (from the portal's xattr), and a file is found by that as well: reopened
 // under a new <id>, it comes back where it was, and its entry takes the new
-// path (the old one is dead).
+// path (the old one is dead). A tab left on such a file at logout can't be
+// reopened by the reader on its own (the sandbox can't see the real file):
+// it's kept as a missing one whose note names the real path, and Ctrl+R
+// opens the picker there to choose the file again (file_picker_regrant).
 //
 // Updated when a document is closed (tab closed, replaced by another, quit)
 // and when one is opened. Tabs restored from the session use the session's
@@ -126,6 +131,16 @@ static void history_load(void) {
         last_kept = true;
     }
     fclose(f);
+}
+
+// The real path behind document portal path `path`, as recorded while it
+// was open, or nullptr. For a portal path that's gone (see the missing
+// note and file_picker_regrant), whose real path can't be read anymore.
+// Belongs to the history.
+static const char *history_host(const char *path) {
+    history_load();
+    const HistoryEntry *h = history_find_path(path);
+    return h ? h->host : nullptr;
 }
 
 static int compare_history(const void *a, const void *b) {
