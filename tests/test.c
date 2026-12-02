@@ -3721,6 +3721,58 @@ TEST(palette_opens_recent_files) {
     key(SDL_SCANCODE_ESCAPE, 0);
 }
 
+// Where a portal file really is: its real folder in the properties (with
+// the portal path too), in the palette's and Ctrl+P's recent files, which
+// also find it by its real path.
+// (make_portal_file: see a_file_lent_until_logout_is_chosen_again_with_ctrl_r.)
+TEST(a_portal_file_shows_its_real_path) {
+    char host[PATH_MAX], folder[PATH_MAX], portal[PATH_MAX];
+    snprintf(host, sizeof(host), "%s", out_file("home/Books/sample.pdf"));
+    snprintf(folder, sizeof(folder), "%s", out_file("home/Books"));
+    snprintf(portal, sizeof(portal), "%s", out_file("doc/3333/sample.pdf"));
+    make_portal_file(portal, host);
+    launch(portal, doc("labels.pdf"));
+    alt(SDL_SCANCODE_1);
+    CHECK_STR(reader()->path, portal);
+    ctrl(SDL_SCANCODE_D);
+    const char *text = copy_properties();
+    char want[PATH_MAX + 32];
+    CHECK_CONTAINS(text, "File: sample.pdf\n");
+    snprintf(want, sizeof(want), "Folder: %s\n", folder);
+    CHECK_CONTAINS(text, want);
+    snprintf(want, sizeof(want), "Portal path: %s\n", portal);
+    CHECK_CONTAINS(text, want);
+    CHECK_CONTAINS(text, "Size: ");
+    key(SDL_SCANCODE_ESCAPE, 0);
+
+    // An ordinary file has no portal path.
+    alt(SDL_SCANCODE_2);
+    ctrl(SDL_SCANCODE_D);
+    CHECK_LACKS(copy_properties(), "Portal path");
+    key(SDL_SCANCODE_ESCAPE, 0);
+
+    // The palette: its real folder, and "Books" (only in the real path) finds it.
+    ctrl(SDL_SCANCODE_K);
+    type("Books");
+    int i = palette_find("sample.pdf");
+    REQUIRE(i >= 0);
+    CHECK_INT(palette_item(i)->cmd, CMD_OPEN_RECENT_FILE);
+    CHECK_STR(palette_item(i)->path, portal); // what it opens
+    CHECK_CONTAINS(palette_item(i)->keys, "home/Books");
+    CHECK_LACKS(palette_item(i)->keys, "doc/3333");
+    key(SDL_SCANCODE_ESCAPE, 0);
+
+    // Ctrl+P finds it by its real path too.
+    alt(SDL_SCANCODE_1);
+    ctrl(SDL_SCANCODE_W); // (so it isn't open, and isn't left out of the list)
+    CHECK_INT(tab_count, 1);
+    CHECK_STR(tab_name(0), "labels.pdf");
+    ctrl(SDL_SCANCODE_P);
+    type("Books");
+    shift(SDL_SCANCODE_RETURN);
+    CHECK_STR(reader()->path, portal);
+}
+
 // The system picker (the Flatpak's): the file picked opens in a new tab,
 // or in the blank tab the reader starts with, which Cancel closes.
 TEST(file_picker_opens_the_file_in_a_new_tab) {
@@ -4048,6 +4100,7 @@ static const Test TESTS[] = {
     T_(palette_matches_fuzzily_and_by_other_words),
     T_(palette_goes_to_a_page),
     T_(palette_opens_recent_files),
+    T_(a_portal_file_shows_its_real_path),
     T_(palette_puts_recently_used_commands_first),
     T_(palette_works_with_the_mouse),
 };

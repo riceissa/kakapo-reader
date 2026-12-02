@@ -5,8 +5,6 @@
 // A box in the middle of the pane: which file, why it didn't open, and
 // what to do about it.
 
-static const char *history_host(const char *path); // history.c
-
 typedef struct {
     SDL_Texture *texture;
     int  tex_w, tex_h;

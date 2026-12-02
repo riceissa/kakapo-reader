@@ -1,7 +1,8 @@
 // Document properties overlay (Ctrl+D, or the toolbar menu). #included
 // from main.c.
 //
-// Shows the file (name, folder, size), what the document says about
+// Shows the file (name, folder, size; in a Flatpak its real place, and
+// the document portal path it's opened as), what the document says about
 // itself (title, author, dates, ...), its page count and size, and the
 // fonts it uses. Finding the fonts can take a while in a long document,
 // so like search it's done a few pages per frame (props_step) while the
@@ -240,6 +241,8 @@ static void props_end(Properties *p) {
     *p = (Properties){ .texture = texture, .tex_w = tex_w, .tex_h = tex_h };
 }
 
+static bool portal_host_path(const char *path, char *out, size_t size); // history.c
+
 // Open the overlay for r's document.
 static void props_begin(Properties *p, Reader *r) {
     props_end(p);
@@ -251,13 +254,19 @@ static void props_begin(Properties *p, Reader *r) {
     p->seen  = arena_append(&p->seen_arena, 0);
     fz_context *ctx = r->ctx;
 
-    const char *slash = strrchr(r->path, '/');
-    props_add_field(p, "File", slash ? slash + 1 : r->path);
+    // In a Flatpak, the file's real path, not the document portal's
+    // /run/user/<uid>/doc/<id>/<name> it's opened as (that's shown too).
+    char host[PATH_MAX];
+    bool portal = portal_host_path(r->path, host, sizeof(host));
+    const char *path = portal ? host : r->path;
+    const char *slash = strrchr(path, '/');
+    props_add_field(p, "File", slash ? slash + 1 : path);
     if (slash) {
         char folder[PATH_MAX];
-        snprintf(folder, sizeof(folder), "%.*s", (int)(slash - r->path), r->path);
+        snprintf(folder, sizeof(folder), "%.*s", (int)(slash - path), path);
         props_add_field(p, "Folder", folder[0] ? folder : "/");
     }
+    if (portal) props_add_field(p, "Portal path", r->path);
     struct stat st;
     if (stat(r->path, &st) == 0) {
         char size[64];

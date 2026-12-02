@@ -93,8 +93,9 @@ typedef struct {
 
     // Recent mode: a list of paths (copies) instead of a folder listing.
     bool   recent_mode;
-    Arena  recent_arena; // holds recent and the paths, emptied when it's remade
+    Arena  recent_arena; // holds recent, recent_shown and the paths, emptied when it's remade
     char **recent;
+    char **recent_shown; // the path shown and matched: the real one behind a portal path (recent_shown_path)
     int    recent_count;
     char   doc_path[PATH_MAX]; // the document the dialog was opened from, for switching modes
 
@@ -106,6 +107,29 @@ typedef struct {
 static bool path_is_dir(const char *path) {
     struct stat st;
     return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static const char *history_host(const char *path); // history.c
+
+// The path to show for a recent file: in a Flatpak, a file is opened as
+// /run/user/<uid>/doc/<id>/<name>, which says nothing about where it is,
+// so the real path behind it (the history has it) if known.
+static const char *recent_shown_path(const char *path) {
+    const char *host = history_host(path);
+    return host ? host : path;
+}
+
+// The folder of `path` as a recent files list shows it, with ~ for home.
+static void recent_folder(char *out, size_t size, const char *path) {
+    const char *home = getenv("HOME");
+    size_t home_len = home ? strlen(home) : 0;
+    const char *slash = strrchr(path, '/');
+    int folder_len = slash ? (int)(slash - path) : 0;
+    if (home_len && strncmp(path, home, home_len) == 0 && (path[home_len] == '/' || path[home_len] == 0)) {
+        snprintf(out, size, "~%.*s", SDL_max(0, folder_len - (int)home_len), path + home_len);
+    } else {
+        snprintf(out, size, "%.*s", folder_len, path);
+    }
 }
 
 static bool contains_ignoring_case(const char *haystack, const char *needle) {
@@ -165,7 +189,7 @@ static void open_dialog_refresh(OpenDialog *d) {
     if (d->recent_mode) {
         d->matches = arena_push(&d->match_arena, d->recent_count * sizeof(*d->matches));
         for (int i = 0; i < d->recent_count; i++) {
-            if (contains_ignoring_case(d->recent[i], d->input)) d->matches[d->match_count++] = i;
+            if (contains_ignoring_case(d->recent_shown[i], d->input) || contains_ignoring_case(d->recent[i], d->input)) d->matches[d->match_count++] = i;
         }
         d->valid_len = (d->match_count > 0 || d->input_len == 0) ? d->input_len : 0;
         return;
@@ -244,7 +268,11 @@ static void open_dialog_begin_recent(OpenDialog *d, const char *current_doc_path
     if (current_doc_path != d->doc_path) snprintf(d->doc_path, sizeof(d->doc_path), "%s", current_doc_path);
     arena_reset(&d->recent_arena);
     d->recent = arena_push(&d->recent_arena, count * sizeof(*d->recent));
-    for (int i = 0; i < count; i++) d->recent[i] = arena_strdup(&d->recent_arena, paths[i]);
+    d->recent_shown = arena_push(&d->recent_arena, count * sizeof(*d->recent_shown));
+    for (int i = 0; i < count; i++) {
+        d->recent[i] = arena_strdup(&d->recent_arena, paths[i]);
+        d->recent_shown[i] = arena_strdup(&d->recent_arena, recent_shown_path(paths[i]));
+    }
     d->recent_count = count;
     d->recent_mode = true;
     open_dialog_set_input(d, "");
@@ -430,21 +458,14 @@ static void open_dialog_render(OpenDialog *d, SDL_Renderer *renderer, int w, int
 
         // Matches.
         float y = list_y;
-        const char *home = getenv("HOME");
-        size_t home_len = home ? strlen(home) : 0;
         for (int row = 0; row < OPEN_VISIBLE_ROWS && d->list_scroll + row < d->match_count; row++) {
             if (d->recent_mode) {
                 // File name, then its folder dimmed (with ~ for the home folder).
-                const char *path = d->recent[d->matches[d->list_scroll + row]];
+                const char *path = d->recent_shown[d->matches[d->list_scroll + row]];
                 const char *slash = strrchr(path, '/');
                 const char *name = slash ? slash + 1 : path;
                 char folder[PATH_MAX];
-                int folder_len = slash ? (int)(slash - path) : 0;
-                if (home_len && strncmp(path, home, home_len) == 0 && (path[home_len] == '/' || path[home_len] == 0)) {
-                    snprintf(folder, sizeof(folder), "~%.*s", folder_len - (int)home_len, path + home_len);
-                } else {
-                    snprintf(folder, sizeof(folder), "%.*s", folder_len, path);
-                }
+                recent_folder(folder, sizeof(folder), path);
                 float nx = ui_draw_text(dev, name, -1, pad * 1.6f, y + text_dy, size, theme.text);
                 char shown[PATH_MAX];
                 ui_ellipsize(shown, sizeof(shown), folder, (float)w - pad * 2.0f - (nx + pad), size * 0.9f);

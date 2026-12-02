@@ -168,7 +168,8 @@ typedef struct {
     const char  *name;
     const char  *keys; // shortcut, dimmed on the right; for a recent file, its folder
     const char  *also;
-    const char  *path; // CMD_OPEN_RECENT_FILE
+    const char  *path;  // CMD_OPEN_RECENT_FILE
+    const char  *shown; // and the path shown for it (recent_shown_path)
     int          page; // CMD_GOTO_PAGE_N: 0-based
 } PaletteItem;
 
@@ -327,7 +328,10 @@ static PaletteMatch palette_score(const PaletteItem *it, const PaletteQuery *pq)
     PaletteMatch best = { .score = -1 };
     int s = palette_text_score(str_from_cstr(it->name), pq);
     if (s >= 0) best.score = s + 2;
-    if (it->path && best.score < 0 && fuzzy_contains(str_from_cstr(it->path), str_from_cstr(pq->q))) best.score = 1;
+    if (it->path && best.score < 0 && (fuzzy_contains(str_from_cstr(it->shown), str_from_cstr(pq->q)) ||
+                                       fuzzy_contains(str_from_cstr(it->path), str_from_cstr(pq->q)))) {
+        best.score = 1;
+    }
     for (Str also = it->also ? str_from_cstr(it->also) : (Str){}; also.len > 0; ) {
         Str w = str_trim_left(str_chop_by_delim(&also, ','));
         if (w.len == 0) continue;
@@ -496,28 +500,24 @@ static void palette_begin(Palette *p, const Reader *r, bool split, int tabs, boo
         palette_add(p, c, name, keys);
     }
 
-    // Recent files: name, and its folder dimmed (with ~ for home).
+    // Recent files: name, and its folder dimmed (with ~ for home; the real
+    // one for a document portal path).
     arena_reset(&p->arena);
     static const char *recent[PALETTE_MAX_RECENT];
     int nr = history_recent(recent, PALETTE_MAX_RECENT, doc ? r->path : nullptr);
-    const char *home = getenv("HOME");
-    size_t home_len = home ? strlen(home) : 0;
     for (int i = 0; i < nr; i++) {
-        const char *path = arena_strdup(&p->arena, recent[i]);
-        const char *slash = strrchr(path, '/');
-        int folder_len = slash ? (int)(slash - path) : 0;
+        const char *path  = arena_strdup(&p->arena, recent[i]);
+        const char *shown = arena_strdup(&p->arena, recent_shown_path(recent[i]));
+        const char *slash = strrchr(shown, '/');
         char folder[PATH_MAX];
-        if (home_len && strncmp(path, home, home_len) == 0 && (path[home_len] == '/' || path[home_len] == 0)) {
-            snprintf(folder, sizeof(folder), "~%.*s", SDL_max(0, folder_len - (int)home_len), path + home_len);
-        } else {
-            snprintf(folder, sizeof(folder), "%.*s", folder_len, path);
-        }
+        recent_folder(folder, sizeof(folder), shown);
         if (p->item_count >= PALETTE_MAX_ITEMS - 1) break;
         p->items[p->item_count++] = (PaletteItem){
-            .cmd  = CMD_OPEN_RECENT_FILE,
-            .name = slash ? slash + 1 : path,
-            .keys = arena_strdup(&p->arena, folder),
-            .path = path,
+            .cmd   = CMD_OPEN_RECENT_FILE,
+            .name  = slash ? slash + 1 : shown,
+            .keys  = arena_strdup(&p->arena, folder),
+            .path  = path,
+            .shown = shown,
         };
     }
 
