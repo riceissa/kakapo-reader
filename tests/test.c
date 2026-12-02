@@ -3026,6 +3026,74 @@ TEST(a_missing_tab_closes_with_ctrl_w) {
     CHECK_LACKS(read_file(session_file()), "drive/");
 }
 
+// --- Reloading a changed file (Ctrl+R, F5) -----------------------------------------
+
+// rebuilt.pdf in the test's folder, a link to `target`: changing the
+// target is the file being rebuilt.
+static const char *rebuilt_doc(void) { return out_file("rebuilt.pdf"); }
+static void rebuild_as(const char *target) { make_link(rebuilt_doc(), doc(target)); }
+
+TEST(ctrl_r_and_f5_reload_a_changed_file_where_it_was) {
+    rebuild_as("sample.pdf");
+    launch(rebuilt_doc());
+    type("++");
+    key(SDL_SCANCODE_F12, 0);
+    ctrl(SDL_SCANCODE_F);
+    type("zebra");
+    click_rect(toolbar().page_box);
+    type("6");
+    key(SDL_SCANCODE_RETURN, 0);
+    Reader *r = reader();
+    CHECK_INT(r->page_count, 12);
+    CHECK_INT(current_page(), 5);
+    int back = r->back_count;
+    CHECK(back > 0);
+    const fz_document *before = r->doc;
+
+    rebuild_as("labels.pdf"); // 8 pages
+    ctrl(SDL_SCANCODE_R);
+    CHECK(r->doc != nullptr && r->doc != before);
+    CHECK(!r->missing);
+    CHECK_INT(r->page_count, 8);
+    CHECK_INT(current_page(), 5);
+    CHECK_INT(zoom_percent(r->zoom), 125);
+    CHECK(r->sidebar_open);
+    CHECK_STR(r->search.query, "zebra");
+    CHECK_INT(r->back_count, back);
+    CHECK_CONTAINS(window_title(), "rebuilt.pdf  [6 / 8]  125%");
+
+    // F5 too. The search runs again in the new text, without moving the view.
+    rebuild_as("sample.pdf");
+    key(SDL_SCANCODE_F5, 0);
+    CHECK_INT(r->page_count, 12);
+    for (int k = 0; k < 50 && search_scanning(r); k++) step();
+    CHECK_INT(r->search.hit_count, 3);
+    CHECK_INT(current_page(), 5);
+
+    // Gone (or half written): the open copy stays.
+    before = r->doc;
+    unlink(rebuilt_doc());
+    ctrl(SDL_SCANCODE_R);
+    CHECK(r->doc == before);
+    CHECK(!r->missing);
+    CHECK_INT(r->page_count, 12);
+    CHECK_INT(current_page(), 5);
+}
+
+TEST(reloading_a_file_reloads_every_pane_showing_it) {
+    rebuild_as("sample.pdf");
+    launch(rebuilt_doc(), doc("labels.pdf"));
+    alt(SDL_SCANCODE_1);
+    ctrl(SDL_SCANCODE_RETURN); // a second pane of it
+    CHECK_INT(pane_count(tab()->root), 2);
+    const fz_document *other = tabs[1].focus->reader->doc;
+
+    rebuild_as("wide.pdf"); // 3 pages
+    ctrl(SDL_SCANCODE_R);
+    for (Pane *p = pane_first_leaf(tab()->root); p; p = pane_next_leaf(p)) CHECK_INT(p->reader->page_count, 3);
+    CHECK(tabs[1].focus->reader->doc == other); // another file: left alone
+}
+
 TEST(reopening_a_file_comes_back_where_it_was_left) {
     launch(doc("sample.pdf"));
     if (T.phase == 0) {
@@ -3751,6 +3819,8 @@ static const Test TESTS[] = {
     T_(open_dialog_dims_the_document_behind_it),
     T_(ctrl_p_quick_opens_recently_read_files),
     T_(session_restores_tabs_panes_and_places),
+    T_(ctrl_r_and_f5_reload_a_changed_file_where_it_was),
+    T_(reloading_a_file_reloads_every_pane_showing_it),
     T_(a_file_missing_at_startup_keeps_its_tab_until_ctrl_r_opens_it),
     T_(switching_to_a_missing_tab_tries_it_again),
     T_(a_missing_pane_keeps_its_place_in_a_split_until_f5_opens_it),

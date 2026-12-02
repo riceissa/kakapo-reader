@@ -65,8 +65,9 @@
 //                             see theme.c)
 //   Drag the sidebar's edge   resize it (one width for all panes)
 //   Ctrl+D, toolbar menu      document properties: file, metadata, fonts (see properties.c)
-//   Ctrl+R, F5                try again to open a document that was missing at startup
-//                             (its drive not plugged in, say; see Reader.missing)
+//   Ctrl+R, F5                reload the document from its file (in every pane showing it),
+//                             keeping the place; or try again to open one that was missing
+//                             at startup (its drive not plugged in, say; see Reader.missing)
 //   Ctrl+K                    command palette: search everything there is to do now, with
 //                             its shortcut (also Ctrl+Shift+P, :, Alt+X; see palette.c)
 //   Ctrl+Q                    quit (tabs, panes and positions are saved; see session.c)
@@ -1815,6 +1816,58 @@ static bool tabs_open_path(const char *path) {
     return true;
 }
 
+// Read r's document from its file again (it changed on disk: a PDF
+// being rebuilt, say), keeping the view: the place on the page it was
+// on, zoom, sidebar, back/forward, book page numbering and the search.
+// On failure (the file is gone, or half written) the open one stays and
+// err says why.
+[[nodiscard]] static bool reader_reload(Reader *r, char *err, size_t err_size) {
+    Reader old = *r; // the view to keep (what it points to goes with the old document)
+    int page = reader_current_page(r);
+    float offset = r->scroll_y - r->page_top[page];
+    char path[PATH_MAX];
+    memcpy(path, r->path, sizeof(path));
+    if (!reader_replace(r, path, err, err_size)) return false;
+    page = SDL_clamp(page, 0, r->page_count - 1);
+    r->zoom            = old.zoom;
+    r->scale           = reader_compute_scale(r);
+    r->scroll_y        = r->page_top[page] + offset; // clamped before drawing
+    r->center_x        = old.center_x;
+    r->sidebar_open    = old.sidebar_open;
+    r->outline_scroll  = old.outline_scroll;
+    r->has_book_offset = old.has_book_offset;
+    r->book_offset     = old.book_offset;
+    if (old.search.query[0]) {
+        // Found again in the new text, without jumping to a match.
+        search_set_query(r, old.search.query, r->scroll_y);
+        r->search.pending = 0;
+        r->search.visible = old.search.visible;
+    }
+    printf("reloaded '%s' (%d pages)\n", r->path, r->page_count);
+    return true;
+}
+
+// Ctrl+R / F5: reload `path` in every pane showing it, so none is left
+// with the old copy. Returns false (err says why) if it couldn't be read;
+// then the panes keep what they had (all of them, unless the file
+// changed again between two panes).
+[[nodiscard]] static bool reload_document(const char *path, char *err, size_t err_size) {
+    char wanted[PATH_MAX];
+    snprintf(wanted, sizeof(wanted), "%s", path); // `path` is a reader's, which is about to change
+    for (int i = 0; i < tab_count; i++) {
+        for (Pane *p = pane_first_leaf(tabs[i].root); p; p = pane_next_leaf(p)) {
+            Reader *r = p->reader;
+            if (!r->doc || strcmp(r->path, wanted) != 0) continue;
+            if (!reader_reload(r, err, err_size)) {
+                fprintf(stderr, "error: could not reload '%s': %s\n", wanted, err);
+                return false;
+            }
+            p->sidebar.drawn[0] = 0; // its key has the document's address, which may be reused
+        }
+    }
+    return true;
+}
+
 // The user set or cleared r's book page numbering: the same document in
 // other panes follows, and the file history keeps it.
 static void book_offset_changed(const Reader *r) {
@@ -2861,7 +2914,7 @@ int main(int argc, char **argv) {
                     case SDLK_G: cmd = shift ? CMD_FIND_PREV : CMD_FIND_NEXT; break;
                     case SDLK_F: cmd = CMD_FIND; break;
                     case SDLK_D: cmd = CMD_PROPERTIES; break;
-                    case SDLK_R: cmd = CMD_REOPEN_MISSING; break;
+                    case SDLK_R: cmd = CMD_RELOAD; break;
                     case SDLK_T: cmd = shift ? CMD_REOPEN_CLOSED : CMD_NEW_TAB; break;
                     case SDLK_K: cmd = CMD_PALETTE; break;
                     case SDLK_P: cmd = shift ? CMD_PALETTE : CMD_QUICK_OPEN; break; // as in VS Code
@@ -2894,7 +2947,7 @@ int main(int argc, char **argv) {
                 }
                 switch (key) {
                 case SDLK_F3: cmd = (e.key.mod & SDL_KMOD_SHIFT) ? CMD_FIND_PREV : CMD_FIND_NEXT; break;
-                case SDLK_F5: cmd = CMD_REOPEN_MISSING; break;
+                case SDLK_F5: cmd = CMD_RELOAD; break;
                 case SDLK_F12: cmd = CMD_SIDEBAR; break;
                 case SDLK_I: cmd = CMD_DOC_THEME_TOGGLE; break;
                 // Zoom without Ctrl too. + is Shift+= on most layouts (SDLK_EQUALS).
@@ -2968,9 +3021,17 @@ int main(int argc, char **argv) {
             case CMD_FIND_PREV: search_move(reader, -1); break;
             case CMD_PROPERTIES: if (reader->doc) props_begin(&props, reader); break;
             case CMD_ABOUT:      about_begin(&props, renderer); break;
-            case CMD_REOPEN_MISSING:
-                // The whole tab: a drive plugged in brings back all of its panes.
-                if (tab_reopen_missing(tab)) {
+            case CMD_RELOAD:
+                if (reader->doc) {
+                    char err[512] = "";
+                    bool ok = reload_document(reader->path, err, sizeof(err));
+                    toolbar.drawn[0] = 0; // its key has the document's address, which may be reused
+                    described_link = nullptr;
+                    if (ok) snprintf(notice_text, sizeof(notice_text), "Reloaded %.50s", tab_title(reader));
+                    else    snprintf(notice_text, sizeof(notice_text), "Could not reload %.44s", tab_title(reader));
+                    notice_until = SDL_GetTicks() + NOTICE_MS;
+                } else if (tab_reopen_missing(tab)) {
+                    // The whole tab: a drive plugged in brings back all of its panes.
                     described_link = nullptr;
                     tab_bar.dirty = true;
                 } else if (reader->missing) {
