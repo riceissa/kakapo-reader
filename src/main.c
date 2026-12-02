@@ -19,7 +19,7 @@
 //   Ctrl+click a link         open where it goes in a new pane to the right
 //   Ctrl+Shift+click a link   the same, in a new pane below
 //   Alt+Left / Alt+Right      back / forward through jumps, also to the document this pane
-//                             showed before Ctrl+O / Ctrl+P (like vim's jumplist; also
+//                             showed before one opened in it (like vim's jumplist; also
 //                             the mouse's back/forward buttons and the toolbar arrows)
 //   M, toolbar anchor         mark this spot: record it in the back/forward history, so
 //                             Alt+Left comes back here after reading on
@@ -31,10 +31,12 @@
 //                             pages are wider than the pane, scroll sideways instead
 //   PageDown/PageUp           scroll by a screenful (also Space / Shift+Space)
 //   Home/End                  start/end of document
-//   Ctrl+O                    open another file in this tab (see open_dialog.c; in a
-//                             Flatpak, the system file picker: see file_picker.c)
-//   Ctrl+P                    quick open: a recently read file in this tab (see history.c)
-//   Ctrl+T                    new tab (opens the open dialog; Esc closes the tab again)
+//   Ctrl+O, Ctrl+T            open a file in a new tab (see open_dialog.c; in a Flatpak,
+//                             the system file picker: see file_picker.c); in the dialog,
+//                             Shift+Enter opens it in this pane instead, Ctrl+Enter in a
+//                             new pane to the right, Ctrl+Shift+Enter in one below
+//   Ctrl+P                    quick open: a recently read file, opened the same ways
+//                             (see history.c)
 //   Ctrl+Shift+T              reopen the last closed tab or pane, splits and all (again
 //                             for the one before; "Close other panes" comes back at once)
 //   Ctrl+Enter                split the pane: the same document in a new pane to the right
@@ -1133,7 +1135,8 @@ static void history_restore_book_offset(Reader *r);
 // focused pane, and the tab with its last pane.
 //
 // A tab whose only pane has no document (doc == nullptr) only exists
-// while the Ctrl+T open dialog is up.
+// while the open dialog (or the system picker) the reader starts with,
+// when there's nothing to restore, is up.
 //
 // mru[] lists tab indices from most to least recently used, for Ctrl+Tab.
 // While Ctrl is held, repeated Tabs walk further down it (cycle_pos) without
@@ -1392,11 +1395,33 @@ static void closed_push(Closed c) {
 // Split t's focused pane: a new pane with the same document at the same
 // spot goes to its right (SPLIT_V) or below it (SPLIT_H) and gets focus.
 // Not for a blank pane, or one too small to share (min_size per side).
+// Is there room to split p (as `how`) into two panes of at least min_size?
+static bool pane_can_split(const Pane *p, enum split how, int divider, float min_size) {
+    int size = how == SPLIT_V ? p->rect.w : p->rect.h;
+    return (float)(size - divider) >= 2.0f * min_size;
+}
+
+// Split t's focused pane: it stays first (left or top), and `r`
+// (allocated; the new pane owns it now) goes in the new one after it,
+// which gets focus. The caller checks pane_can_split.
+static void tab_split_with(Tab *t, enum split how, Reader *r) {
+    // p becomes the split; its reader moves down into the first child.
+    Pane *p = t->focus;
+    Pane *first = pane_new_leaf(p->reader);
+    first->sidebar = p->sidebar;
+    Pane *second = pane_new_leaf(r);
+    first->parent = second->parent = p;
+    first->rect = second->rect = p->rect; // until the next pane_layout
+    *p = (Pane){ .parent = p->parent, .split = how, .child = { first, second }, .ratio = 0.5f, .rect = p->rect };
+    t->focus = second;
+}
+
+// Ctrl+Enter, Ctrl+Shift+Enter: split t's focused pane, the same document
+// at the same spot in the new pane (which gets focus).
 static bool tab_split(Tab *t, enum split how, int divider, float min_size) {
     Pane *p = t->focus;
     if (!p->reader->doc) return false;
-    int size = how == SPLIT_V ? p->rect.w : p->rect.h;
-    if ((float)(size - divider) < 2.0f * min_size) {
+    if (!pane_can_split(p, how, divider, min_size)) {
         fprintf(stderr, "note: pane too small to split\n");
         return false;
     }
@@ -1407,15 +1432,7 @@ static bool tab_split(Tab *t, enum split how, int divider, float min_size) {
         free(copy);
         return false;
     }
-
-    // p becomes the split; its reader moves down into the first child.
-    Pane *first = pane_new_leaf(p->reader);
-    first->sidebar = p->sidebar;
-    Pane *second = pane_new_leaf(copy);
-    first->parent = second->parent = p;
-    first->rect = second->rect = p->rect; // until the next pane_layout
-    *p = (Pane){ .parent = p->parent, .split = how, .child = { first, second }, .ratio = 0.5f, .rect = p->rect };
-    t->focus = second;
+    tab_split_with(t, how, copy);
     return true;
 }
 
@@ -1529,7 +1546,7 @@ static int tabs_add_blank(const Reader *like) {
 // last tab.
 static void tabs_close(int i) {
     tabs_end_cycle();
-    // A blank tab (the Ctrl+T dialog cancelled) has nothing to reopen.
+    // A blank tab (the first dialog cancelled) has nothing to reopen.
     if (pane_has_doc(tabs[i].root)) {
         closed_push((Closed){ .gone = tabs[i].root, .focus = tabs[i].focus->reader, .tab_index = i });
     } else {
@@ -1702,13 +1719,54 @@ static bool tabs_open_path(const char *path) {
     return true;
 }
 
-// Open `path` in r (Ctrl+O, Ctrl+P), replacing its document. That's a
+// Open `path` in r (Shift+Enter in the open dialog), replacing its document. That's a
 // jump: Back returns to where we were in the old one.
 [[nodiscard]] static bool reader_open_here(Reader *r, const char *path, char *err, size_t err_size) {
     bool had_doc = r->doc != nullptr;
     ViewPos before = had_doc ? reader_view_pos(r) : (ViewPos){};
     if (!reader_switch_document(r, path, err, err_size)) return false;
     if (had_doc) reader_remember(r, before);
+    return true;
+}
+
+// Open `path` (picked in the open dialog, quick open, the palette or the
+// system picker) where `where` says, next to the active tab's focused
+// pane: in a new tab, in a new pane beside it, or in it. A pane with no
+// document (the blank tab the reader starts with) takes it in any case.
+// A new tab or pane starts at the zoom of the pane it was opened from,
+// or where the document was last left if it was read before. On failure
+// nothing changes and err says why.
+[[nodiscard]] static bool open_document(const char *path, enum open_where where, int divider, float min_size,
+                                        char *err, size_t err_size) {
+    Tab *t = &tabs[active_tab];
+    Reader *here = t->focus->reader;
+    if (!here->doc || where == OPEN_HERE) return reader_open_here(here, path, err, err_size);
+
+    enum split how = where == OPEN_IN_SPLIT_DOWN ? SPLIT_H : SPLIT_V;
+    if (where == OPEN_IN_NEW_TAB && tab_count == MAX_TABS) {
+        snprintf(err, err_size, "too many tabs to open another");
+        return false;
+    }
+    if (where != OPEN_IN_NEW_TAB && !pane_can_split(t->focus, how, divider, min_size)) {
+        snprintf(err, err_size, "this pane is too small to split");
+        return false;
+    }
+    Reader *r = calloc(1, sizeof(*r));
+    if (!reader_open(r, path)) {
+        snprintf(err, err_size, "could not open: %.480s", r->error);
+        reader_close(r);
+        free(r);
+        return false;
+    }
+    r->zoom             = here->zoom;
+    r->scale            = here->scale;
+    r->pixel_ratio      = here->pixel_ratio;
+    r->max_texture_size = here->max_texture_size;
+    printf("opened '%s' (%d pages)\n", r->path, r->page_count);
+    history_restore(r);
+    history_save();
+    if (where == OPEN_IN_NEW_TAB) tabs_activate(tabs_add(r));
+    else tab_split_with(t, how, r);
     return true;
 }
 
@@ -1807,8 +1865,6 @@ int main(int argc, char **argv) {
 
     ui_init();
     OpenDialog open_dialog = {};
-    bool dialog_for_new_tab = false; // Esc closes the tab too
-    int  tab_before_new = 0;         // where to go back to if it does
 
     // Restore the last session, then open the files given on the command
     // line (the file manager's "Open With" can pass several), each in a new
@@ -1828,13 +1884,8 @@ int main(int argc, char **argv) {
     if (tab_count == 0) {
         Reader defaults = { .zoom = ZOOM_DEFAULT, .max_texture_size = max_texture_size };
         tabs_activate(tabs_add_blank(&defaults));
-        if (use_picker) {
-            file_picker_begin(window, tabs[0].focus->reader, true, 0, "");
-        } else {
-            open_dialog_begin(&open_dialog, "");
-            tab_before_new = 0;
-            dialog_for_new_tab = true;
-        }
+        if (use_picker) file_picker_begin(window, "");
+        else open_dialog_begin(&open_dialog, "");
     }
 
     SDL_Cursor *cursor_arrow = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_DEFAULT);
@@ -2289,19 +2340,13 @@ int main(int argc, char **argv) {
                 case OPEN_ACTION_NONE: break;
                 case OPEN_ACTION_CLOSE:
                     open_dialog_end(&open_dialog);
-                    if (dialog_for_new_tab) {
-                        tabs_close(active_tab);
-                        if (tab_count > 0) tabs_activate(SDL_min(tab_before_new, tab_count - 1));
-                    }
-                    dialog_for_new_tab = false;
+                    if (!reader->doc) tabs_close(active_tab); // the blank tab started with: quit
                     break;
                 case OPEN_ACTION_TOGGLE_RECENT:
                     if (open_dialog.recent_mode && use_picker) {
-                        // Ctrl+P back from recent files: the system picker
-                        // takes over (and the blank tab, if it's for one).
+                        // Ctrl+P back from recent files: the system picker takes over.
                         open_dialog_end(&open_dialog);
-                        file_picker_begin(window, reader, dialog_for_new_tab, tab_before_new, open_dialog.doc_path);
-                        dialog_for_new_tab = false;
+                        file_picker_begin(window, open_dialog.doc_path);
                     } else if (open_dialog.recent_mode) {
                         open_dialog_begin(&open_dialog, open_dialog.doc_path);
                     } else {
@@ -2311,10 +2356,10 @@ int main(int argc, char **argv) {
                     }
                     break;
                 case OPEN_ACTION_OPEN_FILE:
-                    if (reader_open_here(reader, open_dialog.result, open_dialog.error, sizeof(open_dialog.error))) {
-                        described_link = nullptr; // the old document's links are gone
+                    if (open_document(open_dialog.result, open_dialog.where, divider, pane_min,
+                                      open_dialog.error, sizeof(open_dialog.error))) {
+                        described_link = nullptr; // the old document's links may be gone
                         open_dialog_end(&open_dialog);
-                        dialog_for_new_tab = false;
                         tab_bar.dirty = true;
                     } else {
                         open_dialog.dirty = true; // show the error
@@ -2329,19 +2374,19 @@ int main(int argc, char **argv) {
             default:
                 if (e.type == SINGLE_INSTANCE_EVENT) {
                     // Files from another launch. Get any open dialog out of
-                    // the way first (with the blank tab it was opened for).
+                    // the way first (with the blank tab, if it's the one
+                    // the reader started with).
                     char *msg = e.user.data1;
                     if (strstr(msg, "open ") && open_dialog.active) {
                         open_dialog_end(&open_dialog);
-                        if (dialog_for_new_tab) tabs_close(active_tab);
-                        dialog_for_new_tab = false;
+                        if (!reader->doc) tabs_close(active_tab);
                     }
                     single_instance_handle(window, msg);
                     free(msg);
                     tab_bar.dirty = true;
                 }
                 if (e.type == FILE_PICKER_EVENT) {
-                    if (file_picker_handle(window, e.user.data1)) described_link = nullptr; // the old document's links are gone
+                    if (file_picker_handle(window, e.user.data1, divider, pane_min)) described_link = nullptr; // the old document's links may be gone
                     tab_bar.dirty = true;
                 }
                 break;
@@ -2838,8 +2883,8 @@ int main(int argc, char **argv) {
             case CMD_QUIT: running = false; break;
             case CMD_COPY:     reader_copy_selection(reader, false); break;
             case CMD_COPY_RAW: reader_copy_selection(reader, true); break;
-            case CMD_OPEN:
-                if (use_picker) file_picker_begin(window, reader, false, 0, reader->path);
+            case CMD_OPEN: case CMD_NEW_TAB: // the same: the file opens in a new tab unless Enter says otherwise
+                if (use_picker) file_picker_begin(window, reader->path);
                 else open_dialog_begin(&open_dialog, reader->path);
                 break;
             case CMD_QUICK_OPEN: {
@@ -2849,8 +2894,8 @@ int main(int argc, char **argv) {
             } break;
             case CMD_OPEN_RECENT_FILE: {
                 char err[512] = "";
-                if (reader_open_here(reader, palette.result.path, err, sizeof(err))) {
-                    described_link = nullptr; // the old document's links are gone
+                if (open_document(palette.result.path, palette.where, divider, pane_min, err, sizeof(err))) {
+                    described_link = nullptr; // the old document's links may be gone
                     tab_bar.dirty = true;
                 } else {
                     fprintf(stderr, "error: could not open '%s': %s\n", palette.result.path, err);
@@ -2863,21 +2908,6 @@ int main(int argc, char **argv) {
             case CMD_FIND_PREV: search_move(reader, -1); break;
             case CMD_PROPERTIES: if (reader->doc) props_begin(&props, reader); break;
             case CMD_ABOUT:      about_begin(&props, renderer); break;
-            case CMD_NEW_TAB: {
-                if (use_picker && file_picker.target) break; // one picker at a time
-                int t = tabs_add_blank(reader);
-                if (t < 0) { fprintf(stderr, "warning: too many tabs\n"); break; }
-                int before = active_tab;
-                if (use_picker) {
-                    tabs_activate(t);
-                    file_picker_begin(window, tabs[t].focus->reader, true, before, reader->path);
-                    break;
-                }
-                tab_before_new = before;
-                open_dialog_begin(&open_dialog, reader->path); // before switching away
-                tabs_activate(t);
-                dialog_for_new_tab = true;
-            } break;
             case CMD_REOPEN_CLOSED:
                 if (!tabs_reopen_closed()) {
                     snprintf(notice_text, sizeof(notice_text), closed_count > 0 ? "Too many tabs to reopen one"

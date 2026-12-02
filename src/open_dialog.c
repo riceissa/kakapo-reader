@@ -1,6 +1,13 @@
-// Ctrl+O "open file" overlay. #included from main.c. Inside a Flatpak,
-// which can't list folders, Ctrl+O uses the system file picker instead
-// (file_picker.c), and this overlay only shows recent files (Ctrl+P, quick open).
+// Ctrl+O / Ctrl+T "open file" overlay. #included from main.c. Inside a
+// Flatpak, which can't list folders, Ctrl+O uses the system file picker
+// instead (file_picker.c), and this overlay only shows recent files (Ctrl+P,
+// quick open).
+//
+// The file opens in a new tab, unless Enter comes with a modifier: Shift
+// opens it in this pane (replacing its document), Ctrl in a new pane to the
+// right, Ctrl+Shift in a new pane below (as Ctrl+Enter and Ctrl+Shift+Enter
+// split a pane). The blank tab the reader starts with when there's nothing
+// to restore takes it whichever way. See open_document in main.c.
 //
 // The input is a path. Everything up to the last '/' is the folder being
 // listed; everything after it is a case-insensitive substring filter on the
@@ -15,7 +22,9 @@
 //   Ctrl+Backspace                                     delete back to the previous '/'
 //   Ctrl+V                                             paste
 //   Tab/Down, Shift+Tab/Up                             cycle through matches
-//   Enter                                              open the selected match (enter it if it's a folder)
+//   Enter                                              open the selected match in a new tab (enter it if it's a folder)
+//   Shift+Enter                                        the same, in this pane
+//   Ctrl+Enter / Ctrl+Shift+Enter                      the same, in a new pane to the right / below
 //   Ctrl+P                                             switch between folder and recent files
 //   Esc                                                close
 
@@ -32,10 +41,25 @@ typedef struct {
     bool is_dir;
 } DirEntry;
 
+// Where a file picked in the dialog (or the palette) opens.
+enum open_where : int {
+    OPEN_IN_NEW_TAB,     // Enter
+    OPEN_HERE,           // Shift+Enter: replace this pane's document
+    OPEN_IN_SPLIT_RIGHT, // Ctrl+Enter
+    OPEN_IN_SPLIT_DOWN,  // Ctrl+Shift+Enter
+};
+
+static enum open_where open_where_for(SDL_Keymod mod) {
+    bool ctrl  = mod & SDL_KMOD_CTRL;
+    bool shift = mod & SDL_KMOD_SHIFT;
+    if (ctrl) return shift ? OPEN_IN_SPLIT_DOWN : OPEN_IN_SPLIT_RIGHT;
+    return shift ? OPEN_HERE : OPEN_IN_NEW_TAB;
+}
+
 enum open_action : int {
     OPEN_ACTION_NONE,
     OPEN_ACTION_CLOSE,
-    OPEN_ACTION_OPEN_FILE, // path to open is in OpenDialog.result
+    OPEN_ACTION_OPEN_FILE, // path to open is in OpenDialog.result, where OpenDialog.where says
     OPEN_ACTION_TOGGLE_RECENT, // Ctrl+P: the caller switches modes (it has the history)
 };
 
@@ -65,6 +89,7 @@ typedef struct {
     int  valid_len;   // bytes of input that form a valid path; the rest is red
     char error[512];  // shown under the list, e.g. when a file fails to open
     char result[PATH_MAX];
+    enum open_where where; // how Enter was pressed for it
 
     // Recent mode: a list of paths (copies) instead of a folder listing.
     bool   recent_mode;
@@ -313,7 +338,9 @@ static void open_dialog_move_selection(OpenDialog *d, int delta) {
     bool shift = mod & SDL_KMOD_SHIFT;
     switch (event_key(e)) {
     case SDLK_ESCAPE: return OPEN_ACTION_CLOSE;
-    case SDLK_RETURN: case SDLK_KP_ENTER: return open_dialog_accept(d);
+    case SDLK_RETURN: case SDLK_KP_ENTER:
+        d->where = open_where_for(mod);
+        return open_dialog_accept(d);
     case SDLK_TAB:  open_dialog_move_selection(d, shift ? -1 : 1); break;
     case SDLK_DOWN: open_dialog_move_selection(d, 1); break;
     case SDLK_UP:   open_dialog_move_selection(d, -1); break;
@@ -435,15 +462,21 @@ static void open_dialog_render(OpenDialog *d, SDL_Renderer *renderer, int w, int
             y += row_h;
         }
 
-        // Footer: position in the list, or an error.
+        // Footer: position in the list, or an error; on the right, where
+        // Enter opens the file (if there's room for it).
         y = (float)h - pad - row_h;
+        float footer_end = pad * 1.6f;
         if (d->error[0]) {
-            ui_draw_text(dev, d->error, -1, pad * 1.6f, y + text_dy, size, theme.invalid);
+            footer_end = ui_draw_text(dev, d->error, -1, pad * 1.6f, y + text_dy, size, theme.invalid);
         } else if (d->match_count > OPEN_VISIBLE_ROWS) {
             char info[64];
             snprintf(info, sizeof(info), "%d of %d", d->selected + 1, d->match_count);
-            ui_draw_text(dev, info, -1, pad * 1.6f, y + text_dy, size, theme.dim);
+            footer_end = ui_draw_text(dev, info, -1, pad * 1.6f, y + text_dy, size, theme.dim);
         }
+        const char *hint = "Enter: new tab   Shift: this pane   Ctrl: split right   Ctrl+Shift: split down";
+        float hint_size = size * 0.85f;
+        float hint_x = (float)w - pad * 1.6f - ui_text_width(hint, -1, hint_size);
+        if (hint_x > footer_end + pad * 2.0f) ui_draw_text(dev, hint, -1, hint_x, y + text_dy, hint_size, theme.dim);
 
         fz_close_device(ctx, dev);
 

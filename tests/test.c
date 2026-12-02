@@ -1749,16 +1749,21 @@ TEST(switching_tabs_mid_pan_ends_the_pan) {
     step();
     CHECK_NEAR(other->scroll_y, y0, 0.01);
 
-    // Into a new tab: its reader has no document to hit-test.
+    // Into a new tab opened from the open dialog.
     alt(SDL_SCANCODE_1);
     button_event(true, SDL_BUTTON_LEFT, a.x, a.y, 1);
     step();
     ctrl(SDL_SCANCODE_T);
-    CHECK(reader()->doc == nullptr);
+    type("wide");
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_INT(tab_count, 3);
+    other = reader();
+    REQUIRE(other == tabs[2].focus->reader);
+    y0 = other->scroll_y;
     mouse_move(a.x, a.y - 80);
     button_event(false, SDL_BUTTON_LEFT, a.x, a.y - 80, 1);
     step();
-    CHECK_INT(tab_count, 3);
+    CHECK_NEAR(other->scroll_y, y0, 0.01);
 }
 
 TEST(double_click_selects_japanese_words_by_kind_of_character) {
@@ -1914,7 +1919,7 @@ TEST(back_goes_to_the_previous_document) {
     float y = reader()->scroll_y;
     ctrl(SDL_SCANCODE_O);
     type("labels");
-    key(SDL_SCANCODE_RETURN, 0);
+    shift(SDL_SCANCODE_RETURN); // in this pane
     CHECK_STR(tab_name(0), "labels.pdf");
     CHECK_INT(tab_count, 1);
     alt(SDL_SCANCODE_LEFT);
@@ -2385,17 +2390,14 @@ TEST(ctrl_w_closes_tabs_and_the_last_one_quits) {
     CHECK(T.quit);
 }
 
-TEST(ctrl_t_opens_a_new_tab_with_the_open_dialog) {
+TEST(ctrl_o_and_ctrl_t_open_a_file_in_a_new_tab) {
     launch(doc("sample.pdf"));
+    show(3, 0);
+    type("+"); // 110%: a new tab of a file not read before starts at it
+    // Esc closes the dialog, and nothing else changes.
     ctrl(SDL_SCANCODE_T);
-    CHECK_INT(tab_count, 2);
-    CHECK_INT(active_tab, 1);
-    CHECK(reader()->doc == nullptr);
-    CHECK_STR(tab_name(1), "New tab");
-    // Esc closes the dialog and its tab.
     key(SDL_SCANCODE_ESCAPE, 0);
     CHECK_INT(tab_count, 1);
-    CHECK_INT(active_tab, 0);
     // The dialog starts in the document's folder: type a name, Enter.
     ctrl(SDL_SCANCODE_T);
     type("labels");
@@ -2403,6 +2405,104 @@ TEST(ctrl_t_opens_a_new_tab_with_the_open_dialog) {
     CHECK_INT(tab_count, 2);
     CHECK_INT(active_tab, 1);
     CHECK_STR(tab_name(1), "labels.pdf");
+    CHECK_INT(zoom_percent(reader()->zoom), 110);
+    // Ctrl+O does the same; the tab goes at the end.
+    alt(SDL_SCANCODE_1);
+    ctrl(SDL_SCANCODE_O);
+    type("wide");
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_INT(tab_count, 3);
+    CHECK_INT(active_tab, 2);
+    CHECK_STR(tab_name(2), "wide.pdf");
+    // The first tab is as it was.
+    CHECK_STR(tab_name(0), "sample.pdf");
+    CHECK_INT(reader_current_page(tabs[0].focus->reader), 3);
+    // A file already open gets a tab of its own too.
+    ctrl(SDL_SCANCODE_O);
+    type("sample");
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_INT(tab_count, 4);
+    CHECK_STR(tab_name(3), "sample.pdf");
+    CHECK(tabs[3].focus->reader != tabs[0].focus->reader);
+}
+
+TEST(enter_with_modifiers_opens_the_file_here_or_in_a_split) {
+    launch(doc("sample.pdf"));
+    show(3, 0);
+    Reader *first = reader();
+    // Ctrl+Enter: a new pane to the right, which gets focus.
+    ctrl(SDL_SCANCODE_O);
+    type("labels");
+    ctrl(SDL_SCANCODE_RETURN);
+    CHECK_INT(tab_count, 1);
+    Pane *root = tab()->root;
+    REQUIRE(pane_count(root) == 2);
+    CHECK_INT(root->split, SPLIT_V);
+    CHECK(root->child[0]->reader == first);
+    CHECK(tab()->focus == root->child[1]);
+    CHECK_STR(reader()->path, doc("labels.pdf"));
+    CHECK_INT(reader_current_page(first), 3); // the other pane is as it was
+    // Ctrl+Shift+Enter: a new pane below this one.
+    ctrl(SDL_SCANCODE_O);
+    type("wide");
+    key(SDL_SCANCODE_RETURN, SDL_KMOD_LCTRL | SDL_KMOD_LSHIFT);
+    REQUIRE(pane_count(root) == 3);
+    CHECK_INT(root->child[1]->split, SPLIT_H);
+    CHECK_STR(reader()->path, doc("wide.pdf"));
+    CHECK(tab()->focus == root->child[1]->child[1]);
+    // Shift+Enter: in this pane, replacing its document (Back returns).
+    Reader *here = reader();
+    ctrl(SDL_SCANCODE_O);
+    type("book");
+    shift(SDL_SCANCODE_RETURN);
+    CHECK_INT(tab_count, 1);
+    CHECK_INT(pane_count(root), 3);
+    CHECK(reader() == here);
+    CHECK_STR(reader()->path, doc("book.epub"));
+    alt(SDL_SCANCODE_LEFT);
+    CHECK_STR(reader()->path, doc("wide.pdf"));
+    // A pane too small to split: the dialog says so and stays.
+    for (int i = 0; i < 4; i++) ctrl(SDL_SCANCODE_RETURN); // split until it can't
+    int panes = pane_count(root);
+    ctrl(SDL_SCANCODE_O);
+    type("labels");
+    ctrl(SDL_SCANCODE_RETURN);
+    CHECK_INT(pane_count(root), panes);
+    float y = reader()->scroll_y;
+    key(SDL_SCANCODE_PAGEDOWN, 0); // the dialog still has the keyboard
+    CHECK_NEAR(reader()->scroll_y, y, 0.01);
+    key(SDL_SCANCODE_ESCAPE, 0);
+    // Quick open (Ctrl+P) goes by the same keys.
+    tab_close_other_panes(tab());
+    step();
+    ctrl(SDL_SCANCODE_P);
+    type("labels");
+    ctrl(SDL_SCANCODE_RETURN);
+    CHECK_INT(pane_count(tab()->root), 2);
+    CHECK_STR(reader()->path, doc("labels.pdf"));
+    ctrl(SDL_SCANCODE_P);
+    type("sample");
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_INT(tab_count, 2);
+    CHECK_STR(tab_name(1), "sample.pdf");
+}
+
+// The blank tab the reader starts with (no session, no files) takes the
+// file however Enter is pressed: no tab or split is left blank.
+TEST(the_first_blank_tab_takes_the_file_opened) {
+    launch();
+    REQUIRE(reader()->doc == nullptr);
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/", T.docs);
+    set_clipboard(path);
+    for (int i = 0; i < 64; i++) key_events(SDL_SCANCODE_BACKSPACE, SDL_KMOD_LCTRL);
+    step();
+    ctrl(SDL_SCANCODE_V);
+    type("labels");
+    ctrl(SDL_SCANCODE_RETURN);
+    CHECK_INT(tab_count, 1);
+    CHECK_INT(pane_count(tab()->root), 1);
+    CHECK_STR(tab_name(0), "labels.pdf");
 }
 
 static void ctrl_shift(SDL_Scancode sc) { key(sc, SDL_KMOD_LCTRL | SDL_KMOD_LSHIFT); }
@@ -2427,7 +2527,7 @@ TEST(ctrl_shift_t_reopens_closed_tabs_where_they_were) {
     alt(SDL_SCANCODE_9);
     ctrl(SDL_SCANCODE_W);
     CHECK_INT(tab_count, 2);
-    // A new tab cancelled with Esc is nothing to reopen.
+    // An open dialog cancelled with Esc is nothing to reopen.
     ctrl(SDL_SCANCODE_T);
     key(SDL_SCANCODE_ESCAPE, 0);
     CHECK_INT(tab_count, 2);
@@ -2458,10 +2558,12 @@ TEST(ctrl_shift_t_reopens_closed_tabs_where_they_were) {
     // Nothing more to reopen.
     ctrl_shift(SDL_SCANCODE_T);
     CHECK_INT(tab_count, 4);
-    // Ctrl+T without Shift still opens a new tab.
+    // Ctrl+T without Shift still opens a file in a new tab.
     ctrl(SDL_SCANCODE_T);
+    type("sample");
+    key(SDL_SCANCODE_RETURN, 0);
     CHECK_INT(tab_count, 5);
-    CHECK(reader()->doc == nullptr);
+    CHECK_STR(tab_name(4), "sample.pdf");
 }
 
 // --- Split panes ------------------------------------------------------------------------
@@ -2540,18 +2642,18 @@ TEST(open_dialog_lists_folders_then_documents) {
     // documents by name (not notes.dat): sub/ book broken labels sample wide.
     ctrl(SDL_SCANCODE_O);
     for (int i = 0; i < 5; i++) key(SDL_SCANCODE_DOWN, 0);
-    key(SDL_SCANCODE_RETURN, 0);
+    shift(SDL_SCANCODE_RETURN); // in this pane (Enter: a new tab)
     CHECK_STR(tab_name(0), "wide.pdf");
-    CHECK_INT(tab_count, 1); // in this tab
+    CHECK_INT(tab_count, 1);
     // Tab / Shift+Tab move too; Up from the top wraps to the bottom.
     ctrl(SDL_SCANCODE_O);
     for (int i = 0; i < 4; i++) key(SDL_SCANCODE_TAB, 0);
     shift(SDL_SCANCODE_TAB);
-    key(SDL_SCANCODE_RETURN, 0);
+    shift(SDL_SCANCODE_RETURN);
     CHECK_STR(tab_name(0), "labels.pdf");
     ctrl(SDL_SCANCODE_O);
     key(SDL_SCANCODE_UP, 0);
-    key(SDL_SCANCODE_RETURN, 0);
+    shift(SDL_SCANCODE_RETURN);
     CHECK_STR(tab_name(0), "wide.pdf");
 }
 
@@ -2559,14 +2661,14 @@ TEST(open_dialog_filters_and_goes_into_folders) {
     launch(doc("sample.pdf"));
     ctrl(SDL_SCANCODE_O);
     type("SUB"); // case doesn't matter
-    key(SDL_SCANCODE_RETURN, 0); // into sub/
-    key(SDL_SCANCODE_RETURN, 0); // its only document
+    shift(SDL_SCANCODE_RETURN); // into sub/ (any Enter goes into a folder)
+    shift(SDL_SCANCODE_RETURN); // its only document, in this pane
     CHECK_STR(tab_name(0), "nested.pdf");
     // Ctrl+Backspace goes up a folder; filters match anywhere in the name.
     ctrl(SDL_SCANCODE_O);
     ctrl(SDL_SCANCODE_BACKSPACE);
     type("mpl");
-    key(SDL_SCANCODE_RETURN, 0);
+    shift(SDL_SCANCODE_RETURN);
     CHECK_STR(tab_name(0), "sample.pdf");
     // A whole path can be pasted in (after clearing the input a folder at a time).
     ctrl(SDL_SCANCODE_O);
@@ -2574,8 +2676,9 @@ TEST(open_dialog_filters_and_goes_into_folders) {
     step();
     set_clipboard(doc("book.epub"));
     ctrl(SDL_SCANCODE_V);
-    key(SDL_SCANCODE_RETURN, 0);
+    shift(SDL_SCANCODE_RETURN);
     CHECK_STR(tab_name(0), "book.epub");
+    CHECK_INT(tab_count, 1);
 }
 
 TEST(open_dialog_keeps_the_document_when_a_file_wont_open) {
@@ -2606,7 +2709,7 @@ TEST(opening_another_file_after_hovering_a_link) {
     REQUIRE(reader()->links_loaded[0]);
     ctrl(SDL_SCANCODE_O);
     type("book.epub");
-    key(SDL_SCANCODE_RETURN, 0);
+    shift(SDL_SCANCODE_RETURN); // in this pane
     CHECK_STR(tab_name(0), "book.epub");
 }
 
@@ -2626,7 +2729,7 @@ TEST(file_picker_offers_markdown_when_mupdf_opens_it) {
     CHECK_CONTAINS(T.picker_filter, "pdf;epub");
     if (markdown) {
         CHECK_CONTAINS(T.picker_filter, ";md");
-        CHECK_STR(tab_name(0), "notes.md");
+        CHECK_STR(tab_name(active_tab), "notes.md");
     } else {
         CHECK_LACKS(T.picker_filter, ";md");
         CHECK_STR(tab_name(0), "sample.pdf");
@@ -2697,33 +2800,34 @@ TEST(ctrl_p_quick_opens_recently_read_files) {
     show(5, 0);
     ctrl(SDL_SCANCODE_O);
     type("labels");
-    key(SDL_SCANCODE_RETURN, 0);
+    shift(SDL_SCANCODE_RETURN);
     CHECK_STR(tab_name(0), "labels.pdf");
     // The list leaves out the document already here: just sample.pdf.
     ctrl(SDL_SCANCODE_P);
-    key(SDL_SCANCODE_RETURN, 0);
+    shift(SDL_SCANCODE_RETURN);
     CHECK_STR(tab_name(0), "sample.pdf");
     CHECK_INT(current_page(), 5); // where it was left
+    CHECK_INT(tab_count, 1); // in this pane, with Shift
     // Typing filters it; nothing matching, Enter does nothing.
     ctrl(SDL_SCANCODE_P);
     type("zzz");
-    key(SDL_SCANCODE_RETURN, 0);
+    shift(SDL_SCANCODE_RETURN);
     key(SDL_SCANCODE_ESCAPE, 0);
     CHECK_STR(tab_name(0), "sample.pdf");
     // Ctrl+P in the dialog switches to folders and back.
     ctrl(SDL_SCANCODE_P);
     ctrl(SDL_SCANCODE_P); // folders
     type("wide");
-    key(SDL_SCANCODE_RETURN, 0);
+    shift(SDL_SCANCODE_RETURN);
     CHECK_STR(tab_name(0), "wide.pdf");
     ctrl(SDL_SCANCODE_O);
     ctrl(SDL_SCANCODE_P); // recent: wide is here, so sample, labels
     type("lab");
-    key(SDL_SCANCODE_RETURN, 0);
+    shift(SDL_SCANCODE_RETURN);
     CHECK_STR(tab_name(0), "labels.pdf");
     // Ctrl+R no longer does it (kept free for later): Enter opens nothing.
     ctrl(SDL_SCANCODE_R);
-    key(SDL_SCANCODE_RETURN, 0);
+    shift(SDL_SCANCODE_RETURN);
     CHECK_STR(tab_name(0), "labels.pdf");
     // Ctrl+Shift+P is still the command palette, where it's "Quick open".
     key(SDL_SCANCODE_P, SDL_KMOD_LCTRL | SDL_KMOD_LSHIFT);
@@ -2731,8 +2835,10 @@ TEST(ctrl_p_quick_opens_recently_read_files) {
     type("quick open");
     key(SDL_SCANCODE_RETURN, 0);
     CHECK(!palette.open);
-    key(SDL_SCANCODE_RETURN, 0); // the newest other file: wide
-    CHECK_STR(tab_name(0), "wide.pdf");
+    key(SDL_SCANCODE_RETURN, 0); // the newest other file, wide, in a new tab
+    CHECK_INT(tab_count, 2);
+    CHECK_STR(tab_name(1), "wide.pdf");
+    CHECK_STR(tab_name(0), "labels.pdf");
 }
 
 // --- What's kept between runs ----------------------------------------------------------------
@@ -2933,9 +3039,12 @@ TEST(palette_runs_commands_and_shows_their_keys) {
     CHECK_INT(pane_count(tab()->root), 3);
     palette_run("close other panes");
     CHECK_INT(pane_count(tab()->root), 1);
-    palette_run("new tab");
+    palette_run("new tab"); // the open dialog
+    type("labels");
+    key(SDL_SCANCODE_RETURN, 0);
     CHECK_INT(tab_count, 2);
-    key(SDL_SCANCODE_ESCAPE, 0); // the open dialog, and its tab
+    CHECK_STR(tab_name(1), "labels.pdf");
+    ctrl(SDL_SCANCODE_W);
     CHECK_INT(tab_count, 1);
     palette_run("document theme dark");
     CHECK(doc_theme.dark);
@@ -3162,7 +3271,7 @@ TEST(palette_opens_recent_files) {
     show(5, 0);
     ctrl(SDL_SCANCODE_O);
     type("labels");
-    key(SDL_SCANCODE_RETURN, 0);
+    shift(SDL_SCANCODE_RETURN);
     CHECK_STR(tab_name(0), "labels.pdf");
     ctrl(SDL_SCANCODE_K);
     type("sample");
@@ -3172,9 +3281,66 @@ TEST(palette_opens_recent_files) {
     CHECK_INT(palette_find("labels.pdf"), -1); // already here
     palette_select(&palette, i);
     key(SDL_SCANCODE_RETURN, 0);
-    CHECK_STR(tab_name(0), "sample.pdf");
+    CHECK_INT(tab_count, 2); // in a new tab, as Ctrl+P does
+    CHECK_STR(tab_name(1), "sample.pdf");
     CHECK_INT(current_page(), 5); // where it was left
-    CHECK_INT(tab_count, 1);      // in this pane, as Ctrl+P does
+    // Shift+Enter: in this pane; Ctrl+Enter: in a split.
+    ctrl(SDL_SCANCODE_K);
+    type("labels");
+    palette_select(&palette, palette_find("labels.pdf"));
+    shift(SDL_SCANCODE_RETURN);
+    CHECK_INT(tab_count, 2);
+    CHECK_STR(tab_name(1), "labels.pdf");
+    ctrl(SDL_SCANCODE_K);
+    type("sample");
+    palette_select(&palette, palette_find("sample.pdf"));
+    ctrl(SDL_SCANCODE_RETURN);
+    CHECK_INT(pane_count(tab()->root), 2);
+    CHECK_STR(reader()->path, doc("sample.pdf"));
+    // Ctrl+Enter on a command does nothing (it's no file to split).
+    ctrl(SDL_SCANCODE_K);
+    type("zoom in");
+    ctrl(SDL_SCANCODE_RETURN);
+    CHECK(palette.open);
+    key(SDL_SCANCODE_ESCAPE, 0);
+}
+
+// The system picker (the Flatpak's): the file picked opens in a new tab,
+// or in the blank tab the reader starts with, which Cancel closes.
+TEST(file_picker_opens_the_file_in_a_new_tab) {
+    setenv("READER_FILE_PICKER", "system", 1);
+    if (T.phase == 0) {
+        snprintf(T.pick, sizeof(T.pick), "%s", doc("labels.pdf"));
+        launch(doc("sample.pdf"));
+        ctrl(SDL_SCANCODE_T);
+        step(); // the picker's answer comes back as an event
+        CHECK_INT(T.pickers, 1);
+        CHECK_INT(tab_count, 2);
+        CHECK_STR(tab_name(1), "labels.pdf");
+        T.pick[0] = 0; // Cancel: nothing changes
+        ctrl(SDL_SCANCODE_O);
+        step();
+        CHECK_INT(T.pickers, 2);
+        CHECK_INT(tab_count, 2);
+        CHECK_STR(tab_name(0), "sample.pdf");
+        quit();
+        remove(session_file());
+        next_phase();
+    }
+    if (T.phase == 1) {
+        snprintf(T.pick, sizeof(T.pick), "%s", doc("wide.pdf"));
+        launch();
+        step();
+        CHECK_INT(tab_count, 1);
+        CHECK_STR(tab_name(0), "wide.pdf");
+        quit();
+        remove(session_file());
+        next_phase();
+    }
+    T.pick[0] = 0;
+    launch();
+    step();
+    CHECK(T.quit);
 }
 
 TEST(palette_puts_recently_used_commands_first) {
@@ -3426,7 +3592,9 @@ static const Test TESTS[] = {
     T_(ctrl_tab_goes_back_through_recently_used_tabs),
     T_(tab_bar_clicks_close_and_drags),
     T_(ctrl_w_closes_tabs_and_the_last_one_quits),
-    T_(ctrl_t_opens_a_new_tab_with_the_open_dialog),
+    T_(ctrl_o_and_ctrl_t_open_a_file_in_a_new_tab),
+    T_(enter_with_modifiers_opens_the_file_here_or_in_a_split),
+    T_(the_first_blank_tab_takes_the_file_opened),
     T_(ctrl_shift_t_reopens_closed_tabs_where_they_were),
     T_(ctrl_enter_splits_and_each_pane_scrolls_on_its_own),
     T_(dragging_a_divider_resizes_panes),
@@ -3438,6 +3606,7 @@ static const Test TESTS[] = {
     T_(open_dialog_keeps_the_document_when_a_file_wont_open),
     T_(opening_another_file_after_hovering_a_link),
     T_(file_picker_offers_markdown_when_mupdf_opens_it),
+    T_(file_picker_opens_the_file_in_a_new_tab),
     T_(flatpak_mupdf_leaves_out_what_a_reader_never_uses),
     T_(open_dialog_dims_the_document_behind_it),
     T_(ctrl_p_quick_opens_recently_read_files),

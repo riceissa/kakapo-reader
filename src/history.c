@@ -1,5 +1,5 @@
 // File history: where you were in every document you've read, so reopening
-// one (double click, Ctrl+O, Ctrl+T, the command line) comes back at the
+// one (double click, Ctrl+O, Ctrl+P, the command line) comes back at the
 // same page, zoom and sidebar state, like SumatraPDF. Also the list behind
 // Ctrl+P (quick open: recent files). #included from main.c, after session.c.
 //
@@ -21,7 +21,7 @@
 // under a new <id>, it comes back where it was, and its entry takes the new
 // path (the old one is dead).
 //
-// Updated when a document is closed (tab closed, replaced by Ctrl+O, quit)
+// Updated when a document is closed (tab closed, replaced by another, quit)
 // and when one is opened. Tabs restored from the session use the session's
 // positions, which are newer. Keeps the HISTORY_MAX_FILES most recent.
 

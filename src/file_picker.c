@@ -9,17 +9,19 @@
 // READER_FILE_PICKER=overlay overrides the check, to try either outside
 // a Flatpak.
 //
+// The file picked opens in a new tab, or in the blank tab the reader
+// started with (Cancel closes that one, which quits). There are no keys
+// here to say otherwise: to open a file in this pane or a split, use
+// quick open's (Ctrl+P) Shift+Enter, Ctrl+Enter or Ctrl+Shift+Enter.
+//
 // The picker doesn't block: the reader keeps running, and the answer comes
-// back as a FILE_PICKER_EVENT. It's for the pane it was opened from; if
-// that's gone by then (closed, say), the file opens in a new tab.
+// back as a FILE_PICKER_EVENT.
 
 static Uint32 FILE_PICKER_EVENT; // event.user.data1 = malloc'd path, or nullptr: cancelled
 
 static struct {
-    Reader *target;     // whose document the pick replaces; nullptr: no picker up
-    bool    new_tab;    // target is a blank tab made for the picker: cancelling closes it
-    int     tab_before; // and goes back to this tab
-    char    folder[PATH_MAX]; // where the dialog starts (SDL may read it until the answer)
+    bool active; // a picker is up
+    char folder[PATH_MAX]; // where the dialog starts (SDL may read it until the answer)
 } file_picker;
 
 static bool file_picker_wanted(void) {
@@ -37,13 +39,11 @@ static void SDLCALL file_picker_done(void *userdata, const char *const *files, i
     if (!SDL_PushEvent(&e)) free(e.user.data1);
 }
 
-// Show the picker for `target`, starting in the folder of `near` (a path,
-// or empty). Does nothing if one is already up.
-static void file_picker_begin(SDL_Window *window, Reader *target, bool new_tab, int tab_before, const char *near) {
-    if (file_picker.target) return;
-    file_picker.target = target;
-    file_picker.new_tab = new_tab;
-    file_picker.tab_before = tab_before;
+// Show the picker, starting in the folder of `near` (a path, or empty).
+// Does nothing if one is already up.
+static void file_picker_begin(SDL_Window *window, const char *near) {
+    if (file_picker.active) return;
+    file_picker.active = true;
     snprintf(file_picker.folder, sizeof(file_picker.folder), "%s", near);
     char *slash = strrchr(file_picker.folder, '/');
     if (slash) slash[1] = 0;
@@ -64,46 +64,21 @@ static void file_picker_begin(SDL_Window *window, Reader *target, bool new_tab, 
                            file_picker.folder[0] ? file_picker.folder : nullptr, false);
 }
 
-// The tab and pane showing r. False if it's not open anymore.
-static bool find_reader(const Reader *r, int *tab, Pane **pane) {
-    for (int i = 0; i < tab_count; i++) {
-        for (Pane *p = pane_first_leaf(tabs[i].root); p; p = pane_next_leaf(p)) {
-            if (p->reader == r) {
-                *tab = i;
-                *pane = p;
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
 // Handle the picker's answer (takes path; nullptr if cancelled). Returns
-// true if a document was replaced.
-static bool file_picker_handle(SDL_Window *window, char *path) {
-    Reader *r = file_picker.target;
-    bool new_tab = file_picker.new_tab;
-    int before = file_picker.tab_before;
-    file_picker.target = nullptr;
-
-    int t;
-    Pane *p;
-    bool open = r && find_reader(r, &t, &p);
-    bool replaced = false;
+// true if a document was opened.
+static bool file_picker_handle(SDL_Window *window, char *path, int divider, float min_size) {
+    file_picker.active = false;
+    bool blank = tab_count > 0 && !tabs[active_tab].focus->reader->doc;
+    bool opened = false;
     if (!path) {
-        // Cancelled, like Esc in the overlay: a blank tab made for it goes.
-        if (open && new_tab && !r->doc) {
-            tabs_close(t);
-            if (tab_count > 0) tabs_activate(SDL_min(before, tab_count - 1));
-        }
-    } else if (!open) {
-        tabs_open_path(path);
+        // Cancelled, like Esc in the overlay: the blank tab started with goes.
+        if (blank) tabs_close(active_tab);
+    } else if (tab_count == 0) {
+        opened = tabs_open_path(path);
     } else {
         char err[512];
-        if (reader_open_here(r, path, err, sizeof(err))) {
-            tabs_activate(t);
-            tabs[t].focus = p;
-            replaced = true;
+        if (open_document(path, OPEN_IN_NEW_TAB, divider, min_size, err, sizeof(err))) {
+            opened = true;
         } else {
             // There's no overlay to show it in: a message box, then the
             // picker again (Cancel there gives up, as above).
@@ -111,11 +86,11 @@ static bool file_picker_handle(SDL_Window *window, char *path) {
             char msg[PATH_MAX + 600];
             snprintf(msg, sizeof(msg), "Could not open %s:\n%s", path, err);
             SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Could not open file", msg, window);
-            file_picker_begin(window, r, new_tab, before, path);
+            file_picker_begin(window, path);
         }
     }
     free(path);
-    return replaced;
+    return opened;
 }
 
 // SDL_WaitEvent, except while the picker is up: SDL reads the portal's
@@ -124,7 +99,7 @@ static bool file_picker_handle(SDL_Window *window, char *path) {
 // open; otherwise the reader sleeps as usual). Measured with a stand-in
 // portal: 0.4-2 s to get the answer without this, 6-11 ms with it.
 static bool wait_event(SDL_Event *e) {
-    while (file_picker.target) {
+    while (file_picker.active) {
         if (SDL_WaitEventTimeout(e, 50)) return true;
     }
     return SDL_WaitEvent(e);

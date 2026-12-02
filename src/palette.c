@@ -19,7 +19,8 @@
 // With a number typed (alone, or after something like "page" or "go
 // to"), the first entry is "Go to page N". After the commands come the
 // recently read files, matched by name (or anywhere in the path), which
-// open in this pane as Quick open's (Ctrl+P) do.
+// open as Quick open's (Ctrl+P) do: in a new tab, or with Shift+Enter in
+// this pane, Ctrl+Enter in a new pane to the right, Ctrl+Shift+Enter below.
 //
 // With nothing typed, the commands run from the palette most recently
 // come first (remembered until the reader quits).
@@ -31,6 +32,7 @@
 //   Down/Up, Tab/Shift+Tab, Ctrl+N/Ctrl+P             select the next/previous entry
 //   PageDown/PageUp                                    by a screenful
 //   Enter                                              run the selected entry
+//   Shift/Ctrl/Ctrl+Shift+Enter                        a recent file: open it in this pane / a split
 //   Esc, Ctrl+K, Ctrl+Shift+P, Alt+X                   close
 // A click on an entry runs it; a click anywhere else closes the palette.
 
@@ -197,6 +199,7 @@ typedef struct {
     Arena        arena;       // recent files' paths and folders
 
     PaletteItem result; // what Enter or a click picked
+    enum open_where where; // for a recent file: how Enter was pressed for it
 
     SDL_Texture *texture;
     int  tex_w, tex_h;
@@ -536,6 +539,7 @@ static void palette_end(Palette *p) {
 // The entry at match index `i` was picked: remember it in p->result.
 static void palette_pick(Palette *p, int i) {
     p->result = p->items[p->matches[i].item];
+    p->where  = OPEN_IN_NEW_TAB; // (Enter with a modifier says otherwise after this)
     enum command c = p->result.cmd;
     if (c == CMD_GOTO_PAGE_N || c == CMD_OPEN_RECENT_FILE || c == CMD_HONK) return; // (keep the secret)
     // Remember it as used most recently (each command is in the list once).
@@ -609,6 +613,11 @@ enum palette_action : int {
     if (ctrl) {
         switch (key) {
         case SDLK_K: return PALETTE_ACTION_CLOSE;
+        case SDLK_RETURN: case SDLK_KP_ENTER: // open a recent file in a split; nothing else takes Ctrl
+            if (p->match_count == 0 || p->items[p->matches[p->selected].item].cmd != CMD_OPEN_RECENT_FILE) break;
+            palette_pick(p, p->selected);
+            p->where = open_where_for(mod);
+            return PALETTE_ACTION_RUN;
         case SDLK_P: if (shift) return PALETTE_ACTION_CLOSE; palette_move(p, -1); break;
         case SDLK_N: palette_move(p, 1); break;
         case SDLK_V: {
@@ -631,6 +640,7 @@ enum palette_action : int {
     case SDLK_RETURN: case SDLK_KP_ENTER:
         if (p->match_count == 0) return PALETTE_ACTION_NONE;
         palette_pick(p, p->selected);
+        p->where = open_where_for(mod);
         return PALETTE_ACTION_RUN;
     case SDLK_TAB:      palette_move(p, shift ? -1 : 1); break;
     case SDLK_DOWN:     palette_move(p, 1); break;

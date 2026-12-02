@@ -16,7 +16,7 @@
 // scrollbar moves of more than half a screen, marks (M or the toolbar's
 // anchor: just records where we are), search (only the spot a search
 // started from, not every match stepped through), and opening another
-// document in the pane (Ctrl+O, Ctrl+P). Plain scrolling isn't recorded.
+// document in the pane (Shift+Enter in Ctrl+O's or Ctrl+P's dialog). Plain scrolling isn't recorded.
 //
 // Like vim's jumplist, one history covers all the documents the pane has
 // shown: going back past where a document was opened reopens the one
