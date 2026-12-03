@@ -2639,13 +2639,17 @@ int main(int argc, char **argv) {
                 }
                 break;
             case SDL_EVENT_MOUSE_WHEEL: {
+                // The wheel's direction is the desktop's to choose: with
+                // natural scrolling on (GNOME's default for touchpads) the
+                // compositor sends the turn reversed and marks it FLIPPED,
+                // so the content follows the fingers. Don't undo that.
                 if (palette.open) {
-                    float dy = e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y;
+                    float dy = e.wheel.y;
                     palette_scroll(&palette, dy > 0.0f ? -3 : dy < 0.0f ? 3 : 0);
                     break;
                 }
                 if (props.active) {
-                    float dy = e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y;
+                    float dy = e.wheel.y;
                     props_scroll(&props, -dy * 3.0f, props_layout(&props, out_w, out_h, pixel_ratio).rows);
                     break;
                 }
@@ -2659,7 +2663,7 @@ int main(int argc, char **argv) {
                 if (!r->doc) break;
                 PaneGeometry g = pane_geometry(p, win.sidebar_w, pixel_ratio);
                 if (px < (float)(p->rect.x + g.side_w) && py >= (float)bar_h) {
-                    float dy = e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y;
+                    float dy = e.wheel.y;
                     sidebar_scroll(r, -dy * 3.0f, (float)SDL_max(1, p->rect.h), pixel_ratio);
                     break;
                 }
@@ -2667,7 +2671,6 @@ int main(int argc, char **argv) {
                 float wheel_step = WHEEL_STEP_PX * pixel_ratio / r->scale;
                 float dx = e.wheel.x;
                 float dy = e.wheel.y;
-                if (e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED) { dx = -dx; dy = -dy; }
                 // Shift turns a vertical wheel sideways (some desktops already do this for us).
                 if ((SDL_GetModState() & SDL_KMOD_SHIFT) && dy != 0.0f) { dx = -dy; dy = 0.0f; }
                 r->center_x += dx * wheel_step;

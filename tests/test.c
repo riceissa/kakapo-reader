@@ -555,17 +555,26 @@ static void drag(SDL_FPoint a, SDL_FPoint b) {
 }
 
 // The mouse wheel at (x, y): dy > 0 is away from you (scrolls up).
-static void wheel(float x, float y, float dx, float dy) {
+static void wheel_event(float x, float y, float dx, float dy, SDL_MouseWheelDirection direction) {
     T.mouse_x = x;
     T.mouse_y = y;
     SDL_Event e = { .type = SDL_EVENT_MOUSE_WHEEL };
     e.wheel.x = dx;
     e.wheel.y = dy;
-    e.wheel.direction = SDL_MOUSEWHEEL_NORMAL;
+    e.wheel.direction = direction;
     e.wheel.mouse_x = x;
     e.wheel.mouse_y = y;
     push(e);
     step();
+}
+static void wheel(float x, float y, float dx, float dy) {
+    wheel_event(x, y, dx, dy, SDL_MOUSEWHEEL_NORMAL);
+}
+
+// Two fingers moving up a touchpad by `notches`, with natural scrolling on
+// (GNOME's default): the compositor sends the turn reversed, marked FLIPPED.
+static void touchpad_natural_up(float x, float y, float notches) {
+    wheel_event(x, y, 0, -notches, SDL_MOUSEWHEEL_FLIPPED);
 }
 
 // --- Looking at the reader -----------------------------------------------------
@@ -1091,6 +1100,19 @@ TEST(mouse_wheel_scrolls) {
     CHECK_NEAR(r->scroll_y, 1.5f * notch, 0.01);
     wheel(g.view.x + 300, g.view.y + 300, 0, 1.5f);
     CHECK_NEAR(r->scroll_y, 0, 0.01);
+}
+
+// The desktop chooses the direction: with natural scrolling on, fingers
+// moving up the touchpad move the content up, so the view goes down the page.
+TEST(touchpad_scrolls_the_way_the_desktop_says) {
+    launch(doc("sample.pdf"));
+    Reader *r = reader();
+    PaneGeometry g = geometry();
+    float notch = WHEEL_STEP_PX / r->scale;
+    touchpad_natural_up(g.view.x + 300, g.view.y + 300, 0.5f);
+    CHECK_NEAR(r->scroll_y, 0.5f * notch, 0.01);
+    touchpad_natural_up(g.view.x + 300, g.view.y + 300, 1.0f);
+    CHECK_NEAR(r->scroll_y, 1.5f * notch, 0.01);
 }
 
 TEST(shift_wheel_scrolls_sideways_when_zoomed_in) {
@@ -4085,6 +4107,10 @@ TEST(palette_works_with_the_mouse) {
     l = palette_at();
     wheel(l.panel.x + 50, l.panel.y + l.list_y + 20, 0, -1);
     CHECK(palette.list_scroll > 0);
+    // So does a touchpad with natural scrolling, fingers going up.
+    int was = palette.list_scroll;
+    touchpad_natural_up(l.panel.x + 50, l.panel.y + l.list_y + 20, 1.0f);
+    CHECK(palette.list_scroll > was);
 }
 
 // --- Skins -----------------------------------------------------------------------------
@@ -4234,6 +4260,7 @@ static const Test TESTS[] = {
     T_(home_and_end_go_to_the_ends),
     T_(left_right_h_l_go_by_page),
     T_(mouse_wheel_scrolls),
+    T_(touchpad_scrolls_the_way_the_desktop_says),
     T_(shift_wheel_scrolls_sideways_when_zoomed_in),
     T_(plus_minus_and_ctrl_keys_zoom),
     T_(zoom_stops_at_the_ends_of_its_range),
