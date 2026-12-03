@@ -41,7 +41,7 @@ These instructions are mostly for myself.
 time ./build.sh && ./build/kakapo-reader
 
 # Build the Flatpak version and install it on the current computer
-./flatpak/install.sh
+time ./flatpak/install.sh
 
 # Build and create the .flatpak file, so that it can be released and
 # installed on other computers
