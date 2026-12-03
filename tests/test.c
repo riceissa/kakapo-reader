@@ -227,7 +227,8 @@ static void test_ShowOpenFileDialog(SDL_DialogFileCallback callback, void *userd
 // go or the reader stops wanting the page.
 static void test_run_display_list(fz_context *ctx, fz_display_list *list, fz_device *dev, fz_matrix ctm,
                                   fz_rect scissor, fz_cookie *cookie) {
-    while (SDL_GetAtomicInt(&T.renders_held) && !(cookie && cookie->abort)) SDL_Delay(1);
+    // Pages only: not the interface's pictures (fairytale.c), drawn on ui.ctx.
+    while (ctx != ui.ctx && SDL_GetAtomicInt(&T.renders_held) && !(cookie && cookie->abort)) SDL_Delay(1);
     fz_run_display_list(ctx, list, dev, ctm, scissor, cookie);
 }
 
@@ -3030,6 +3031,58 @@ TEST(file_picker_offers_markdown_when_mupdf_opens_it) {
     }
 }
 
+// A file opens only as one of the formats the reader means to open, what
+// MuPDF finds in it notwithstanding: MuPDF picks a handler by content
+// first, so these used to open as HTML, SVG, an image and plain text
+// (security audit F1). The open dialog and the system picker don't offer
+// those formats either.
+TEST(only_the_formats_the_reader_supports_open) {
+    const char *html = "<html><body><p>Not a PDF.</p></body></html>\n";
+    const char *svg  = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"100\">"
+                       "<rect width=\"100\" height=\"100\"/></svg>\n";
+    write_file(out_file("files/html.pdf"), html);
+    write_file(out_file("files/page.html"), html);
+    write_file(out_file("files/svg.pdf"), svg);
+    write_file(out_file("files/picture.svg"), svg);
+    write_file(out_file("files/text.pdf"), "Some plain text.\n");
+    write_file(out_file("files/notes.txt"), "Some plain text.\n");
+    fz_context *ctx = fz_new_context(nullptr, nullptr, FZ_STORE_DEFAULT);
+    fz_pixmap *pix = fz_new_pixmap(ctx, fz_device_rgb(ctx), 8, 8, nullptr, 0);
+    fz_clear_pixmap_with_value(ctx, pix, 0x80);
+    fz_save_pixmap_as_png(ctx, pix, out_file("files/png.pdf"));
+    fz_save_pixmap_as_png(ctx, pix, out_file("files/picture.png"));
+    fz_drop_pixmap(ctx, pix);
+    fz_drop_context(ctx);
+    make_link(out_file("files/sample.pdf"), doc("sample.pdf"));
+
+    static const char *names[] = { "html.pdf", "svg.pdf", "png.pdf", "text.pdf", "page.html",
+                                   "picture.svg", "picture.png", "notes.txt", "sample.pdf" };
+    static char paths[SDL_arraysize(names)][PATH_MAX];
+    for (size_t i = 0; i < SDL_arraysize(names); i++) snprintf(paths[i], PATH_MAX, "%s/files/%s", T.out, names[i]);
+    setenv("READER_FILE_PICKER", "system", 1); // for the end
+    launch(paths[0], paths[1], paths[2], paths[3], paths[4], paths[5], paths[6], paths[7], paths[8]);
+    CHECK_INT(tab_count, 1);
+    CHECK_STR(tab_name(0), "sample.pdf");
+
+    // The open dialog's listing (the reader is parked: ui.ctx is free).
+    static OpenDialog d;
+    char dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/files/", T.out);
+    open_dialog_list_dir(&d, dir);
+    char listed[1024] = "";
+    for (int i = 0; i < d.entry_count; i++) {
+        size_t n = strlen(listed);
+        snprintf(listed + n, sizeof(listed) - n, "%s ", d.entries[i].name);
+    }
+    CHECK_STR(listed, "html.pdf png.pdf sample.pdf svg.pdf text.pdf ");
+
+    ctrl(SDL_SCANCODE_O);
+    step();
+    CHECK_INT(T.pickers, 1);
+    CHECK_STR(T.picker_filter, (FZ_VERSION_MAJOR > 1 || FZ_VERSION_MINOR >= 28) ? "pdf;epub;xps;oxps;cbz;fb2;mobi;md"
+                                                                                 : "pdf;epub;xps;oxps;cbz;fb2;mobi");
+}
+
 // The Flatpak's MuPDF is built without what a reader never uses (see the
 // manifest; security audit F4): PDF JavaScript, the Office and plain-text
 // handlers, and DOCX output. The system's MuPDF (the native build) has
@@ -3041,18 +3094,11 @@ TEST(flatpak_mupdf_leaves_out_what_a_reader_never_uses) {
 #else
     bool trimmed = false;
 #endif
-    char txt[PATH_MAX];
-    snprintf(txt, sizeof(txt), "%s/notes.txt", T.out);
-    write_text_file(txt, "Some plain text.\n");
-    launch(txt, doc("sample.pdf"));
-    CHECK_INT(tab_count, trimmed ? 1 : 2);
-    CHECK_STR(tab_name(tab_count - 1), "sample.pdf");
-
     fz_context *ctx = fz_new_context(nullptr, nullptr, FZ_STORE_DEFAULT);
     fz_register_document_handlers(ctx);
     CHECK((fz_recognize_document(ctx, "x.docx") == nullptr) == trimmed);
     CHECK((fz_recognize_document(ctx, "x.txt") == nullptr) == trimmed);
-    CHECK(fz_recognize_document(ctx, "x.svg") != nullptr); // the Fairytale skin's pictures
+    CHECK(fz_recognize_document(ctx, "x.svg") != nullptr); // the Fairytale skin's pictures need SVG
 
     // JavaScript stays off even when asked for.
     fz_document *d = fz_open_document(ctx, doc("sample.pdf"));
@@ -4357,6 +4403,7 @@ static const Test TESTS[] = {
     T_(open_dialog_keeps_the_document_when_a_file_wont_open),
     T_(opening_another_file_after_hovering_a_link),
     T_(file_picker_offers_markdown_when_mupdf_opens_it),
+    T_(only_the_formats_the_reader_supports_open),
     T_(file_picker_opens_the_file_in_a_new_tab),
     T_(flatpak_mupdf_leaves_out_what_a_reader_never_uses),
     T_(open_dialog_dims_the_document_behind_it),

@@ -11,35 +11,27 @@
 constexpr uint32_t RAINBOW[] = { 0xFF9AA2, 0xFFC09F, 0xFFE29A, 0xB9EBC9, 0xA6D4FF, 0xC9B6FF, 0xFFB3DE };
 
 // Draw an SVG picture fitted into `r` (keeping its shape, at the top
-// left), `alpha` opaque.
+// left), `alpha` opaque. Straight through MuPDF's SVG parser, not its SVG
+// document handler: documents don't get that one (security audit F1).
 static void ui_draw_svg(fz_device *dev, const char *svg, fz_rect where, float alpha) {
     fz_context *ctx = ui.ctx;
     const fz_rect r = where;
-    fz_buffer   *buf  = nullptr;
-    fz_stream   *stm  = nullptr;
-    fz_document *doc  = nullptr;
-    fz_page     *page = nullptr;
+    fz_buffer       *buf  = nullptr;
+    fz_display_list *list = nullptr;
     fz_var(buf);
-    fz_var(stm);
-    fz_var(doc);
-    fz_var(page);
+    fz_var(list);
     fz_try(ctx) {
-        buf  = fz_new_buffer_from_shared_data(ctx, (const unsigned char *)svg, strlen(svg));
-        stm  = fz_open_buffer(ctx, buf);
-        doc  = fz_open_document_with_stream(ctx, "image/svg+xml", stm);
-        page = fz_load_page(ctx, doc, 0);
-        fz_rect b = fz_bound_page(ctx, page);
-        float s = SDL_min((r.x1 - r.x0) / (b.x1 - b.x0), (r.y1 - r.y0) / (b.y1 - b.y0));
-        fz_matrix m = fz_concat(fz_translate(-b.x0, -b.y0), fz_scale(s, s));
-        m = fz_concat(m, fz_translate(r.x0, r.y0));
+        buf = fz_new_buffer_from_copied_data(ctx, (const unsigned char *)svg, strlen(svg)); // the parser terminates it
+        float w = 0, h = 0;
+        list = fz_new_display_list_from_svg(ctx, buf, nullptr, nullptr, &w, &h);
+        float s = SDL_min((r.x1 - r.x0) / w, (r.y1 - r.y0) / h);
+        fz_matrix m = fz_concat(fz_scale(s, s), fz_translate(r.x0, r.y0));
         if (alpha < 1.0f) fz_begin_group(ctx, dev, r, nullptr, 0, 0, FZ_BLEND_NORMAL, alpha);
-        fz_run_page(ctx, page, dev, m, nullptr);
+        fz_run_display_list(ctx, list, dev, m, fz_infinite_rect, nullptr);
         if (alpha < 1.0f) fz_end_group(ctx, dev);
     }
     fz_always(ctx) {
-        fz_drop_page(ctx, page);
-        fz_drop_document(ctx, doc);
-        fz_drop_stream(ctx, stm);
+        fz_drop_display_list(ctx, list);
         fz_drop_buffer(ctx, buf);
     }
     fz_catch(ctx) {

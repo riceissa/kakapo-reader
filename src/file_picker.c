@@ -53,11 +53,12 @@ static void file_picker_begin(SDL_Window *window, const char *near) {
     if (slash) slash[1] = 0;
     else file_picker.folder[0] = 0;
 
-    // Markdown only if this MuPDF opens it: it came in 1.28, and a build
-    // can leave it out. (SDL reads the filters until the answer: static.)
+    // What register_document_handlers opens. Markdown only if this MuPDF
+    // has it: it came in 1.28, and a build can leave it out. (SDL reads
+    // the filters until the answer: static.)
     static char documents[128];
     if (!documents[0]) {
-        snprintf(documents, sizeof(documents), "pdf;epub;xps;oxps;cbz;fb2;mobi;svg;xhtml;html;htm%s",
+        snprintf(documents, sizeof(documents), "pdf;epub;xps;oxps;cbz;fb2;mobi%s",
                  fz_recognize_document(ui.ctx, "x.md") ? ";md" : "");
     }
     static const SDL_DialogFileFilter filters[] = {

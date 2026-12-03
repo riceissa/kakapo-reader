@@ -356,6 +356,34 @@ typedef struct {
 
 #include "render.c" // pages are rendered on a thread of their own
 
+// The formats the reader opens (the ones the .desktop file lists). MuPDF
+// picks a handler by a file's content before its name, so a "PDF" from
+// the internet reaches every handler registered: register only these,
+// not fz_register_document_handlers' SVG, image, HTML, text, Office and
+// gzip ones (security audit F1). As MuPDF's document-all.c declares them.
+extern fz_document_handler pdf_document_handler;
+extern fz_document_handler xps_document_handler;
+extern fz_document_handler cbz_document_handler;
+extern fz_document_handler fb2_document_handler;
+extern fz_document_handler mobi_document_handler;
+extern fz_document_handler epub_document_handler;
+#if (FZ_VERSION_MAJOR > 1 || FZ_VERSION_MINOR >= 28) && FZ_ENABLE_MD
+#define READER_MARKDOWN 1
+extern fz_document_handler md_document_handler;
+#endif
+
+static void register_document_handlers(fz_context *ctx) {
+    fz_register_document_handler(ctx, &pdf_document_handler);
+    fz_register_document_handler(ctx, &xps_document_handler);
+    fz_register_document_handler(ctx, &cbz_document_handler);
+    fz_register_document_handler(ctx, &fb2_document_handler);
+    fz_register_document_handler(ctx, &mobi_document_handler);
+    fz_register_document_handler(ctx, &epub_document_handler);
+#ifdef READER_MARKDOWN
+    fz_register_document_handler(ctx, &md_document_handler); // since MuPDF 1.28
+#endif
+}
+
 // Page i's size. A page that fails to load gets the size of a US Letter
 // page. (On its own, out of reader_open's loop: variables changed inside
 // a fz_try must be fz_var'd, or an optimized build may lose the change.)
@@ -414,7 +442,7 @@ static bool path_is_one_line(const char *path) {
 
     bool ok = true;
     fz_try(ctx) {
-        fz_register_document_handlers(ctx);
+        register_document_handlers(ctx);
         r->doc = fz_open_document(ctx, path);
         if (fz_is_document_reflowable(ctx, r->doc)) {
             fz_layout_document(ctx, r->doc, REFLOW_PAGE_W, REFLOW_PAGE_H, REFLOW_EM);
