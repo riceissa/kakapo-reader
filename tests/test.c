@@ -2297,6 +2297,8 @@ TEST(about_box_says_which_reader_this_is) {
     CHECK_CONTAINS(text, "Display: offscreen, ");
     CHECK_CONTAINS(text, out_file("config/kakapo-reader/settings"));
     CHECK_CONTAINS(text, out_file("state/kakapo-reader/session"));
+    snprintf(want, sizeof(want), "History: %s\n", out_file("state/kakapo-reader/history"));
+    CHECK_CONTAINS(text, want);
     CHECK_LACKS(text, "Fonts");
     // It has the keyboard until Esc, like the document properties.
     float y = reader()->scroll_y;

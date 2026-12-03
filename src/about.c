@@ -75,6 +75,7 @@ static void about_begin(Properties *p, SDL_Renderer *renderer) {
     char path[PATH_MAX];
     if (settings_path(path, sizeof(path), false)) props_add_field(p, "Settings", path);
     if (session_path(path, sizeof(path), false))  props_add_field(p, "Session", path);
+    if (history_path(path, sizeof(path), false))  props_add_field(p, "History", path);
     props_add_field(p, "Homepage", APP_HOMEPAGE);
     props_add_field(p, "License", "MIT; this build AGPL-3.0-or-later (it includes MuPDF)");
 }

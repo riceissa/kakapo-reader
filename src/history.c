@@ -52,9 +52,9 @@ static HistoryEntry *history;
 static int  history_count, history_cap;
 static bool history_loaded;
 
-static bool history_path(char *out, size_t size) {
+static bool history_path(char *out, size_t size, bool create) {
     char session[PATH_MAX];
-    if (!session_path(session, sizeof(session), true)) return false;
+    if (!session_path(session, sizeof(session), create)) return false;
     char *slash = strrchr(session, '/');
     if (!slash) return false;
     *slash = 0;
@@ -95,7 +95,7 @@ static void history_load(void) {
     if (history_loaded) return;
     history_loaded = true;
     char path[PATH_MAX];
-    if (!history_path(path, sizeof(path))) return;
+    if (!history_path(path, sizeof(path), true)) return;
     Arena scratch = {};
     Str text;
     if (!str_read_file(&scratch, path, &text)) return; // no history yet
@@ -161,7 +161,7 @@ static void history_save(void) {
     if (!history_loaded) return; // nothing changed
     static SavedText saved;
     char path[PATH_MAX];
-    if (!history_path(path, sizeof(path))) return;
+    if (!history_path(path, sizeof(path), true)) return;
 
     qsort(history, history_count, sizeof(*history), compare_history);
     if (history_count > HISTORY_MAX_FILES) {
