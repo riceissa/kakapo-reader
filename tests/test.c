@@ -2477,6 +2477,81 @@ TEST(ctrl_tab_goes_back_through_recently_used_tabs) {
     CHECK_INT(active_tab, 2);
 }
 
+// How many rendered pages tab i's panes hold.
+static int tab_textures(int i) {
+    int n = 0;
+    for (Pane *p = pane_first_leaf(tabs[i].root); p; p = pane_next_leaf(p)) {
+        for (int k = 0; k < PAGE_CACHE_MAX; k++) n += p->reader->cache[k].texture != nullptr;
+    }
+    return n;
+}
+
+TEST(switching_back_to_a_recent_tab_shows_its_pages_at_once) {
+    launch(doc("sample.pdf"), doc("labels.pdf"), doc("wide.pdf"), doc("book.epub"), doc("toc.pdf"));
+    CHECK_INT(tab_count, 5);
+    alt(SDL_SCANCODE_1);
+    show(3, 0);
+    int ink = heading_ink(3);
+    CHECK(ink > 50);
+    alt(SDL_SCANCODE_2);
+    // Every page from here on is very slow: the first tab's pages are
+    // still there, so it shows them without rendering them again.
+    hold_renders();
+    alt(SDL_SCANCODE_1);
+    CHECK_INT(reader()->pages_missing, 0);
+    CHECK(rendered(3) && rendered(4));
+    CHECK_INT(heading_ink(3), ink);
+    release_renders();
+    // Used: sample, labels, then three more. The four most recent keep
+    // theirs; sample, fifth, drops its.
+    alt(SDL_SCANCODE_2);
+    alt(SDL_SCANCODE_3);
+    alt(SDL_SCANCODE_4);
+    CHECK(tab_textures(0) > 0);
+    alt(SDL_SCANCODE_5);
+    CHECK_INT(tab_textures(0), 0);
+    for (int i = 1; i < 5; i++) CHECK(tab_textures(i) > 0);
+    // Back to it, it renders them again.
+    alt(SDL_SCANCODE_1);
+    CHECK(rendered(3));
+    CHECK_INT(tab_textures(1), 0); // now labels is fifth
+}
+
+TEST(ctrl_tab_cycling_past_old_tabs_keeps_only_recent_ones_rendered) {
+    launch(doc("sample.pdf"), doc("labels.pdf"), doc("wide.pdf"), doc("book.epub"), doc("toc.pdf"));
+    for (int i = 0; i < 5; i++) alt(SDL_SCANCODE_1 + i); // used: toc, book, wide, labels, sample
+    CHECK_INT(tab_textures(0), 0);
+    // Holding Ctrl down to the oldest tab and back to the newest renders
+    // each one shown on the way, but keeps only the recent four's pages.
+    for (int i = 0; i < 4; i++) key(SDL_SCANCODE_TAB, SDL_KMOD_LCTRL);
+    CHECK_INT(active_tab, 0);
+    CHECK(tab_textures(0) > 0);
+    key(SDL_SCANCODE_TAB, SDL_KMOD_LCTRL); // wraps around to toc
+    CHECK_INT(active_tab, 4);
+    CHECK_INT(tab_textures(0), 0);
+    ctrl_tab(0);
+    for (int i = 1; i < 5; i++) CHECK(tab_textures(i) > 0);
+}
+
+TEST(tabs_restored_but_not_looked_at_render_nothing) {
+    if (T.phase == 0) {
+        launch(doc("sample.pdf"), doc("labels.pdf"), doc("wide.pdf"), doc("book.epub"));
+        for (int i = 0; i < 4; i++) alt(SDL_SCANCODE_1 + i);
+        quit();
+        next_phase();
+    }
+    launch();
+    CHECK_INT(tab_count, 4);
+    CHECK_INT(active_tab, 3);
+    CHECK(tab_textures(3) > 0);
+    for (int i = 0; i < 3; i++) CHECK_INT(tab_textures(i), 0);
+    // Only the ones switched to.
+    alt(SDL_SCANCODE_2);
+    CHECK(tab_textures(1) > 0 && tab_textures(3) > 0);
+    CHECK_INT(tab_textures(0), 0);
+    CHECK_INT(tab_textures(2), 0);
+}
+
 TEST(tab_bar_clicks_close_and_drags) {
     launch(doc("sample.pdf"), doc("labels.pdf"), doc("wide.pdf"), doc("book.epub"));
     click_at(tab_point(1));
@@ -4216,6 +4291,9 @@ static const Test TESTS[] = {
     T_(sidebar_scrollbar_when_the_contents_do_not_fit),
     T_(tabs_switch_with_keys),
     T_(ctrl_tab_goes_back_through_recently_used_tabs),
+    T_(switching_back_to_a_recent_tab_shows_its_pages_at_once),
+    T_(ctrl_tab_cycling_past_old_tabs_keeps_only_recent_ones_rendered),
+    T_(tabs_restored_but_not_looked_at_render_nothing),
     T_(tab_bar_clicks_close_and_drags),
     T_(ctrl_w_closes_tabs_and_the_last_one_quits),
     T_(ctrl_o_and_ctrl_t_open_a_file_in_a_new_tab),

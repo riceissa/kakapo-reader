@@ -1205,6 +1205,7 @@ static void history_restore_book_offset(Reader *r);
 // reordering it; releasing Ctrl commits the tab landed on.
 
 constexpr int MAX_TABS = 64;
+constexpr int TABS_KEEP_PAGES = 4; // tabs that keep their rendered pages while hidden (see tabs_drop_pages)
 
 constexpr float PANE_DIVIDER_PX = 2.0f;   // logical pixels
 constexpr float PANE_GRAB_PX    = 4.0f;   // how close to a divider counts as grabbing it
@@ -1559,21 +1560,36 @@ static void tab_close_other_panes(Tab *t) {
     history_save();
 }
 
+// Drop the rendered pages of every tab but the visible one and the
+// TABS_KEEP_PAGES most recently used, so switching back to a recent tab
+// shows its pages at once while GPU memory stays bounded. Pages are only
+// ever rendered for the visible tab, so a tab not looked at since the
+// reader started (one restored from the session) has none to keep.
+static void tabs_drop_pages(void) {
+    bool keep[MAX_TABS] = {};
+    for (int k = 0; k < SDL_min(tab_count, TABS_KEEP_PAGES); k++) keep[mru[k]] = true;
+    keep[active_tab] = true; // while Ctrl+Tab cycles, it can be further down
+    for (int i = 0; i < tab_count; i++) {
+        if (keep[i]) continue;
+        for (Pane *p = pane_first_leaf(tabs[i].root); p; p = pane_next_leaf(p)) {
+            reader_invalidate_cache(p->reader);
+        }
+    }
+}
+
 static void mru_touch(int i) {
     int at = 0;
     while (at < tab_count - 1 && mru[at] != i) at++;
     memmove(&mru[1], &mru[0], at * sizeof(mru[0]));
     mru[0] = i;
+    tabs_drop_pages();
 }
 
 // Make tab i visible without changing the MRU order.
 static void tabs_show(int i) {
     if (i == active_tab) return;
-    // Only the visible tab keeps rendered pages, to bound GPU memory.
-    for (Pane *p = pane_first_leaf(tabs[active_tab].root); p; p = pane_next_leaf(p)) {
-        reader_invalidate_cache(p->reader);
-    }
     active_tab = i;
+    tabs_drop_pages();
 }
 
 static void tabs_end_cycle(void) {
