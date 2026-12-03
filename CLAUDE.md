@@ -46,6 +46,9 @@ approval per change (an OK to commit one change doesn't cover the next).
 Commits of Claude's work have Claude as the author and the user as the
 committer: `git commit --author="Claude <model name> <noreply@anthropic.com>"`.
 
+Claude must never edit the file `README.md`; this file is to be edited
+only by Issa and potentially other humans.
+
 ## Design decisions
 
 - EPUBs (and other reflowable formats) are laid out once at a fixed page
