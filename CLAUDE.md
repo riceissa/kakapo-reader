@@ -10,7 +10,7 @@ the Ubuntu repos.
 ./build.sh                                 # optimized (-O2 -g): build/kakapo-reader
 ./build.sh debug                           # unoptimized (-O0 -g): build/kakapo-reader-debug
 ./build/kakapo-reader                      # restores the last session (tabs + positions)
-./build/kakapo-reader how-to-wake-up.epub  # same, plus this file in a new tab
+./build/kakapo-reader filename.epub        # same, plus this file in a new tab
 ./test.sh                                  # build and run the tests (see Testing)
 ```
 
