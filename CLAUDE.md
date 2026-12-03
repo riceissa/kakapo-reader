@@ -52,6 +52,16 @@ committer: `git commit --author="Claude <model name> <noreply@anthropic.com>"`.
   size (`REFLOW_PAGE_W`/`REFLOW_PAGE_H`) and then treated exactly like a
   PDF, as SumatraPDF does. Don't reflow on window resize or tie font size
   to zoom: the point is that every format behaves the same.
+- Act on press, not on release (as John Carmack argues): a click or key
+  does its thing on the button-down event, not when the button is let
+  go, so the reader feels a frame or more faster. Release events only
+  end what a press started (a drag, a selection, a capture). Don't add
+  "click = press then release on the same spot" logic for buttons, menu
+  entries, tabs and the like. But because act on press can lead to
+  accidental actions, we strive to make all actions easy to undo.
+  The only real exception to this is clicking on internal links; if
+  clicking a link acted on press, then it would not be possible to begin
+  selecting linked text starting from the middle of the linked text.
 
 ## Style: "handmade"
 
