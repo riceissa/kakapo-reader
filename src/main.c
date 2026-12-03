@@ -8,6 +8,7 @@
 //   Up/Down, J/K              scroll a little
 //   Mouse wheel               scroll the pane under the mouse (WHEEL_STEP_PX per notch)
 //   Shift+wheel               scroll sideways (when zoomed in)
+//   Touchpad swipe            scroll, a little slower (TOUCHPAD_STEP_PX per notch's worth)
 //   + / Ctrl++                zoom in (= / Ctrl+= too)
 //   - / Ctrl+-                zoom out
 //   Ctrl+0                    reset zoom to 100%
@@ -141,6 +142,7 @@ constexpr float REFLOW_EM     = 11.0f;
 constexpr float PAGE_GAP_PT    = 8.0f;  // space between pages, in document points
 constexpr int   SCROLL_STEP_PX = 60;    // one Up/Down press, in screen pixels
 constexpr float WHEEL_STEP_PX  = 80.0f;  // one mouse wheel notch, in logical pixels
+constexpr float TOUCHPAD_STEP_PX = 36.0f; // a touchpad swipe of one notch's worth, in logical pixels
 constexpr float TEXT_SLACK_PX  = 4.0f;   // how near a line's ends counts as on it, in logical pixels
                                          // (scaled up on HiDPI so it feels the same)
 constexpr int   PAGE_CACHE_SLOTS = 8;   // rendered pages kept as textures (more while more are in view)
@@ -1964,6 +1966,16 @@ static void book_offset_changed(const Reader *r) {
 #include "single_instance.c"
 #include "file_picker.c"
 
+// Whether a wheel event of (dx, dy) notches came from a touchpad. SDL
+// doesn't say (Wayland tells it, but SDL 3.2 to 3.4 ignore that), so go
+// by the values: a wheel turns in whole notches or, a high-resolution
+// one, in 120ths of a notch (Wayland's value120), while a touchpad's
+// swipe comes in arbitrary fractions.
+static bool wheel_is_touchpad(float dx, float dy) {
+    float a = dx * 120.0f, b = dy * 120.0f;
+    return SDL_fabsf(a - SDL_roundf(a)) > 0.004f || SDL_fabsf(b - SDL_roundf(b)) > 0.004f;
+}
+
 int main(int argc, char **argv) {
     // Already running? Hand it our files (and focus) and get out of the way.
     if (single_instance_forward(argc, argv)) return 0;
@@ -2667,10 +2679,11 @@ int main(int argc, char **argv) {
                     sidebar_scroll(r, -dy * 3.0f, (float)SDL_max(1, p->rect.h), pixel_ratio);
                     break;
                 }
-                // precise* carry fractional notches from touchpads and hi-res wheels.
-                float wheel_step = WHEEL_STEP_PX * pixel_ratio / r->scale;
+                // Fractional notches come from touchpads and hi-res wheels.
                 float dx = e.wheel.x;
                 float dy = e.wheel.y;
+                bool touchpad = wheel_is_touchpad(dx, dy);
+                float wheel_step = (touchpad ? TOUCHPAD_STEP_PX : WHEEL_STEP_PX) * pixel_ratio / r->scale;
                 // Shift turns a vertical wheel sideways (some desktops already do this for us).
                 if ((SDL_GetModState() & SDL_KMOD_SHIFT) && dy != 0.0f) { dx = -dy; dy = 0.0f; }
                 r->center_x += dx * wheel_step;

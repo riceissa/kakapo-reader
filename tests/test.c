@@ -571,8 +571,9 @@ static void wheel(float x, float y, float dx, float dy) {
     wheel_event(x, y, dx, dy, SDL_MOUSEWHEEL_NORMAL);
 }
 
-// Two fingers moving up a touchpad by `notches`, with natural scrolling on
-// (GNOME's default): the compositor sends the turn reversed, marked FLIPPED.
+// Two fingers moving up a touchpad by `notches` (a touchpad's come in
+// any fraction, a wheel's in 120ths), with natural scrolling on (GNOME's
+// default): the compositor sends the turn reversed, marked FLIPPED.
 static void touchpad_natural_up(float x, float y, float notches) {
     wheel_event(x, y, 0, -notches, SDL_MOUSEWHEEL_FLIPPED);
 }
@@ -1096,7 +1097,7 @@ TEST(mouse_wheel_scrolls) {
     float notch = WHEEL_STEP_PX / r->scale;
     wheel(g.view.x + 300, g.view.y + 300, 0, -1);
     CHECK_NEAR(r->scroll_y, notch, 0.01);
-    wheel(g.view.x + 300, g.view.y + 300, 0, -0.5f); // a touchpad's half notch
+    wheel(g.view.x + 300, g.view.y + 300, 0, -0.5f); // a high-resolution wheel's half notch
     CHECK_NEAR(r->scroll_y, 1.5f * notch, 0.01);
     wheel(g.view.x + 300, g.view.y + 300, 0, 1.5f);
     CHECK_NEAR(r->scroll_y, 0, 0.01);
@@ -1108,11 +1109,25 @@ TEST(touchpad_scrolls_the_way_the_desktop_says) {
     launch(doc("sample.pdf"));
     Reader *r = reader();
     PaneGeometry g = geometry();
-    float notch = WHEEL_STEP_PX / r->scale;
-    touchpad_natural_up(g.view.x + 300, g.view.y + 300, 0.5f);
-    CHECK_NEAR(r->scroll_y, 0.5f * notch, 0.01);
-    touchpad_natural_up(g.view.x + 300, g.view.y + 300, 1.0f);
-    CHECK_NEAR(r->scroll_y, 1.5f * notch, 0.01);
+    float notch = TOUCHPAD_STEP_PX / r->scale;
+    touchpad_natural_up(g.view.x + 300, g.view.y + 300, 0.53125f);
+    CHECK_NEAR(r->scroll_y, 0.53125f * notch, 0.01);
+    touchpad_natural_up(g.view.x + 300, g.view.y + 300, 1.0390625f);
+    CHECK_NEAR(r->scroll_y, (0.53125f + 1.0390625f) * notch, 0.01);
+}
+
+// A touchpad scrolls slower than a wheel.
+TEST(touchpad_scrolls_slower_than_a_wheel) {
+    launch(doc("sample.pdf"));
+    Reader *r = reader();
+    PaneGeometry g = geometry();
+    float x = g.view.x + 300, y = g.view.y + 300;
+    touchpad_natural_up(x, y, 0.4140625f);
+    float swiped = r->scroll_y;
+    CHECK_NEAR(swiped, 0.4140625f * TOUCHPAD_STEP_PX / r->scale, 0.01);
+    wheel(x, y, 0, -0.5f); // a high-resolution wheel's half notch
+    CHECK_NEAR(r->scroll_y, swiped + 0.5f * WHEEL_STEP_PX / r->scale, 0.01);
+    CHECK(TOUCHPAD_STEP_PX < WHEEL_STEP_PX);
 }
 
 TEST(shift_wheel_scrolls_sideways_when_zoomed_in) {
@@ -4261,6 +4276,7 @@ static const Test TESTS[] = {
     T_(left_right_h_l_go_by_page),
     T_(mouse_wheel_scrolls),
     T_(touchpad_scrolls_the_way_the_desktop_says),
+    T_(touchpad_scrolls_slower_than_a_wheel),
     T_(shift_wheel_scrolls_sideways_when_zoomed_in),
     T_(plus_minus_and_ctrl_keys_zoom),
     T_(zoom_stops_at_the_ends_of_its_range),
