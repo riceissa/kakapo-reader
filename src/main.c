@@ -1746,6 +1746,22 @@ static void tab_label(const Reader *r, char *out, size_t size) {
 #include "session.c"
 #include "settings.c"
 #include "history.c"
+
+// Saving while the reader runs, so a crash or power cut loses only the last
+// few seconds: the session and the places of the open documents are saved
+// SAVE_AFTER_MS after the last event (a pause, usually to read), but at least
+// every SAVE_AT_LEAST_EVERY_MS while events keep coming (a long scroll).
+// Files whose text hasn't changed aren't written (see save_text_file).
+constexpr Uint64 SAVE_AFTER_MS          = 2500;
+constexpr Uint64 SAVE_AT_LEAST_EVERY_MS = 30000;
+
+static void save_places(SessionWindow win) {
+    session_save(win);
+    for (int i = 0; i < tab_count; i++) {
+        for (Pane *p = pane_first_leaf(tabs[i].root); p; p = pane_next_leaf(p)) history_keep_place(p->reader);
+    }
+    history_save();
+}
 #include "palette.c"
 #include "about.c"
 
@@ -2043,6 +2059,7 @@ int main(int argc, char **argv) {
     StatusLabel notice = {};       // a short message at the focused pane's top-left (I)
     char notice_text[64] = "";
     Uint64 notice_until = 0;       // shown until then (SDL_GetTicks)
+    Uint64 save_after = 0, save_by = 0; // the next save_places (SDL_GetTicks); save_by 0: none due
     bool theme_check = false;      // look at the theme again after these events
     SDL_FRect tip_at = {};         // what the mouse is on that has a tooltip (w = 0: nothing)
     Uint64 tip_since = 0;          // since when; the tooltip shows TOOLTIP_DELAY_MS later
@@ -2461,9 +2478,28 @@ int main(int argc, char **argv) {
             wake_ms = wake_ms < 0 ? left : SDL_min(wake_ms, left);
         }
         if (goose_flight.active) wake_ms = wake_ms < 0 ? GOOSE_FRAME_MS : SDL_min(wake_ms, GOOSE_FRAME_MS);
+        // A save that's due (see SAVE_AFTER_MS), or a wake-up for it.
+        if (save_by) {
+            Uint64 due = SDL_min(save_after, save_by);
+            if (now >= due) {
+                save_places(win);
+                save_by = 0;
+            } else {
+                Sint64 left = (Sint64)(due - now) + 1;
+                wake_ms = wake_ms < 0 ? left : SDL_min(wake_ms, left);
+            }
+        }
         bool have_event = scanning ? SDL_PollEvent(&e)
                         : wake_ms >= 0 ? SDL_WaitEventTimeout(&e, (Sint32)wake_ms)
                         : wait_event(&e);
+        // Anything may have changed what's saved: put the save off until
+        // things settle. So may a search that's running (it moves to its
+        // first match when it finds it).
+        if (have_event || scanning) {
+            Uint64 t = SDL_GetTicks();
+            save_after = t + SAVE_AFTER_MS;
+            if (!save_by) save_by = t + SAVE_AT_LEAST_EVERY_MS;
+        }
         if (have_event) do {
             if (tab_count == 0) break;
             // An earlier event may have switched tabs, focus or split a pane.

@@ -27,7 +27,8 @@
 // opens the picker there to choose the file again (file_picker_regrant).
 //
 // Updated when a document is closed (tab closed, replaced by another, quit)
-// and when one is opened. Tabs restored from the session use the session's
+// and when one is opened, and the places of open documents a moment after
+// each change (see save_places in main.c). Tabs restored from the session use the session's
 // positions, which are newer. Keeps the HISTORY_MAX_FILES most recent.
 
 #include <sys/xattr.h>
@@ -158,9 +159,9 @@ static int compare_history(const void *a, const void *b) {
 
 static void history_save(void) {
     if (!history_loaded) return; // nothing changed
-    char path[PATH_MAX], tmp[PATH_MAX + 8];
+    static SavedText saved;
+    char path[PATH_MAX];
     if (!history_path(path, sizeof(path))) return;
-    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
 
     qsort(history, history_count, sizeof(*history), compare_history);
     if (history_count > HISTORY_MAX_FILES) {
@@ -171,11 +172,10 @@ static void history_save(void) {
         history_count = HISTORY_MAX_FILES;
     }
 
-    FILE *f = fopen(tmp, "w");
-    if (!f) {
-        fprintf(stderr, "warning: could not save history to '%s': %s\n", tmp, strerror(errno));
-        return;
-    }
+    char  *text = nullptr;
+    size_t len  = 0;
+    FILE *f = open_memstream(&text, &len);
+    if (!f) return;
     fprintf(f, "# kakapo-reader file history, most recent first\n");
     for (int i = 0; i < history_count; i++) {
         const HistoryEntry *h = &history[i];
@@ -185,12 +185,23 @@ static void history_save(void) {
                 h->offset, h->center_x, h->sidebar_open ? 1 : 0, book, h->path);
         if (h->host) fprintf(f, "host %s\n", h->host);
     }
-    bool ok = fflush(f) == 0;
-    ok = fclose(f) == 0 && ok;
-    if (!ok || rename(tmp, path) != 0) {
-        fprintf(stderr, "warning: could not save history to '%s': %s\n", path, strerror(errno));
-        remove(tmp);
+    if (fclose(f) != 0) {
+        free(text);
+        return;
     }
+    save_text_file(path, text, len, &saved, "history");
+}
+
+// Copy where r is in its document into h.
+static void history_set_place(HistoryEntry *h, const Reader *r) {
+    int page = reader_current_page(r);
+    h->zoom_pct     = zoom_percent(r->zoom);
+    h->page         = page;
+    h->offset       = r->scroll_y - r->page_top[page];
+    h->center_x     = r->center_x;
+    h->sidebar_open = r->sidebar_open;
+    h->has_book_offset = r->has_book_offset;
+    h->book_offset     = r->book_offset;
 }
 
 // Record where we are in r's document (and that it was just open).
@@ -212,17 +223,21 @@ static void history_remember(const Reader *r) {
     char host[PATH_MAX];
     free(h->host);
     h->host = portal_host_path(r->path, host, sizeof(host)) ? strdup(host) : nullptr;
-    int page = reader_current_page(r);
     struct timespec now;
     clock_gettime(CLOCK_REALTIME, &now);
-    h->last_opened  = (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
-    h->zoom_pct     = zoom_percent(r->zoom);
-    h->page         = page;
-    h->offset       = r->scroll_y - r->page_top[page];
-    h->center_x     = r->center_x;
-    h->sidebar_open = r->sidebar_open;
-    h->has_book_offset = r->has_book_offset;
-    h->book_offset     = r->book_offset;
+    h->last_opened = (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+    history_set_place(h, r);
+}
+
+// Note where r is in its document, for a save while it's still open: unlike
+// history_remember, this leaves its last-opened time alone (it isn't being
+// opened or closed), so an unchanged place is an unchanged history.
+static void history_keep_place(const Reader *r) {
+    if (!r->doc) return;
+    history_load();
+    HistoryEntry *h = history_find_path(r->path);
+    if (h) history_set_place(h, r);
+    else history_remember(r);
 }
 
 // Just the book page numbering, for documents reopened from the session

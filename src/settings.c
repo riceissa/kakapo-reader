@@ -57,25 +57,22 @@ static void settings_load(void) {
 }
 
 static void settings_save(void) {
-    char path[PATH_MAX], tmp[PATH_MAX + 8];
+    char path[PATH_MAX];
     if (!settings_path(path, sizeof(path), true)) {
         fprintf(stderr, "warning: no place to save the settings (HOME not set?)\n");
         return;
     }
-    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-
-    FILE *f = fopen(tmp, "w");
-    if (!f) {
-        fprintf(stderr, "warning: could not save settings to '%s': %s\n", tmp, strerror(errno));
-        return;
-    }
+    char  *text = nullptr;
+    size_t len  = 0;
+    FILE *f = open_memstream(&text, &len);
+    if (!f) return;
     fprintf(f, "# kakapo-reader settings\n");
     fprintf(f, "interface_theme %s\n", THEME_MODE_NAMES[theme_ui_mode]);
     fprintf(f, "document_theme %s\n", THEME_MODE_NAMES[theme_doc_mode]);
     fprintf(f, "skin %s\n", SKIN_NAMES[theme_skin]);
-    bool ok = fclose(f) == 0;
-    if (!ok || rename(tmp, path) != 0) {
-        fprintf(stderr, "warning: could not save settings to '%s': %s\n", path, strerror(errno));
-        remove(tmp);
+    if (fclose(f) != 0) {
+        free(text);
+        return;
     }
+    save_text_file(path, text, len, nullptr, "settings");
 }

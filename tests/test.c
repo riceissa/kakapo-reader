@@ -391,8 +391,16 @@ static void remove_runtime_dir(void) {
 
 // Quit and run the test again from the top, with phase one higher (in
 // the same folders, so what the reader saved is still there).
+[[noreturn]] static void restart(void);
 [[noreturn]] static void next_phase(void) {
     quit();
+    restart();
+}
+
+// Run the test again from the top, with phase one higher, without
+// quitting first: as if the reader had crashed or the power had gone, so
+// it saves nothing more.
+[[noreturn]] static void restart(void) {
     if (T.failures > 0) finish();
     remove_runtime_dir(); // the next phase makes its own
     char phase[16];
@@ -3058,6 +3066,59 @@ TEST(session_restores_tabs_panes_and_places) {
     CHECK_INT(active_tab, 1);
 }
 
+// The session and history are saved a moment after each change, not only
+// on quit, so a crash or power cut doesn't lose them.
+TEST(places_are_saved_while_reading_and_survive_a_crash) {
+    if (T.phase == 0) {
+        launch(doc("sample.pdf"), doc("labels.pdf"));
+        alt(SDL_SCANCODE_1);
+        click_rect(toolbar().page_box);
+        type("8");
+        key(SDL_SCANCODE_RETURN, 0);
+        type("+");
+        alt(SDL_SCANCODE_2);
+        wait_ms((int)SAVE_AFTER_MS + 1000);
+        const char *session = read_file(session_file());
+        CHECK_CONTAINS(session, "active 1\n");
+        CHECK_CONTAINS(session, "tab 110 7 ");
+        CHECK_CONTAINS(read_file(history_file()), " 110 7 ");
+        restart(); // without quitting
+    }
+    launch();
+    CHECK_INT(tab_count, 2);
+    CHECK_INT(active_tab, 1);
+    CHECK_STR(tab_name(0), "sample.pdf");
+    const Reader *r = tabs[0].focus->reader;
+    CHECK_INT(reader_current_page(r), 7);
+    CHECK_INT(zoom_percent(r->zoom), 110);
+}
+
+// The inode of a file (a save makes a new file and renames it over the
+// old one), or 0 if there's none.
+static ino_t file_inode(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0 ? st.st_ino : 0;
+}
+
+TEST(saving_while_reading_skips_files_that_havent_changed) {
+    launch(doc("sample.pdf"));
+    key(SDL_SCANCODE_PAGEDOWN, 0);
+    wait_ms((int)SAVE_AFTER_MS + 1000);
+    ino_t session = file_inode(session_file()), history = file_inode(history_file());
+    REQUIRE(session != 0 && history != 0);
+    // Events that change nothing that's saved.
+    mouse_move(300, 300);
+    mouse_move(400, 350);
+    wait_ms((int)SAVE_AFTER_MS + 1000);
+    CHECK(file_inode(session_file()) == session);
+    CHECK(file_inode(history_file()) == history);
+    // A change is saved again.
+    key(SDL_SCANCODE_PAGEDOWN, 0);
+    wait_ms((int)SAVE_AFTER_MS + 1000);
+    CHECK(file_inode(session_file()) != session);
+    CHECK(file_inode(history_file()) != history);
+}
+
 // Files edited by hand (or on Windows): "\r\n" line ends, paths with
 // spaces, extra spaces, and damaged lines, which are skipped.
 TEST(hand_edited_session_history_and_settings_files_are_read) {
@@ -4178,6 +4239,8 @@ static const Test TESTS[] = {
     T_(open_dialog_dims_the_document_behind_it),
     T_(ctrl_p_quick_opens_recently_read_files),
     T_(session_restores_tabs_panes_and_places),
+    T_(places_are_saved_while_reading_and_survive_a_crash),
+    T_(saving_while_reading_skips_files_that_havent_changed),
     T_(hand_edited_session_history_and_settings_files_are_read),
     T_(ctrl_r_and_f5_reload_a_changed_file_where_it_was),
     T_(reloading_a_file_reloads_every_pane_showing_it),

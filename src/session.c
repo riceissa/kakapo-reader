@@ -1,5 +1,6 @@
-// Session file: the open tabs and where each one was scrolled to, saved on
-// quit and restored on startup. #included from main.c (after the tab code).
+// Session file: the open tabs and where each one was scrolled to, saved a
+// moment after each change (see save_places in main.c) and on quit, and
+// restored on startup. #included from main.c (after the tab code).
 //
 // Lives at $XDG_STATE_HOME/kakapo-reader/session (default
 // ~/.local/state/kakapo-reader/session); a session from before the rename
@@ -34,6 +35,7 @@
 // written back as it was read, until it opens again or is closed.
 
 #include <errno.h>
+#include <fcntl.h>
 
 constexpr char SESSION_DIR[]        = "kakapo-reader";
 constexpr char SESSION_LEGACY_DIR[] = "document-reader"; // the app's name before
@@ -70,6 +72,61 @@ static bool xdg_path(const char *env, const char *fallback, const char *name, co
     }
     int n = snprintf(out, size, "%.*s/%s/%s", (int)(PATH_MAX - 64), dir, name, file);
     return n > 0 && (size_t)n < size;
+}
+
+// The text last saved to a file (session, history), so saving the same
+// again can be skipped: the reader saves often, and mostly nothing changed.
+typedef struct {
+    char  *text;
+    size_t len;
+} SavedText;
+
+// Replace the file at path with text, so that a crash or power cut at any
+// moment leaves either the old file or the new one, whole: write a temporary
+// file, make sure it's on the disk (fsync), rename it over the old one, and
+// make sure the rename is on the disk too. `what` names the file in
+// warnings. Takes text (from malloc, e.g. open_memstream). If `last` is
+// given and it already holds this text, nothing is written.
+static void save_text_file(const char *path, char *text, size_t len, SavedText *last, const char *what) {
+    if (last && last->text && last->len == len && memcmp(last->text, text, len) == 0) {
+        free(text);
+        return;
+    }
+    char tmp[PATH_MAX + 8];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    FILE *f = fopen(tmp, "w");
+    if (!f) {
+        fprintf(stderr, "warning: could not save %s to '%s': %s\n", what, tmp, strerror(errno));
+        free(text);
+        return;
+    }
+    bool ok = fwrite(text, 1, len, f) == len;
+    ok = fflush(f) == 0 && ok;
+    ok = fsync(fileno(f)) == 0 && ok;
+    ok = fclose(f) == 0 && ok;
+    if (!ok || rename(tmp, path) != 0) {
+        fprintf(stderr, "warning: could not save %s to '%s': %s\n", what, path, strerror(errno));
+        remove(tmp);
+        free(text);
+        return;
+    }
+    char dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s", path);
+    char *slash = strrchr(dir, '/');
+    if (slash && slash != dir) {
+        *slash = 0;
+        int fd = open(dir, O_RDONLY | O_DIRECTORY);
+        if (fd >= 0) {
+            fsync(fd);
+            close(fd);
+        }
+    }
+    if (last) {
+        free(last->text);
+        *last = (SavedText){ text, len };
+    } else {
+        free(text);
+    }
 }
 
 // The session file path in folder `name` under the state directory.
@@ -128,29 +185,27 @@ static void session_write_pane(FILE *f, Pane *p, bool tab, int focus) {
 }
 
 static void session_save(SessionWindow win) {
-    char path[PATH_MAX], tmp[PATH_MAX + 8];
+    static SavedText saved;
+    char path[PATH_MAX];
     if (!session_path(path, sizeof(path), true)) {
         fprintf(stderr, "warning: no place to save the session (HOME not set?)\n");
         return;
     }
-    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-
-    FILE *f = fopen(tmp, "w");
-    if (!f) {
-        fprintf(stderr, "warning: could not save session to '%s': %s\n", tmp, strerror(errno));
-        return;
-    }
+    char  *text = nullptr;
+    size_t len  = 0;
+    FILE *f = open_memstream(&text, &len);
+    if (!f) return;
 
     // Blank tabs (an open dialog still up at quit) aren't saved, so number
     // the saved tabs separately.
     int saved_index[MAX_TABS];
-    int saved = 0;
-    for (int i = 0; i < tab_count; i++) saved_index[i] = pane_has_doc(tabs[i].root) ? saved++ : -1;
+    int count = 0;
+    for (int i = 0; i < tab_count; i++) saved_index[i] = pane_has_doc(tabs[i].root) ? count++ : -1;
 
     fprintf(f, "# kakapo-reader session\n");
     fprintf(f, "window %d %d %d\n", win.normal_w, win.normal_h, win.maximized ? 1 : 0);
     fprintf(f, "sidebar_width %d\n", (int)SDL_roundf(win.sidebar_w));
-    if (saved > 0 && saved_index[active_tab] >= 0) fprintf(f, "active %d\n", saved_index[active_tab]);
+    if (count > 0 && saved_index[active_tab] >= 0) fprintf(f, "active %d\n", saved_index[active_tab]);
     fprintf(f, "mru");
     for (int k = 0; k < tab_count; k++) {
         if (saved_index[mru[k]] >= 0) fprintf(f, " %d", saved_index[mru[k]]);
@@ -165,13 +220,11 @@ static void session_save(SessionWindow win) {
         }
         session_write_pane(f, tabs[i].root, true, focus);
     }
-
-    bool ok = fflush(f) == 0;
-    ok = fclose(f) == 0 && ok;
-    if (!ok || rename(tmp, path) != 0) {
-        fprintf(stderr, "warning: could not save session to '%s': %s\n", path, strerror(errno));
-        remove(tmp);
+    if (fclose(f) != 0) {
+        free(text);
+        return;
     }
+    save_text_file(path, text, len, &saved, "session");
 }
 
 // Read just the window and sidebar lines (needed before the window is
