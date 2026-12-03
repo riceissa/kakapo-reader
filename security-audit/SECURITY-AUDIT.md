@@ -26,7 +26,7 @@ Not done:
 
 | # | Severity | Finding | Status | Fixed? |
 |---|----------|---------|--------|--------|
-| F1 | High (exposure) | Any file, whatever its extension, reaches every MuPDF parser | Confirmed | No |
+| F1 | High (exposure) | Any file, whatever its extension, reaches every MuPDF parser | Confirmed | Yes (`b264b5b`): only PDF, XPS, CBZ, FB2, MOBI, EPUB and Markdown are registered; the extension check is not done (an attacker names the file too) |
 | F2 | Medium | Use-after-free when a document is closed after its links were loaded | Confirmed | Yes (`0c398ee`) |
 | F3 | Medium (containment) | The Flatpak keeps read-write access to every document ever opened | Confirmed | Won't fix: the portal doesn't allow it (see F3) |
 | F4 | Medium (hardening) | The Flatpak's MuPDF is built with everything on, including MuJS | Confirmed | Yes (`f785117`): MuJS, extract, Office, text and OCR/ODT output left out; the optional runtime items are not done |
