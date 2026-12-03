@@ -1,0 +1,122 @@
+# Build the Flatpak bundles and make a release.
+#
+# Push a tag "v<APP_VERSION>" (APP_VERSION in src/main.c, which a test
+# checks against the metainfo file's newest <release>):
+#     git tag v0.2.0 && git push origin v0.2.0
+# Each architecture is built and tested on a runner of its own, with the
+# same scripts as by hand (./test.sh --flatpak, ./flatpak/bundle.sh). Then
+# a *draft* release gets both bundles and the MuPDF source they were built
+# from (the bundles are AGPL because of it). Read it over and publish it
+# on the repository's Releases page.
+#
+# "Run workflow" on the Actions tab (workflow_dispatch) does the same
+# without a tag or a release: the bundles are kept as the run's artifacts.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bundle:
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-26.04
+          - arch: aarch64
+            runner: ubuntu-26.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check the tag against APP_VERSION
+        if: github.ref_type == 'tag'
+        run: |
+          version="$(sed -n 's/^constexpr char APP_VERSION\[\] = "\(.*\)";$/\1/p' src/main.c)"
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+              echo "::error::tag $GITHUB_REF_NAME doesn't match APP_VERSION $version in src/main.c"
+              exit 1
+          fi
+
+      - name: Install flatpak and flatpak-builder
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak flatpak-builder
+          # flatpak-builder sandboxes each build with bwrap, which needs user
+          # namespaces; Ubuntu's AppArmor only allows them to listed programs.
+          # This runner is thrown away afterwards.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Test against what the Flatpak ships
+        run: ./test.sh --flatpak
+
+      - name: Keep the test folders if a test failed
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-output-${{ matrix.arch }}
+          path: |
+            build/flatpak-test/build.log
+            build/flatpak-test/test/out
+          if-no-files-found: ignore
+
+      - name: Build the bundle
+        run: |
+          ./flatpak/bundle.sh
+          version="$(sed -n 's/^constexpr char APP_VERSION\[\] = "\(.*\)";$/\1/p' src/main.c)"
+          mkdir -p dist
+          mv build/kakapo-reader.flatpak "dist/kakapo-reader-$version-${{ matrix.arch }}.flatpak"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bundle-${{ matrix.arch }}
+          path: dist/*.flatpak
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: bundle
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write   # to make the release
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: bundle-*
+          path: dist
+          merge-multiple: true
+
+      # The bundles link MuPDF statically, so it's AGPL: ship the exact
+      # source the manifest built them from next to them.
+      - name: Fetch the MuPDF source
+        run: |
+          manifest=flatpak/io.github.riceissa.kakapo-reader.yml
+          url="$(grep -m1 -o 'https://mupdf.com/[^ ]*-source.tar.gz' "$manifest")"
+          sha="$(grep -A1 -F "$url" "$manifest" | sed -n 's/.*sha256: *//p')"
+          curl -fsSL -o "dist/$(basename "$url")" "$url"
+          echo "$sha  dist/$(basename "$url")" | sha256sum -c
+
+      - name: Make the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > notes.md <<EOF
+          Download the bundle for your computer's architecture (\`x86_64\` for most PCs, \`aarch64\` for ARM), then double-click it or run
+
+              flatpak install --user kakapo-reader-${GITHUB_REF_NAME#v}-x86_64.flatpak
+
+          Installing it fetches its runtime from Flathub if needed. The bundle doesn't update itself: install the next release's over it.
+
+          Kakapo Reader's own code is under the MIT license; the bundles include MuPDF, so they are under the AGPL-3.0-or-later (see NOTICE). The MuPDF source they were built from is attached, and the reader's source is this release's tag.
+          EOF
+          gh release create "$GITHUB_REF_NAME" dist/* \
+              --draft --verify-tag \
+              --title "Kakapo Reader ${GITHUB_REF_NAME#v}" \
+              --notes-file notes.md
