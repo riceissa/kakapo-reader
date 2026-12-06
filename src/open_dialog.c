@@ -412,6 +412,14 @@ static void open_dialog_move_selection(OpenDialog *d, int delta) {
 // The whole panel is drawn into one pixmap (see ui.c) and uploaded as a
 // texture, only when something changed.
 
+// Draw the input's bytes from..to at x (baseline y): the part that names
+// files that exist normal, the rest red. Returns the x after it.
+static float open_dialog_draw_input(fz_device *dev, const OpenDialog *d, int from, int to, float x, float y, float size) {
+    int valid = SDL_clamp(d->valid_len, from, to);
+    x = ui_draw_text(dev, d->input + from, valid - from, x, y, size, theme.text);
+    return ui_draw_text(dev, d->input + valid, to - valid, x, y, size, theme.invalid);
+}
+
 static void open_dialog_render(OpenDialog *d, SDL_Renderer *renderer, int w, int h, float pr) {
     fz_context *ctx = ui.ctx;
     float size  = OPEN_FONT_PX * pr;
@@ -436,7 +444,9 @@ static void open_dialog_render(OpenDialog *d, SDL_Renderer *renderer, int w, int
         // Scroll the input sideways if the caret would be past the right edge.
         float text_x0 = input_x + pad * 0.6f;
         float avail   = input_w - pad * 1.2f;
-        float caret_w = ui_text_width(d->input, d->caret, size);
+        // (What an input method is composing goes in at the caret, and
+        // the caret is at the IME's cursor in it.)
+        float caret_w = ui_text_width(d->input, d->caret, size) + ui_text_width(ime_edit.text, ime_edit.cursor, size);
         float shift   = caret_w > avail ? caret_w - avail : 0.0f;
         float caret_x = text_x0 + caret_w - shift;
         pixmap_fill_rect(pix, (int)caret_x, (int)(input_y + row_h * 0.2f), SDL_max(1, (int)pr), (int)(row_h * 0.6f), theme.text);
@@ -453,9 +463,12 @@ static void open_dialog_render(OpenDialog *d, SDL_Renderer *renderer, int w, int
         dev = fz_new_draw_device(ctx, fz_identity, pix);
 
         // Input: valid part normal, the rest red.
-        float x = ui_draw_text(dev, d->input, d->valid_len, text_x0 - shift, input_y + text_dy, size, theme.text);
-        ui_draw_text(dev, d->input + d->valid_len, d->input_len - d->valid_len, x, input_y + text_dy, size, theme.invalid);
-        if (d->recent_mode && d->input_len == 0) {
+        float x = open_dialog_draw_input(dev, d, 0, d->caret, text_x0 - shift, input_y + text_dy, size);
+        if (ui_ime_composing()) {
+            x = ui_draw_ime_edit(dev, x, input_y + text_dy, size, pr);
+        }
+        open_dialog_draw_input(dev, d, d->caret, d->input_len, x, input_y + text_dy, size);
+        if (d->recent_mode && d->input_len == 0 && !ui_ime_composing()) {
             ui_draw_text(dev, "Recent files (type to filter, Ctrl+P for folders)", -1, text_x0 + pad * 0.4f,
                          input_y + text_dy, size, theme.dim);
         }

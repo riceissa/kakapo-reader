@@ -2014,6 +2014,11 @@ int main(int argc, char **argv) {
     // variable still overrides this.
     SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "wayland,x11");
 
+    // The reader draws what an input method is composing (ui.c's
+    // ime_edit), on X11 too, as it must on Wayland; the IME still shows
+    // its own candidate list.
+    SDL_SetHint(SDL_HINT_IME_IMPLEMENTED_UI, "composition");
+
     // How the desktop recognizes our window: GNOME matches the app ID to
     // APP_ID.desktop (see install.sh, flatpak/) for the dock icon and name.
     SDL_SetAppMetadata(APP_NAME, nullptr, APP_ID);
@@ -2587,7 +2592,21 @@ int main(int argc, char **argv) {
             // everything but Ctrl shortcuts (which leave the box and then
             // work as usual). A key closes the menu (Esc does nothing else).
             bool consumed = false;
-            if (menu.open && e.type == SDL_EVENT_KEY_DOWN) {
+            bool box_focused = palette.open || open_dialog.active || toolbar.focus != TOOLBAR_FIELD_NONE;
+            if (e.type == SDL_EVENT_TEXT_EDITING) {
+                // An input method composing text: shown in the focused box
+                // (if any) until it's committed as a TEXT_INPUT.
+                ui_ime_edit(e.edit.text, e.edit.start);
+                palette.dirty = open_dialog.dirty = true; // the toolbar sees it changed itself
+                consumed = true;
+            } else if (e.type == SDL_EVENT_TEXT_INPUT || e.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
+                ime_edit = (typeof(ime_edit)){}; // committed (or gone): no longer composing
+            } else if (e.type == SDL_EVENT_KEY_DOWN && ui_ime_composing() && box_focused) {
+                // While composing, keys are the IME's (Enter converts, Esc
+                // cancels), even if they come through: not the box's.
+                consumed = true;
+            }
+            if (!consumed && menu.open && e.type == SDL_EVENT_KEY_DOWN) {
                 menu.open = false;
                 consumed = event_key(&e) == SDLK_ESCAPE;
             }

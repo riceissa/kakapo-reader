@@ -25,41 +25,6 @@ static void ui_init(void) {
     ui.font = fz_new_base14_font(ui.ctx, "Helvetica");
 }
 
-// Where the focused text box is, so the input method (a Japanese IME, say)
-// puts its candidate window by it instead of at the window's corner. Each
-// frame starts with no box; the box with keyboard focus says where it is
-// as it's drawn (in output pixels), and ui_ime_sync tells SDL if that
-// changed. Boxes are drawn in the order their keyboard focus goes
-// (toolbar, then the panels over it), so the last one drawn wins.
-typedef struct {
-    bool     set;
-    SDL_Rect box;   // the text box, output pixels
-    int      caret; // the caret's x from box.x, output pixels
-} ImeArea;
-
-static ImeArea ime_area, ime_area_told;
-
-static void ui_ime_area(SDL_Rect box, int caret) {
-    ime_area = (ImeArea){ .set = true, .box = box, .caret = caret };
-}
-
-static void ui_ime_sync(SDL_Window *window, float pr) {
-    ImeArea a = ime_area, b = ime_area_told;
-    if (a.set == b.set && a.caret == b.caret && a.box.x == b.box.x && a.box.y == b.box.y && a.box.w == b.box.w &&
-        a.box.h == b.box.h) return;
-    ime_area_told = ime_area;
-    if (!ime_area.set) {
-        SDL_SetTextInputArea(window, nullptr, 0);
-        return;
-    }
-    // SDL wants window coordinates (points), not output pixels.
-    SDL_Rect r = {
-        (int)SDL_floorf((float)ime_area.box.x / pr), (int)SDL_floorf((float)ime_area.box.y / pr),
-        (int)SDL_ceilf((float)ime_area.box.w / pr), (int)SDL_ceilf((float)ime_area.box.h / pr),
-    };
-    SDL_SetTextInputArea(window, &r, (int)SDL_roundf((float)ime_area.caret / pr));
-}
-
 static void pixmap_fill_rect(fz_pixmap *pix, int x, int y, int w, int h, uint32_t rgb) {
     int x0 = SDL_max(x, 0), y0 = SDL_max(y, 0);
     int x1 = SDL_min(x + w, pix->w), y1 = SDL_min(y + h, pix->h);
@@ -115,6 +80,94 @@ static void ui_stroke(fz_device *dev, const fz_point *pts, int n, float width, u
     stroke.linejoin = FZ_LINEJOIN_ROUND;
     fz_stroke_path(ctx, dev, path, &stroke, fz_identity, fz_device_rgb(ctx), color, 1.0f, fz_default_color_params);
     fz_drop_path(ctx, path);
+}
+
+// Where the focused text box is, so the input method (a Japanese IME, say)
+// puts its candidate window by it instead of at the window's corner. Each
+// frame starts with no box; the box with keyboard focus says where it is
+// as it's drawn (in output pixels), and ui_ime_sync tells SDL if that
+// changed. Boxes are drawn in the order their keyboard focus goes
+// (toolbar, then the panels over it), so the last one drawn wins.
+typedef struct {
+    bool     set;
+    SDL_Rect box;   // the text box, output pixels
+    int      caret; // the caret's x from box.x, output pixels
+} ImeArea;
+
+static ImeArea ime_area, ime_area_told;
+
+// The text the input method is composing (kana not yet converted, say),
+// from SDL_EVENT_TEXT_EDITING. It's in no box until the IME commits it
+// (SDL_EVENT_TEXT_INPUT, typed in as usual); until then the focused box
+// only shows it at its caret, underlined, as other programs do.
+static struct {
+    char text[512];
+    int  cursor; // the IME's cursor in text, a byte offset
+} ime_edit;
+
+static bool ui_ime_composing(void) {
+    return ime_edit.text[0] != 0;
+}
+
+// An SDL_EVENT_TEXT_EDITING: start is the IME's cursor in UTF-8
+// characters, or -1 for none (then it's at the end).
+static void ui_ime_edit(const char *text, int start) {
+    int len = (int)strlen(text);
+    if (len >= (int)sizeof(ime_edit.text)) {
+        len = (int)sizeof(ime_edit.text) - 1;
+        while (len > 0 && (text[len] & 0xC0) == 0x80) len--; // don't split a UTF-8 sequence
+    }
+    memcpy(ime_edit.text, text, len);
+    ime_edit.text[len] = 0;
+    int at = 0;
+    if (start < 0) at = len;
+    else for (int n = 0; at < len && n < start; n++) {
+        at++;
+        while (at < len && (ime_edit.text[at] & 0xC0) == 0x80) at++;
+    }
+    ime_edit.cursor = at;
+}
+
+// Underline composing text that's drawn from x0 to x1 (baseline y).
+static void ui_ime_underline(fz_device *dev, float x0, float x1, float y, float size, float pr) {
+    float uy = y + SDL_roundf(size * 0.18f);
+    ui_stroke(dev, (fz_point[]){ { x0, uy }, { x1, uy } }, 2, SDL_max(1.0f, SDL_roundf(pr)), theme.text);
+}
+
+// Draw the composing text with its left end at x (baseline y), underlined.
+// Returns the x after it.
+static float ui_draw_ime_edit(fz_device *dev, float x, float y, float size, float pr) {
+    float end = ui_draw_text(dev, ime_edit.text, -1, x, y, size, theme.text);
+    ui_ime_underline(dev, x, end, y, size, pr);
+    return end;
+}
+
+static void ui_ime_area(SDL_Rect box, int caret) {
+    ime_area = (ImeArea){ .set = true, .box = box, .caret = caret };
+}
+
+static void ui_ime_sync(SDL_Window *window, float pr) {
+    ImeArea a = ime_area, b = ime_area_told;
+    if (a.set == b.set && a.caret == b.caret && a.box.x == b.box.x && a.box.y == b.box.y && a.box.w == b.box.w &&
+        a.box.h == b.box.h) return;
+    ime_area_told = ime_area;
+    // The focus went from the box being typed in (to another box, or to
+    // none): what was being composed there is dropped, not carried along.
+    // The empty edit event clears it here and gets a frame without it.
+    if (b.set && (!a.set || a.box.x != b.box.x || a.box.y != b.box.y) && ui_ime_composing()) {
+        SDL_ClearComposition(window);
+        SDL_PushEvent(&(SDL_Event){ .edit = { .type = SDL_EVENT_TEXT_EDITING, .text = "", .start = -1, .length = -1 } });
+    }
+    if (!ime_area.set) {
+        SDL_SetTextInputArea(window, nullptr, 0);
+        return;
+    }
+    // SDL wants window coordinates (points), not output pixels.
+    SDL_Rect r = {
+        (int)SDL_floorf((float)ime_area.box.x / pr), (int)SDL_floorf((float)ime_area.box.y / pr),
+        (int)SDL_ceilf((float)ime_area.box.w / pr), (int)SDL_ceilf((float)ime_area.box.h / pr),
+    };
+    SDL_SetTextInputArea(window, &r, (int)SDL_roundf((float)ime_area.caret / pr));
 }
 
 // Write `s` into `out`, cut short with "…" if it's wider than max_w.

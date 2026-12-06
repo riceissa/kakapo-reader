@@ -1723,6 +1723,115 @@ TEST(the_input_method_is_told_where_the_text_box_is) {
     CHECK_INT(ime_area_now(nullptr).w, 0);
 }
 
+// An input method composing `text` (not typed yet), its cursor `cursor`
+// characters in, as SDL_EVENT_TEXT_EDITING says.
+static void compose(const char *text, int cursor) {
+    SDL_Event e = { .type = SDL_EVENT_TEXT_EDITING };
+    e.edit.text = SDL_strdup(text); // leaked, like type()'s
+    e.edit.start = cursor;
+    e.edit.length = 0;
+    push(e);
+    step();
+}
+
+// The input method committing `text`: it's typed, and nothing is being
+// composed any more (in the order SDL sends them on Wayland).
+static void commit(const char *text) {
+    push((SDL_Event){ .text = { .type = SDL_EVENT_TEXT_INPUT, .text = SDL_strdup(text) } });
+    push((SDL_Event){ .edit = { .type = SDL_EVENT_TEXT_EDITING, .text = SDL_strdup(""), .start = -1, .length = -1 } });
+    step();
+}
+
+TEST(composing_text_shows_in_the_search_box_until_it_is_committed) {
+    launch(doc("sample.pdf"));
+    Reader *r = reader();
+    type("/");
+    SDL_FRect box = toolbar().search_box;
+    Patch empty = patch_take(box);
+    // Kana being composed: drawn in the box, but not searched for yet.
+    compose("\u306B\u307B\u3093", 3); // にほん
+    CHECK_STR(r->search.query, "");
+    CHECK(patch_changed(empty) > 50);
+    int caret_end, caret_mid;
+    ime_area_now(&caret_end);
+    compose("\u306B\u307B\u3093", 1); // the IME's cursor after に
+    ime_area_now(&caret_mid);
+    CHECK(caret_mid < caret_end - 10);
+    // Keys while composing are the IME's: not Backspace or Esc for the box.
+    compose("\u65E5\u672C", 2); // 日本
+    Patch composing = patch_take(box);
+    key(SDL_SCANCODE_BACKSPACE, 0);
+    key(SDL_SCANCODE_ESCAPE, 0);
+    CHECK(ime_area_now(nullptr).w > 0); // the box still has focus
+    CHECK_STR(r->search.query, "");
+    CHECK_INT(patch_changed(composing), 0);
+    // Committed: typed into the box and searched for; the same text, but
+    // no longer underlined.
+    commit("\u65E5\u672C");
+    CHECK_STR(r->search.query, "\u65E5\u672C");
+    int changed = patch_changed(composing);
+    CHECK(changed > 0 && changed < 60);
+    // Keys work again.
+    key(SDL_SCANCODE_BACKSPACE, 0);
+    CHECK_STR(r->search.query, "\u65E5");
+    // When typing would replace the box's text, composing shows only
+    // the new text, and cancelling brings the old back (still selected).
+    key(SDL_SCANCODE_ESCAPE, 0);
+    type("/"); // selects what's there
+    Patch selected = patch_take(box);
+    compose("\u3042", 1); // あ
+    CHECK(patch_changed(selected) > 50);
+    compose("", -1);
+    CHECK_INT(patch_changed(selected), 0);
+    CHECK_STR(r->search.query, "\u65E5");
+    compose("\u3042", 1);
+    commit("\u3042");
+    CHECK_STR(r->search.query, "\u3042");
+}
+
+TEST(composing_text_goes_in_at_the_caret_of_the_palette_and_open_dialog) {
+    launch(doc("sample.pdf"));
+    ctrl(SDL_SCANCODE_K);
+    type("zm");
+    key(SDL_SCANCODE_LEFT, 0);
+    int caret0, caret1;
+    ime_area_now(&caret0);
+    compose("oo", 2);
+    ime_area_now(&caret1);
+    CHECK(caret1 > caret0 + 8); // after the composed text, before the m
+    CHECK_STR(palette.query, "zm");
+    commit("oo");
+    CHECK_STR(palette.query, "zoom");
+    key(SDL_SCANCODE_ESCAPE, 0);
+    // The open dialog: Enter while composing is the IME's; once the
+    // text is committed, it filters as if typed.
+    ctrl(SDL_SCANCODE_O);
+    ime_area_now(&caret0);
+    compose("SUB", 3);
+    ime_area_now(&caret1);
+    CHECK(caret1 > caret0 + 10);
+    shift(SDL_SCANCODE_RETURN);
+    CHECK(ime_area_now(nullptr).w > 0); // still open
+    commit("SUB");
+    shift(SDL_SCANCODE_RETURN); // into sub/
+    shift(SDL_SCANCODE_RETURN); // its only document
+    CHECK_STR(tab_name(0), "nested.pdf");
+}
+
+TEST(moving_the_focus_drops_the_composing_text) {
+    launch(doc("sample.pdf"));
+    type("/");
+    compose("\u306B", 1); // に
+    click_rect(toolbar().page_box);
+    step(); // the reader clears it with an event of its own
+    CHECK(!ui_ime_composing());
+    // The page box shows nothing of it, and keys reach it.
+    type("3");
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_INT(current_page(), 2);
+    CHECK_STR(reader()->search.query, "");
+}
+
 TEST(search_without_matches_stays_put) {
     launch(doc("sample.pdf"));
     Reader *r = reader();
@@ -4407,6 +4516,9 @@ static const Test TESTS[] = {
     T_(escape_hides_the_search_highlights),
     T_(slash_starts_a_search_and_keys_type_into_the_box),
     T_(the_input_method_is_told_where_the_text_box_is),
+    T_(composing_text_shows_in_the_search_box_until_it_is_committed),
+    T_(composing_text_goes_in_at_the_caret_of_the_palette_and_open_dialog),
+    T_(moving_the_focus_drops_the_composing_text),
     T_(search_without_matches_stays_put),
     T_(search_scrolls_sideways_to_a_match),
     T_(search_starts_from_where_you_are),

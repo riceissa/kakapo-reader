@@ -69,7 +69,7 @@ typedef struct {
 
     SDL_Texture *texture;
     int tex_w, tex_h;
-    char drawn[1024]; // summary of what the texture shows; redraw when it changes
+    char drawn[2048]; // summary of what the texture shows; redraw when it changes
     SDL_Rect ime_box; // the focused box and the caret's x in it, in the
     int  ime_caret;   // texture, as last drawn (for the IME: ui_ime_area)
 } Toolbar;
@@ -324,6 +324,13 @@ static void draw_sidebar_icon(fz_pixmap *pix, SDL_FRect b, bool open, float pr, 
     else      pixmap_fill_rect(pix, x + pane, y, line, h, c);
 }
 
+// The focused box's text as shown: what's typed, then what an input
+// method is composing (the caret is always at the end); only the latter
+// if typing would replace what's there.
+static void toolbar_shown_text(const Toolbar *t, char *out, size_t size, const char *typed) {
+    snprintf(out, size, "%s%s", ui_ime_composing() && t->replace_on_type ? "" : typed, ime_edit.text);
+}
+
 static void toolbar_render(Toolbar *t, SDL_Renderer *renderer, int w, int h, float pr, const Reader *r, bool sidebar_open,
                            bool can_back, bool can_forward) {
     fz_context *ctx = ui.ctx;
@@ -339,14 +346,14 @@ static void toolbar_render(Toolbar *t, SDL_Renderer *renderer, int w, int h, flo
 
     // Page and zoom box text, right-aligned like number fields; the zoom
     // box's number is followed by a "%" that isn't part of what's typed.
-    char number[40] = "";
-    if (t->focus == TOOLBAR_FIELD_PAGE) snprintf(number, sizeof(number), "%s", t->number_text);
+    char number[600] = "";
+    if (t->focus == TOOLBAR_FIELD_PAGE) toolbar_shown_text(t, number, sizeof(number), t->number_text);
     else if (has_doc)                   snprintf(number, sizeof(number), "%d", reader_current_page(r) + 1);
     float number_w = ui_text_width(number, -1, size);
     float number_x = l.page_box.x + l.page_box.w - tpad - number_w;
 
-    char book[64] = "";
-    if (t->focus == TOOLBAR_FIELD_BOOK) snprintf(book, sizeof(book), "%s", t->number_text);
+    char book[600] = "";
+    if (t->focus == TOOLBAR_FIELD_BOOK) toolbar_shown_text(t, book, sizeof(book), t->number_text);
     else if (has_doc)                   reader_book_page(r, reader_current_page(r), book, sizeof(book));
     // Unknown book page: a hint instead, unless it's that the current
     // page comes before book page 1.
@@ -356,15 +363,18 @@ static void toolbar_render(Toolbar *t, SDL_Renderer *renderer, int w, int h, flo
     float book_w = ui_text_width(book, -1, size);
     float book_x = l.book_box.x + l.book_box.w - tpad - book_w;
 
-    char zoom[40] = "";
-    if (t->focus == TOOLBAR_FIELD_ZOOM) snprintf(zoom, sizeof(zoom), "%s", t->number_text);
+    char zoom[600] = "";
+    if (t->focus == TOOLBAR_FIELD_ZOOM) toolbar_shown_text(t, zoom, sizeof(zoom), t->number_text);
     else if (has_doc)                   snprintf(zoom, sizeof(zoom), "%d", zoom_percent(r->zoom));
     float percent_w = ui_text_width("%", -1, size);
     float zoom_w = ui_text_width(zoom, -1, size);
     float zoom_x = l.zoom_box.x + l.zoom_box.w - tpad - percent_w - zoom_w;
 
     // Search box text: if it doesn't fit, show the end of it.
-    const char *query = s->query;
+    char shown_query[sizeof(s->query) + sizeof(ime_edit.text)];
+    if (t->focus == TOOLBAR_FIELD_SEARCH) toolbar_shown_text(t, shown_query, sizeof(shown_query), s->query);
+    else                                  snprintf(shown_query, sizeof(shown_query), "%s", s->query);
+    const char *query = shown_query;
     float avail = l.search_box.w - 2.0f * tpad - line;
     while (*query && ui_text_width(query, -1, size) > avail) {
         query++;
@@ -372,6 +382,14 @@ static void toolbar_render(Toolbar *t, SDL_Renderer *renderer, int w, int h, flo
     }
     float query_w = ui_text_width(query, -1, size);
     float query_x = l.search_box.x + tpad;
+
+    // While an input method composes text, it's at the end of the focused
+    // box's text (see toolbar_shown_text), and the caret is at its cursor.
+    bool  composing   = ui_ime_composing() && t->focus != TOOLBAR_FIELD_NONE;
+    float ime_w       = composing ? ui_text_width(ime_edit.text, -1, size) : 0.0f;
+    float ime_after_w = composing ? ui_text_width(ime_edit.text + ime_edit.cursor, -1, size) : 0.0f;
+    bool  selected    = t->replace_on_type && !composing; // the text shows selected
+    bool  show_caret  = !selected;
 
     // Match count, right-aligned against the left of the search box.
     char status[64] = "";
@@ -424,53 +442,53 @@ static void toolbar_render(Toolbar *t, SDL_Renderer *renderer, int w, int h, flo
             if (r->is_pdf) {
                 bool book_focus = t->focus == TOOLBAR_FIELD_BOOK;
                 draw_field_frame(pix, l.book_box, book_focus, line);
-                if (book_focus && t->replace_on_type && book[0]) {
+                if (book_focus && selected && book[0]) {
                     pixmap_fill_rect(pix, (int)book_x - line, (int)sel_y, (int)book_w + 2 * line, (int)sel_h, theme.selected);
                 }
-                if (book_focus && !t->replace_on_type) {
-                    pixmap_fill_rect(pix, (int)(book_x + book_w) + line, (int)sel_y, line, (int)sel_h, theme.text);
+                if (book_focus && show_caret) {
+                    pixmap_fill_rect(pix, (int)(book_x + book_w - ime_after_w) + line, (int)sel_y, line, (int)sel_h, theme.text);
                 }
             }
 
             bool page_focus = t->focus == TOOLBAR_FIELD_PAGE;
             draw_field_frame(pix, l.page_box, page_focus, line);
-            if (page_focus && t->replace_on_type && number[0]) {
+            if (page_focus && selected && number[0]) {
                 pixmap_fill_rect(pix, (int)number_x - line, (int)sel_y, (int)number_w + 2 * line, (int)sel_h, theme.selected);
             }
-            if (page_focus && !t->replace_on_type) {
-                pixmap_fill_rect(pix, (int)(number_x + number_w) + line, (int)sel_y, line, (int)sel_h, theme.text);
+            if (page_focus && show_caret) {
+                pixmap_fill_rect(pix, (int)(number_x + number_w - ime_after_w) + line, (int)sel_y, line, (int)sel_h, theme.text);
             }
 
             bool zoom_focus = t->focus == TOOLBAR_FIELD_ZOOM;
             draw_field_frame(pix, l.zoom_box, zoom_focus, line);
-            if (zoom_focus && t->replace_on_type && zoom[0]) {
+            if (zoom_focus && selected && zoom[0]) {
                 pixmap_fill_rect(pix, (int)zoom_x - line, (int)sel_y, (int)zoom_w + 2 * line, (int)sel_h, theme.selected);
             }
-            if (zoom_focus && !t->replace_on_type) {
-                pixmap_fill_rect(pix, (int)(zoom_x + zoom_w), (int)sel_y, line, (int)sel_h, theme.text);
+            if (zoom_focus && show_caret) {
+                pixmap_fill_rect(pix, (int)(zoom_x + zoom_w - ime_after_w), (int)sel_y, line, (int)sel_h, theme.text);
             }
 
             bool search_focus = t->focus == TOOLBAR_FIELD_SEARCH;
             draw_field_frame(pix, l.search_box, search_focus, line);
-            if (search_focus && t->replace_on_type && query[0]) {
+            if (search_focus && selected && query[0]) {
                 pixmap_fill_rect(pix, (int)query_x - line, (int)sel_y, (int)query_w + 2 * line, (int)sel_h, theme.selected);
             }
-            if (search_focus && !t->replace_on_type) {
-                pixmap_fill_rect(pix, (int)(query_x + query_w) + line, (int)sel_y, line, (int)sel_h, theme.text);
+            if (search_focus && show_caret) {
+                pixmap_fill_rect(pix, (int)(query_x + query_w - ime_after_w) + line, (int)sel_y, line, (int)sel_h, theme.text);
             }
         }
         // The focused box, for the IME (the caret is always at the end).
         SDL_FRect ime_box = {};
-        float ime_caret_x = 0.0f;
+        float text_x0 = 0.0f, text_x1 = 0.0f; // where the box's text is
         if (has_doc) switch (t->focus) {
         case TOOLBAR_FIELD_NONE: break;
-        case TOOLBAR_FIELD_BOOK:   ime_box = l.book_box;   ime_caret_x = book_x + book_w;     break;
-        case TOOLBAR_FIELD_PAGE:   ime_box = l.page_box;   ime_caret_x = number_x + number_w; break;
-        case TOOLBAR_FIELD_ZOOM:   ime_box = l.zoom_box;   ime_caret_x = zoom_x + zoom_w;     break;
-        case TOOLBAR_FIELD_SEARCH: ime_box = l.search_box; ime_caret_x = query_x + query_w;   break;
+        case TOOLBAR_FIELD_BOOK:   ime_box = l.book_box;   text_x0 = book_x;   text_x1 = book_x + book_w;     break;
+        case TOOLBAR_FIELD_PAGE:   ime_box = l.page_box;   text_x0 = number_x; text_x1 = number_x + number_w; break;
+        case TOOLBAR_FIELD_ZOOM:   ime_box = l.zoom_box;   text_x0 = zoom_x;   text_x1 = zoom_x + zoom_w;     break;
+        case TOOLBAR_FIELD_SEARCH: ime_box = l.search_box; text_x0 = query_x;  text_x1 = query_x + query_w;   break;
         }
         t->ime_box = (SDL_Rect){ (int)ime_box.x, (int)ime_box.y, (int)ime_box.w, (int)ime_box.h };
-        t->ime_caret = (int)(ime_caret_x - ime_box.x);
+        t->ime_caret = (int)(text_x1 - ime_after_w - ime_box.x);
         {
             // The button under the mouse (main only sets hover for live ones).
             SDL_FRect b = {};
@@ -565,6 +583,11 @@ static void toolbar_render(Toolbar *t, SDL_Renderer *renderer, int w, int h, flo
             } else if (t->focus != TOOLBAR_FIELD_SEARCH) {
                 ui_draw_text(dev, "Search", -1, query_x, baseline, size, theme.dim);
             }
+            if (composing && ime_box.w > 0.0f) {
+                // Underline the composing text (only its end, if the
+                // box's text is cut short at the front).
+                ui_ime_underline(dev, SDL_max(text_x0, text_x1 - ime_w), text_x1, baseline, size, pr);
+            }
             if (status[0]) {
                 float status_w = ui_text_width(status, -1, size);
                 ui_draw_text(dev, status, -1, l.search_box.x - SDL_roundf(10.0f * pr) - status_w, baseline, size, status_color);
@@ -604,11 +627,11 @@ static void toolbar_draw(Toolbar *t, SDL_Renderer *renderer, int out_w, int y, f
     const Search *s = &r->search;
     bool can_back = reader_history_peek(r, -1), can_forward = reader_history_peek(r, +1);
     char key[sizeof(t->drawn)];
-    snprintf(key, sizeof(key), "%d %d %p %d %d %d %d %.3f %d %d %d %d %d %s %d %d|%d %d %d %d %d %d %s", can_back, can_forward, (void *)r->doc, (int)t->hover + 100 * t->menu_open, sidebar_open, out_w, h, pr,
+    snprintf(key, sizeof(key), "%d %d %p %d %d %d %d %.3f %d %d %d %d %d %s %d %d|%d %d %d %d %d %d %s|%d %s", can_back, can_forward, (void *)r->doc, (int)t->hover + 100 * t->menu_open, sidebar_open, out_w, h, pr,
              r->doc ? reader_current_page(r) : -1, r->page_count, zoom_percent(r->zoom), (int)t->focus,
              t->replace_on_type, t->number_text, r->has_book_offset, r->book_offset,
              s->visible, s->scanned, s->hit_count, s->current, r->page_count ? s->scanned * 100 / r->page_count : 0,
-             (int)strlen(s->query), s->query);
+             (int)strlen(s->query), s->query, ime_edit.cursor, ime_edit.text);
     if (strcmp(key, t->drawn) != 0 || !t->texture) {
         toolbar_render(t, renderer, out_w, h, pr, r, sidebar_open, can_back, can_forward);
         memcpy(t->drawn, key, sizeof(key));

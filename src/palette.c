@@ -717,7 +717,9 @@ static void palette_render(Palette *p, SDL_Renderer *renderer, PaletteLayout l, 
         pixmap_fill_rect(pix, (int)pad, (int)pad, (int)input_w, (int)row_h, theme.field);
         float text_x0 = pad * 2.0f;
         float avail   = input_w - pad * 2.0f;
-        float caret_w = ui_text_width(p->query, p->caret, size);
+        // (What an input method is composing goes in at the caret, and
+        // the caret is at the IME's cursor in it.)
+        float caret_w = ui_text_width(p->query, p->caret, size) + ui_text_width(ime_edit.text, ime_edit.cursor, size);
         float shift   = caret_w > avail ? caret_w - avail : 0.0f;
         pixmap_fill_rect(pix, (int)(text_x0 + caret_w - shift), (int)(pad + row_h * 0.2f), SDL_max(1, (int)pr),
                          (int)(row_h * 0.6f), theme.text);
@@ -732,8 +734,12 @@ static void palette_render(Palette *p, SDL_Renderer *renderer, PaletteLayout l, 
 
         dev = fz_new_draw_device(ctx, fz_identity, pix);
         if (theme.skin == SKIN_FAIRYTALE) fairytale_palette_goose(dev, fz_make_rect(0, l.list_y, (float)w, (float)h), pr);
-        ui_draw_text(dev, p->query, p->query_len, text_x0 - shift, pad + text_dy, size, theme.text);
-        if (p->query_len == 0) {
+        float x = ui_draw_text(dev, p->query, p->caret, text_x0 - shift, pad + text_dy, size, theme.text);
+        if (ui_ime_composing()) {
+            x = ui_draw_ime_edit(dev, x, pad + text_dy, size, pr);
+        }
+        ui_draw_text(dev, p->query + p->caret, p->query_len - p->caret, x, pad + text_dy, size, theme.text);
+        if (p->query_len == 0 && !ui_ime_composing()) {
             ui_draw_text(dev, "Type a command, a page number or a file name", -1, text_x0 + pad * 0.3f,
                          pad + text_dy, size, theme.dim);
         }
