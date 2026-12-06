@@ -207,6 +207,8 @@ typedef struct {
     SDL_Texture *texture;
     int  tex_w, tex_h;
     bool dirty;
+    SDL_Rect ime_box; // the query box and the caret's x in it, in the
+    int  ime_caret;   // texture, as last drawn (for the IME: ui_ime_area)
 } Palette;
 
 static Palette palette;
@@ -719,6 +721,8 @@ static void palette_render(Palette *p, SDL_Renderer *renderer, PaletteLayout l, 
         float shift   = caret_w > avail ? caret_w - avail : 0.0f;
         pixmap_fill_rect(pix, (int)(text_x0 + caret_w - shift), (int)(pad + row_h * 0.2f), SDL_max(1, (int)pr),
                          (int)(row_h * 0.6f), theme.text);
+        p->ime_box = (SDL_Rect){ (int)pad, (int)pad, (int)input_w, (int)row_h };
+        p->ime_caret = (int)(text_x0 + caret_w - shift - pad);
 
         int sel_row = p->selected - p->list_scroll;
         if (p->match_count > 0 && sel_row >= 0 && sel_row < l.rows) {
@@ -790,4 +794,6 @@ static void palette_draw(Palette *p, SDL_Renderer *renderer, PaletteLayout l, fl
     }
     if (!p->texture) return;
     draw_texture(renderer, p->texture, (SDL_Rect){ (int)l.panel.x, (int)l.panel.y, w, h });
+    ui_ime_area((SDL_Rect){ (int)l.panel.x + p->ime_box.x, (int)l.panel.y + p->ime_box.y, p->ime_box.w, p->ime_box.h },
+                p->ime_caret);
 }

@@ -25,6 +25,41 @@ static void ui_init(void) {
     ui.font = fz_new_base14_font(ui.ctx, "Helvetica");
 }
 
+// Where the focused text box is, so the input method (a Japanese IME, say)
+// puts its candidate window by it instead of at the window's corner. Each
+// frame starts with no box; the box with keyboard focus says where it is
+// as it's drawn (in output pixels), and ui_ime_sync tells SDL if that
+// changed. Boxes are drawn in the order their keyboard focus goes
+// (toolbar, then the panels over it), so the last one drawn wins.
+typedef struct {
+    bool     set;
+    SDL_Rect box;   // the text box, output pixels
+    int      caret; // the caret's x from box.x, output pixels
+} ImeArea;
+
+static ImeArea ime_area, ime_area_told;
+
+static void ui_ime_area(SDL_Rect box, int caret) {
+    ime_area = (ImeArea){ .set = true, .box = box, .caret = caret };
+}
+
+static void ui_ime_sync(SDL_Window *window, float pr) {
+    ImeArea a = ime_area, b = ime_area_told;
+    if (a.set == b.set && a.caret == b.caret && a.box.x == b.box.x && a.box.y == b.box.y && a.box.w == b.box.w &&
+        a.box.h == b.box.h) return;
+    ime_area_told = ime_area;
+    if (!ime_area.set) {
+        SDL_SetTextInputArea(window, nullptr, 0);
+        return;
+    }
+    // SDL wants window coordinates (points), not output pixels.
+    SDL_Rect r = {
+        (int)SDL_floorf((float)ime_area.box.x / pr), (int)SDL_floorf((float)ime_area.box.y / pr),
+        (int)SDL_ceilf((float)ime_area.box.w / pr), (int)SDL_ceilf((float)ime_area.box.h / pr),
+    };
+    SDL_SetTextInputArea(window, &r, (int)SDL_roundf((float)ime_area.caret / pr));
+}
+
 static void pixmap_fill_rect(fz_pixmap *pix, int x, int y, int w, int h, uint32_t rgb) {
     int x0 = SDL_max(x, 0), y0 = SDL_max(y, 0);
     int x1 = SDL_min(x + w, pix->w), y1 = SDL_min(y + h, pix->h);

@@ -101,6 +101,8 @@ typedef struct {
 
     SDL_Texture *texture;
     int  tex_w, tex_h;
+    SDL_Rect ime_box; // the input box and the caret's x in it, in the
+    int  ime_caret;   // texture, as last drawn (for the IME: ui_ime_area)
     bool dirty;
 } OpenDialog;
 
@@ -438,6 +440,8 @@ static void open_dialog_render(OpenDialog *d, SDL_Renderer *renderer, int w, int
         float shift   = caret_w > avail ? caret_w - avail : 0.0f;
         float caret_x = text_x0 + caret_w - shift;
         pixmap_fill_rect(pix, (int)caret_x, (int)(input_y + row_h * 0.2f), SDL_max(1, (int)pr), (int)(row_h * 0.6f), theme.text);
+        d->ime_box = (SDL_Rect){ (int)input_x, (int)input_y, (int)input_w, (int)row_h };
+        d->ime_caret = (int)(caret_x - input_x);
 
         // Selected-row highlight.
         float list_y = input_y + row_h + pad * 0.5f;
@@ -536,4 +540,5 @@ static void open_dialog_draw(OpenDialog *d, SDL_Renderer *renderer, int out_w, i
 
     SDL_Rect dst = { (out_w - w) / 2, (int)SDL_max(pad, out_h * 0.08f), w, h };
     draw_texture(renderer, d->texture, dst);
+    ui_ime_area((SDL_Rect){ dst.x + d->ime_box.x, dst.y + d->ime_box.y, d->ime_box.w, d->ime_box.h }, d->ime_caret);
 }

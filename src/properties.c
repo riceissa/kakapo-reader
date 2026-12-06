@@ -486,6 +486,7 @@ static void props_draw(Properties *p, SDL_Renderer *renderer, int out_w, int out
     SDL_RenderFillRect(renderer, nullptr);
     SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_NONE);
 
+    ime_area.set = false; // it takes the keyboard but has no text box
     PropsLayout l = props_layout(p, out_w, out_h, pr);
     if (l.w < 1 || l.h < 1) return;
     props_scroll(p, 0.0f, l.rows); // keep it in range (the window may have grown)

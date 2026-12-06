@@ -70,6 +70,8 @@ typedef struct {
     SDL_Texture *texture;
     int tex_w, tex_h;
     char drawn[1024]; // summary of what the texture shows; redraw when it changes
+    SDL_Rect ime_box; // the focused box and the caret's x in it, in the
+    int  ime_caret;   // texture, as last drawn (for the IME: ui_ime_area)
 } Toolbar;
 
 typedef struct {
@@ -457,6 +459,18 @@ static void toolbar_render(Toolbar *t, SDL_Renderer *renderer, int w, int h, flo
                 pixmap_fill_rect(pix, (int)(query_x + query_w) + line, (int)sel_y, line, (int)sel_h, theme.text);
             }
         }
+        // The focused box, for the IME (the caret is always at the end).
+        SDL_FRect ime_box = {};
+        float ime_caret_x = 0.0f;
+        if (has_doc) switch (t->focus) {
+        case TOOLBAR_FIELD_NONE: break;
+        case TOOLBAR_FIELD_BOOK:   ime_box = l.book_box;   ime_caret_x = book_x + book_w;     break;
+        case TOOLBAR_FIELD_PAGE:   ime_box = l.page_box;   ime_caret_x = number_x + number_w; break;
+        case TOOLBAR_FIELD_ZOOM:   ime_box = l.zoom_box;   ime_caret_x = zoom_x + zoom_w;     break;
+        case TOOLBAR_FIELD_SEARCH: ime_box = l.search_box; ime_caret_x = query_x + query_w;   break;
+        }
+        t->ime_box = (SDL_Rect){ (int)ime_box.x, (int)ime_box.y, (int)ime_box.w, (int)ime_box.h };
+        t->ime_caret = (int)(ime_caret_x - ime_box.x);
         {
             // The button under the mouse (main only sets hover for live ones).
             SDL_FRect b = {};
@@ -602,4 +616,7 @@ static void toolbar_draw(Toolbar *t, SDL_Renderer *renderer, int out_w, int y, f
     if (!t->texture) return;
     SDL_Rect dst = { 0, y, out_w, h };
     draw_texture(renderer, t->texture, dst);
+    if (t->focus != TOOLBAR_FIELD_NONE && t->ime_box.w > 0) {
+        ui_ime_area((SDL_Rect){ t->ime_box.x, y + t->ime_box.y, t->ime_box.w, t->ime_box.h }, t->ime_caret);
+    }
 }

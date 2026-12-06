@@ -1661,6 +1661,68 @@ TEST(slash_starts_a_search_and_keys_type_into_the_box) {
     CHECK_STR(s->query, "x");
 }
 
+// Where the reader told the input method the text box is (for its
+// candidate window), in window coordinates; w == 0 when there's none.
+static SDL_Rect ime_area_now(int *caret) {
+    SDL_Rect r = {};
+    int c = 0;
+    SDL_GetTextInputArea(window(), &r, &c);
+    if (caret) *caret = c;
+    return r;
+}
+
+static PaletteLayout palette_at(void);
+
+static bool rect_inside(SDL_Rect r, SDL_FRect outer) {
+    return r.w > 0 && r.x >= outer.x - 1 && r.y >= outer.y - 1 && r.x + r.w <= outer.x + outer.w + 1 &&
+           r.y + r.h <= outer.y + outer.h + 1;
+}
+
+TEST(the_input_method_is_told_where_the_text_box_is) {
+    launch(doc("sample.pdf"));
+    CHECK_INT(ime_area_now(nullptr).w, 0); // no box has focus
+    // The search box, with the caret moving along as text goes in.
+    type("/");
+    SDL_FRect box = toolbar().search_box;
+    int caret0, caret1;
+    SDL_Rect a = ime_area_now(&caret0);
+    CHECK_INT(a.x, (int)box.x);
+    CHECK_INT(a.y, (int)box.y);
+    CHECK_INT(a.w, (int)box.w);
+    CHECK_INT(a.h, (int)box.h);
+    CHECK(caret0 > 0 && caret0 < 20);
+    type("zebra");
+    ime_area_now(&caret1);
+    CHECK(caret1 > caret0 + 20);
+    key(SDL_SCANCODE_ESCAPE, 0);
+    CHECK_INT(ime_area_now(nullptr).w, 0);
+    // The page box.
+    click_rect(toolbar().page_box);
+    CHECK(rect_inside(ime_area_now(nullptr), toolbar().page_box));
+    key(SDL_SCANCODE_ESCAPE, 0);
+    CHECK_INT(ime_area_now(nullptr).w, 0);
+    // The palette's query box, over the toolbar.
+    ctrl(SDL_SCANCODE_K);
+    PaletteLayout pl = palette_at();
+    a = ime_area_now(&caret0);
+    CHECK(rect_inside(a, pl.panel));
+    CHECK(a.y < pl.panel.y + pl.list_y); // the query, not the list under it
+    type("zoom");
+    ime_area_now(&caret1);
+    CHECK(caret1 > caret0 + 20);
+    key(SDL_SCANCODE_ESCAPE, 0);
+    CHECK_INT(ime_area_now(nullptr).w, 0);
+    // The open dialog's input box, in the dialog's top part.
+    ctrl(SDL_SCANCODE_O);
+    a = ime_area_now(nullptr);
+    int w, h;
+    output_size(&w, &h);
+    CHECK(a.w > 100 && a.x > 0 && a.x + a.w < w);
+    CHECK(a.y > 0 && a.y < h / 3);
+    key(SDL_SCANCODE_ESCAPE, 0);
+    CHECK_INT(ime_area_now(nullptr).w, 0);
+}
+
 TEST(search_without_matches_stays_put) {
     launch(doc("sample.pdf"));
     Reader *r = reader();
@@ -4344,6 +4406,7 @@ static const Test TESTS[] = {
     T_(search_finds_matches_and_steps_through_them),
     T_(escape_hides_the_search_highlights),
     T_(slash_starts_a_search_and_keys_type_into_the_box),
+    T_(the_input_method_is_told_where_the_text_box_is),
     T_(search_without_matches_stays_put),
     T_(search_scrolls_sideways_to_a_match),
     T_(search_starts_from_where_you_are),

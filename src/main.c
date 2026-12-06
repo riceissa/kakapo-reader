@@ -2492,6 +2492,7 @@ int main(int argc, char **argv) {
             }
             tab_bar_draw(&tab_bar, renderer, out_w, pixel_ratio, titles, tab_count, active_tab);
         }
+        ime_area.set = false; // until the focused text box (if any) is drawn
         toolbar_draw(&toolbar, renderer, out_w, tab_h, pixel_ratio, reader, reader->sidebar_open);
         if (hover_link) {
             int pad = (int)SDL_roundf(6.0f * pixel_ratio);
@@ -2519,6 +2520,7 @@ int main(int argc, char **argv) {
         if (open_dialog.active) open_dialog_draw(&open_dialog, renderer, out_w, out_h, pixel_ratio);
         if (palette.open) palette_draw(&palette, renderer, palette_layout(&palette, out_w, bar_h, pixel_ratio), pixel_ratio);
         goose_flight_draw(renderer, out_w, out_h, pixel_ratio); // over everything
+        ui_ime_sync(window, pixel_ratio);
         SDL_RenderPresent(renderer);
 
         // Block until something happens; a document viewer has no reason to
