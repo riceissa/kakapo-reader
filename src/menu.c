@@ -16,7 +16,7 @@
 // text: copy it (joined into paragraphs or line for line, as Ctrl+C /
 // Ctrl+Shift+C) or search for it. On a link: open it, open it in a new
 // split (internal links, as Ctrl+click / Ctrl+Shift+click) or copy its
-// address (web links). Then always: Back, Forward and Mark. Last, in a
+// address (web links). On an image: copy it (copy_image.c). Then always: Back, Forward and Mark. Last, in a
 // tab split into panes: close this pane, or all the others. A right
 // click outside the selection clears it first, as in a browser.
 //
@@ -47,6 +47,7 @@ enum menu_item : int {
     // Right-click menu. (Entries from here on are about Menu.reader.)
     MENU_COPY_CLEAN, MENU_COPY_RAW, MENU_SEARCH_SELECTION,
     MENU_LINK_OPEN, MENU_LINK_SPLIT_V, MENU_LINK_SPLIT_H, MENU_LINK_COPY,
+    MENU_IMAGE_COPY,
     MENU_BACK, MENU_FORWARD, MENU_MARK,
     MENU_PANE_CLOSE, MENU_PANE_CLOSE_OTHERS,
 };
@@ -77,10 +78,11 @@ typedef struct {
 
     // What the right-click menu is about: the pane's reader (and its
     // document then, in case the pane got another one), and the link
-    // right-clicked, if any.
+    // right-clicked, if any; with MENU_IMAGE_COPY, where the image is.
     Reader *reader;
     const fz_document *doc;
     fz_link *link;
+    TextPos image_at;
     char search_label[128];
     char file[PATH_MAX];  // a folder tree's right-click menu: the document
 
@@ -126,10 +128,10 @@ static void menu_open_toolbar(Menu *m, bool has_doc) {
 
 // Open the right-click menu at (x, y) for reader r. `selected`: the text
 // right-clicked is selected (its clean copy, for the search entry's
-// label); link: the link right-clicked, or nullptr; split: r's tab has
-// other panes.
+// label); link: the link right-clicked, or nullptr; image_at: where an
+// image was right-clicked, or nullptr; split: r's tab has other panes.
 static void menu_open_context(Menu *m, float x, float y, Reader *r, const char *selected, fz_link *link,
-                              bool split) {
+                              const TextPos *image_at, bool split) {
     m->row_count = 0;
     if (selected) {
         // "Search for “first few words…”", on one line.
@@ -164,6 +166,11 @@ static void menu_open_context(Menu *m, float x, float y, Reader *r, const char *
             menu_add(m, MENU_ROW_ITEM, MENU_LINK_SPLIT_V, "Open in split to the right", "Ctrl+click",       !resolves);
             menu_add(m, MENU_ROW_ITEM, MENU_LINK_SPLIT_H, "Open in split below",        "Ctrl+Shift+click", !resolves);
         }
+        menu_add_separator(m);
+    }
+    if (image_at) {
+        m->image_at = *image_at;
+        menu_add(m, MENU_ROW_ITEM, MENU_IMAGE_COPY, "Copy image", "", false);
         menu_add_separator(m);
     }
     menu_add(m, MENU_ROW_ITEM, MENU_BACK,    "Back",           "Alt+Left",  !reader_history_peek(r, -1));

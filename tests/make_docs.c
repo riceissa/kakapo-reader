@@ -14,6 +14,9 @@
 //   toc.pdf      60 pages, each with an entry in a flat outline too long
 //                for the sidebar to show at once
 //   book.epub    3 chapters, nested nav, a link between chapters, Japanese text
+//   images.pdf   one page of small images: plain, flipped, turned, cropped,
+//                see-through and a stencil
+//   images.epub  a paragraph, the same small image, a paragraph
 //   broken.pdf   not a PDF at all
 //   sub/nested.pdf, notes.dat   for the open dialog (the .dat isn't listed)
 
@@ -297,6 +300,53 @@ static void make_nested_pdf(fz_context *ctx, const char *path) {
     pdf_finish(&d, path);
 }
 
+// 40x20 pixels: red, green over blue, yellow.
+static fz_image *test_image(fz_context *ctx, fz_image *mask) {
+    fz_pixmap *pix = fz_new_pixmap(ctx, fz_device_rgb(ctx), 40, 20, nullptr, 0);
+    static const uint8_t colors[4][3] = { { 255, 0, 0 }, { 0, 255, 0 }, { 0, 0, 255 }, { 255, 255, 0 } };
+    for (int y = 0; y < 20; y++) {
+        for (int x = 0; x < 40; x++) memcpy(pix->samples + y * pix->stride + x * 3, colors[y / 10 * 2 + x / 20], 3);
+    }
+    fz_image *image = fz_new_image_from_pixmap(ctx, pix, mask);
+    fz_drop_pixmap(ctx, pix);
+    return image;
+}
+
+static void make_images_pdf(fz_context *ctx, const char *path) {
+    DocWriter d = pdf_begin(ctx);
+    // A soft mask: the left half opaque, the right half see-through.
+    fz_pixmap *gray = fz_new_pixmap(ctx, fz_device_gray(ctx), 40, 20, nullptr, 0);
+    for (int y = 0; y < 20; y++) {
+        for (int x = 0; x < 40; x++) gray->samples[y * gray->stride + x] = x < 20 ? 255 : 0;
+    }
+    fz_image *mask = fz_new_image_from_pixmap(ctx, gray, nullptr);
+    fz_image *images[] = { test_image(ctx, nullptr), test_image(ctx, mask) };
+    pdf_obj *xobjects = pdf_dict_put_dict(ctx, d.resources, PDF_NAME(XObject), 2);
+    for (int i = 0; i < 2; i++) {
+        pdf_obj *ref = pdf_add_image(ctx, d.pdf, images[i]);
+        pdf_dict_puts(ctx, xobjects, i == 0 ? "Plain" : "Masked", ref);
+        pdf_drop_obj(ctx, ref);
+        fz_drop_image(ctx, images[i]);
+    }
+    fz_drop_image(ctx, mask);
+    fz_drop_pixmap(ctx, gray);
+
+    pdf_begin_page(&d, 612, 792);
+    pdf_text(&d, 72, 60, 24, "Images");
+    // Bottom-up here: y is 792 minus the bottom's distance from the top.
+    fz_append_string(ctx, d.content,
+        "q 200 0 0 100 72 592 cm /Plain Do Q\n"                    // 72..272, 100..200 from the top
+        "q 200 0 0 -100 320 692 cm /Plain Do Q\n"                  // upside down, 320..520, 100..200
+        "q 72 392 100 100 re W n 200 0 0 100 72 392 cm /Plain Do Q\n" // its left half: 72..172, 300..400
+        "q 0 200 -100 0 450 342 cm /Plain Do Q\n"                  // turned left, 350..450, 250..450
+        "q 200 0 0 100 72 192 cm /Masked Do Q\n"                   // 72..272, 500..600
+        // A stencil, 8x8, the left half painted: 350..450, 500..600.
+        "q 1 0.6 0 rg 100 0 0 100 350 192 cm\n"
+        "BI /W 8 /H 8 /IM true /BPC 1 /F /AHx ID 0F0F0F0F0F0F0F0F> EI Q\n");
+    pdf_end_page(&d);
+    pdf_finish(&d, path);
+}
+
 static void zip_add(fz_context *ctx, fz_zip_writer *zip, const char *name, const char *text, bool compress) {
     fz_buffer *b = fz_new_buffer_from_copied_data(ctx, (const unsigned char *)text, strlen(text));
     fz_write_zip_entry(ctx, zip, name, b, compress);
@@ -376,6 +426,40 @@ static void make_book_epub(fz_context *ctx, const char *path) {
     fz_drop_zip_writer(ctx, zip);
 }
 
+static void make_images_epub(fz_context *ctx, const char *path) {
+    fz_zip_writer *zip = fz_new_zip_writer(ctx, path);
+    zip_add(ctx, zip, "mimetype", "application/epub+zip", false); // first, stored
+    zip_add(ctx, zip, "META-INF/container.xml",
+        "<?xml version=\"1.0\"?>\n"
+        "<container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\">\n"
+        "<rootfiles><rootfile full-path=\"content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles>\n"
+        "</container>\n", true);
+    zip_add(ctx, zip, "content.opf",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\" unique-identifier=\"id\">\n"
+        "<metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\n"
+        "<dc:identifier id=\"id\">kakapo-test-images</dc:identifier>\n"
+        "<dc:title>Images</dc:title><dc:language>en</dc:language>\n"
+        "</metadata>\n"
+        "<manifest>\n"
+        "<item id=\"c1\" href=\"c1.xhtml\" media-type=\"application/xhtml+xml\"/>\n"
+        "<item id=\"i1\" href=\"i1.png\" media-type=\"image/png\"/>\n"
+        "</manifest>\n"
+        "<spine><itemref idref=\"c1\"/></spine>\n"
+        "</package>\n", true);
+    zip_add(ctx, zip, "c1.xhtml",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>c</title></head><body>\n"
+        "<p>Above</p><p><img src=\"i1.png\" alt=\"\"/></p><p>Below</p>\n</body></html>\n", true);
+    fz_image *image = test_image(ctx, nullptr);
+    fz_buffer *png = fz_new_buffer_from_image_as_png(ctx, image, fz_default_color_params);
+    fz_write_zip_entry(ctx, zip, "i1.png", png, false);
+    fz_drop_buffer(ctx, png);
+    fz_drop_image(ctx, image);
+    fz_close_zip_writer(ctx, zip);
+    fz_drop_zip_writer(ctx, zip);
+}
+
 static void write_text_file(const char *path, const char *text) {
     FILE *f = fopen(path, "w");
     if (!f) { fprintf(stderr, "error: could not write '%s'\n", path); exit(1); }
@@ -398,6 +482,8 @@ static void make_docs(const char *dir) {
         snprintf(path, sizeof(path), "%s/toc.pdf", dir);        make_toc_pdf(ctx, path);
         snprintf(path, sizeof(path), "%s/sub/nested.pdf", dir); make_nested_pdf(ctx, path);
         snprintf(path, sizeof(path), "%s/book.epub", dir);      make_book_epub(ctx, path);
+        snprintf(path, sizeof(path), "%s/images.pdf", dir);     make_images_pdf(ctx, path);
+        snprintf(path, sizeof(path), "%s/images.epub", dir);    make_images_epub(ctx, path);
     }
     fz_catch(ctx) {
         fprintf(stderr, "error: making test documents: %s\n", fz_caught_message(ctx));

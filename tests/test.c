@@ -917,7 +917,8 @@ static Menu context_menu_at(SDL_FPoint p) {
     char *selected = reader_selection_text_or_log(r, false);
     fz_link *link = on_page ? reader_link_at(r, pos) : nullptr;
     Menu m = {};
-    menu_open_context(&m, p.x, p.y, r, selected, link, tab()->root->split != SPLIT_NONE);
+    bool image = on_page && reader_has_image_at(r, pos);
+    menu_open_context(&m, p.x, p.y, r, selected, link, image ? &pos : nullptr, tab()->root->split != SPLIT_NONE);
     free(selected);
     return m;
 }
@@ -2314,6 +2315,108 @@ TEST(right_click_menu_on_links) {
     CHECK_NEAR(r->scroll_y, link_target_y(), 0.01);
 }
 
+// The image on the clipboard, as RGBA. nullptr if there's none.
+static SDL_Surface *clipboard_image(void) {
+    size_t size = 0;
+    void *png = SDL_GetClipboardData("image/png", &size);
+    if (!png || size == 0) { SDL_free(png); return nullptr; }
+    fz_context *ctx = reader()->ctx;
+    fz_image  *image = nullptr;
+    fz_pixmap *pix = nullptr;
+    SDL_Surface *s = nullptr;
+    fz_buffer *buf = fz_new_buffer_from_copied_data(ctx, png, size);
+    fz_try(ctx) {
+        image = fz_new_image_from_buffer(ctx, buf);
+        pix = fz_get_unscaled_pixmap_from_image(ctx, image);
+        s = SDL_CreateSurface(pix->w, pix->h, SDL_PIXELFORMAT_RGBA32);
+        for (int y = 0; y < pix->h; y++) {
+            for (int x = 0; x < pix->w; x++) {
+                const uint8_t *p = pix->samples + y * pix->stride + x * pix->n;
+                SDL_WriteSurfacePixel(s, x, y, p[0], p[1], p[2], pix->alpha ? p[3] : 255);
+            }
+        }
+    }
+    fz_always(ctx) {
+        fz_drop_pixmap(ctx, pix);
+        fz_drop_image(ctx, image);
+        fz_drop_buffer(ctx, buf);
+        SDL_free(png);
+    }
+    fz_catch(ctx) fz_report_error(ctx);
+    return s;
+}
+
+// Its colors at the middles of the four quarters (as 0xRRGGBBAA): top
+// left, top right, bottom left, bottom right. And its size. Each channel is
+// rounded to a doubled hex digit (00, 11, ... ff): MuPDF's painting can be
+// off by one or two.
+static const char *clipboard_quarters(void) {
+    static char text[128];
+    SDL_Surface *s = clipboard_image();
+    if (!s) return "no image";
+    uint32_t c[4];
+    for (int k = 0; k < 4; k++) {
+        Uint8 r, g, b, a;
+        SDL_ReadSurfacePixel(s, (k % 2 ? 3 : 1) * s->w / 4, (k / 2 ? 3 : 1) * s->h / 4, &r, &g, &b, &a);
+        r = (Uint8)((r + 8) / 17 * 17);
+        g = (Uint8)((g + 8) / 17 * 17);
+        b = (Uint8)((b + 8) / 17 * 17);
+        a = (Uint8)((a + 8) / 17 * 17);
+        c[k] = (uint32_t)r << 24 | (uint32_t)g << 16 | (uint32_t)b << 8 | a;
+    }
+    snprintf(text, sizeof(text), "%dx%d %08x %08x %08x %08x", s->w, s->h, c[0], c[1], c[2], c[3]);
+    SDL_DestroySurface(s);
+    return text;
+}
+
+static const char *copied_image(SDL_FPoint p) {
+    set_clipboard("");
+    context_menu(p, MENU_IMAGE_COPY);
+    return clipboard_quarters();
+}
+
+// The images are 40x20: red, green over blue, yellow (see make_docs.c).
+TEST(right_click_menu_copies_an_image_from_a_pdf) {
+    launch(doc("images.pdf"));
+    // Not beside an image, on text, or where its crop hides it.
+    CHECK(!context_menu_has(screen_point(0, (fz_point){ 30, 110 }), MENU_IMAGE_COPY));
+    CHECK(!context_menu_has(text_point(0, "Images"), MENU_IMAGE_COPY));
+    CHECK(!context_menu_has(screen_point(0, (fz_point){ 250, 350 }), MENU_IMAGE_COPY));
+    // At its own size, not the size it's shown at.
+    SDL_FPoint plain = screen_point(0, (fz_point){ 150, 150 });
+    CHECK_STR(copied_image(plain), "40x20 ff0000ff 00ff00ff 0000ffff ffff00ff");
+    CHECK_STR(clipboard(), "");
+    // As the page shows it: upside down, and on its side.
+    CHECK_STR(copied_image(screen_point(0, (fz_point){ 400, 150 })), "40x20 0000ffff ffff00ff ff0000ff 00ff00ff");
+    CHECK_STR(copied_image(screen_point(0, (fz_point){ 400, 350 })), "20x40 00ff00ff ffff00ff ff0000ff 0000ffff");
+    // Cropped to its left half.
+    CHECK_STR(copied_image(screen_point(0, (fz_point){ 120, 350 })), "20x20 ff0000ff ff0000ff 0000ffff 0000ffff");
+    show(0, 300);
+    // See-through on the right (a soft mask); a stencil painted orange.
+    CHECK_STR(copied_image(screen_point(0, (fz_point){ 120, 550 })), "40x20 ff0000ff 00000000 0000ffff 00000000");
+    CHECK_STR(copied_image(screen_point(0, (fz_point){ 400, 550 })), "8x8 ff9900ff 00000000 ff9900ff 00000000");
+    // The same in the dark theme and at another zoom.
+    toolbar_menu(MENU_DOC_DARK);
+    ctrl(SDL_SCANCODE_EQUALS);
+    show(0, 0);
+    CHECK_STR(copied_image(screen_point(0, (fz_point){ 150, 150 })), "40x20 ff0000ff 00ff00ff 0000ffff ffff00ff");
+    // Copying text replaces it.
+    double_click(text_point(0, "Images"));
+    ctrl(SDL_SCANCODE_C);
+    CHECK_STR(clipboard(), "Images");
+    CHECK_STR(clipboard_quarters(), "no image");
+}
+
+TEST(right_click_menu_copies_an_image_from_an_epub) {
+    launch(doc("images.epub"));
+    Reader *r = reader();
+    fz_quad above = find_text(0, "Above"), below = find_text(0, "Below");
+    fz_point p = { above.ll.x + 10, (above.ll.y + below.ul.y) / 2 };
+    CHECK_STR(copied_image(screen_point(0, p)), "40x20 ff0000ff 00ff00ff 0000ffff ffff00ff");
+    CHECK(!context_menu_has(text_point(0, "Below"), MENU_IMAGE_COPY));
+    CHECK(!r->has_selection);
+}
+
 TEST(right_click_menu_back_forward_mark_and_panes) {
     launch(doc("sample.pdf"));
     Reader *r = reader();
@@ -3155,15 +3258,16 @@ TEST(panes_too_small_to_share_dont_split) {
 TEST(open_dialog_lists_folders_then_documents) {
     launch(doc("sample.pdf"));
     // It starts in the document's folder, listing sub/ first, then the
-    // documents by name (not notes.dat): sub/ book broken labels sample toc wide.
+    // documents by name (not notes.dat): sub/ book broken images (epub, pdf)
+    // labels sample toc wide.
     ctrl(SDL_SCANCODE_O);
-    for (int i = 0; i < 6; i++) key(SDL_SCANCODE_DOWN, 0);
+    for (int i = 0; i < 8; i++) key(SDL_SCANCODE_DOWN, 0);
     shift(SDL_SCANCODE_RETURN); // in this pane (Enter: a new tab)
     CHECK_STR(tab_name(0), "wide.pdf");
     CHECK_INT(tab_count, 1);
     // Tab / Shift+Tab move too; Up from the top wraps to the bottom.
     ctrl(SDL_SCANCODE_O);
-    for (int i = 0; i < 4; i++) key(SDL_SCANCODE_TAB, 0);
+    for (int i = 0; i < 6; i++) key(SDL_SCANCODE_TAB, 0);
     shift(SDL_SCANCODE_TAB);
     shift(SDL_SCANCODE_RETURN);
     CHECK_STR(tab_name(0), "labels.pdf");
@@ -5716,6 +5820,8 @@ static const Test TESTS[] = {
     T_(back_goes_to_the_previous_document),
     T_(right_click_menu_copies_and_searches_the_selection),
     T_(right_click_menu_on_links),
+    T_(right_click_menu_copies_an_image_from_a_pdf),
+    T_(right_click_menu_copies_an_image_from_an_epub),
     T_(right_click_menu_back_forward_mark_and_panes),
     T_(i_switches_the_document_theme),
     T_(toolbar_menu_sets_both_themes),

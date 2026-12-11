@@ -1235,6 +1235,7 @@ static void book_offset_changed(const Reader *r); // after the tabs
 #include "scrollbar.c"
 #include "search.c"
 #include "links.c"
+#include "copy_image.c"
 #include "toolbar.c"
 #include "sidebar.c"
 #include "folder.c"
@@ -3010,6 +3011,7 @@ int main(int argc, char **argv) {
                                 fprintf(stderr, "error: could not set clipboard: %s\n", SDL_GetError());
                             }
                             break;
+                        case MENU_IMAGE_COPY:        reader_copy_image(reader, menu.image_at); break;
                         case MENU_BACK:              cmd = CMD_BACK; break;
                         case MENU_FORWARD:           cmd = CMD_FORWARD; break;
                         case MENU_MARK:              cmd = CMD_MARK; break;
@@ -3276,7 +3278,9 @@ int main(int argc, char **argv) {
                     char *selected = reader_selection_text_or_log(reader, false);
                     if (selected && !selected[0]) { free(selected); selected = nullptr; }
                     fz_link *link = on_page ? reader_link_at(reader, pos) : nullptr;
-                    menu_open_context(&menu, bx, by, reader, selected, link, tab->root->split != SPLIT_NONE);
+                    bool image = on_page && reader_has_image_at(reader, pos);
+                    menu_open_context(&menu, bx, by, reader, selected, link, image ? &pos : nullptr,
+                                      tab->root->split != SPLIT_NONE);
                     free(selected);
                     break;
                 }
