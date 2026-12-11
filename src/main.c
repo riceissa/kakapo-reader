@@ -138,7 +138,7 @@ constexpr char APP_ID[]   = "io.github.riceissa.kakapo-reader";
 constexpr char APP_NAME[] = "Kakapo Reader";
 // The version, as in the newest <release> of the metainfo file in flatpak/
 // (a test checks they agree). Shown in the About box (about.c).
-constexpr char APP_VERSION[] = "0.1.0";
+constexpr char APP_VERSION[] = "0.1.1";
 // The commit built from, "<hash>[-dirty] (<date>)": build.sh passes it.
 #ifndef KAKAPO_COMMIT
 #define KAKAPO_COMMIT "unknown"
