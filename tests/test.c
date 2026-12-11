@@ -3395,6 +3395,9 @@ TEST(session_restores_tabs_panes_and_places) {
     CHECK_STR(tab_name(0), "sample.pdf");
     CHECK_STR(tab_name(1), "labels.pdf");
     CHECK_STR(tab_name(2), "book.epub");
+    // Only the active tab's document is open, until another is shown.
+    CHECK(!tabs[1].root->child[0]->reader->doc && !tabs[1].root->child[1]->reader->doc);
+    CHECK(!tabs[2].focus->reader->doc);
     Reader *r = reader();
     CHECK_INT(zoom_percent(r->zoom), 150);
     CHECK_INT(current_page(), 7);
@@ -3409,6 +3412,59 @@ TEST(session_restores_tabs_panes_and_places) {
     // The recently-used order too: Ctrl+Tab goes to labels.
     ctrl_tab(1);
     CHECK_INT(active_tab, 1);
+    CHECK(tabs[1].root->child[0]->reader->doc && tabs[1].root->child[1]->reader->doc); // both panes
+    CHECK(!tabs[2].focus->reader->doc);
+}
+
+// A tab from the session that's never looked at is saved as it was, and
+// opens where the session says (the file may be open in two tabs, at
+// different places), with the book page numbering from the history. A file
+// that's there but can't be opened is found out when its tab is shown.
+TEST(session_tabs_open_when_first_shown) {
+    char text[PATH_MAX * 5], unseen[PATH_MAX + 64];
+    snprintf(unseen, sizeof(unseen), "tab 150 5 10.00 306.00 sidebar=1 %s\n", doc("sample.pdf"));
+    if (T.phase == 0) {
+        size_t n = (size_t)snprintf(text, sizeof(text), "window %d %d 0\nactive 0\ntab 100 0 0.00 306.00 sidebar=0 %s\n%s",
+                                    WINDOW_W, WINDOW_H, doc("labels.pdf"), unseen);
+        snprintf(text + n, sizeof(text) - n, "tab 100 0 0.00 306.00 sidebar=0 %s\n", doc("broken.pdf"));
+        write_file(session_file(), text);
+        snprintf(text, sizeof(text), "file 1 100 2 0.00 306.00 sidebar=0 book=-3 %s\n", doc("sample.pdf"));
+        write_file(history_file(), text);
+        launch();
+        CHECK_INT(tab_count, 3);
+        CHECK(reader()->doc);
+        quit();
+        CHECK_CONTAINS(read_file(session_file()), unseen);
+        CHECK_CONTAINS(read_file(history_file()), "file 1 100 2 0.00 306.00 sidebar=0 book=-3 "); // not read since
+        next_phase();
+    }
+    if (T.phase == 1) {
+        launch();
+        CHECK(!tabs[1].focus->reader->doc);
+        char label[64];
+        tab_label(tabs[2].focus->reader, label, sizeof(label));
+        CHECK_STR(label, "broken.pdf");
+        alt(SDL_SCANCODE_2);
+        CHECK(reader()->doc);
+        CHECK_INT(current_page(), 5);
+        CHECK_INT(zoom_percent(reader()->zoom), 150);
+        CHECK(reader()->sidebar_open);
+        CHECK(reader()->has_book_offset);
+        CHECK_INT(reader()->book_offset, -3);
+        alt(SDL_SCANCODE_3);
+        CHECK(reader()->missing);
+        CHECK_STR(window_title(), "Missing: broken.pdf");
+        alt(SDL_SCANCODE_1);
+        quit();
+        next_phase();
+    }
+    // A file on the command line that's in a tab not opened yet: that tab.
+    launch(doc("sample.pdf"));
+    CHECK_INT(tab_count, 3);
+    CHECK_INT(active_tab, 1);
+    CHECK(reader()->doc);
+    CHECK_INT(current_page(), 5);
+    CHECK(!tabs[0].focus->reader->doc); // the session's active tab, not shown
 }
 
 // The session and history are saved a moment after each change, not only
@@ -3433,7 +3489,8 @@ TEST(places_are_saved_while_reading_and_survive_a_crash) {
     CHECK_INT(tab_count, 2);
     CHECK_INT(active_tab, 1);
     CHECK_STR(tab_name(0), "sample.pdf");
-    const Reader *r = tabs[0].focus->reader;
+    alt(SDL_SCANCODE_1);
+    const Reader *r = reader();
     CHECK_INT(reader_current_page(r), 7);
     CHECK_INT(zoom_percent(r->zoom), 110);
 }
@@ -3606,6 +3663,9 @@ TEST(switching_to_a_missing_tab_tries_it_again) {
     CHECK_INT(active_tab, 0);
     CHECK(tabs[1].focus->reader->missing);
     CHECK_STR(tab_name(1), "sample.pdf");
+    char label[64]; // already said in the tab bar, before it's shown
+    tab_label(tabs[1].focus->reader, label, sizeof(label));
+    CHECK_STR(label, "Missing: sample.pdf");
     plug_in_drive();
     alt(SDL_SCANCODE_2);
     CHECK_BACK_WHERE_IT_WAS();
@@ -4704,6 +4764,7 @@ static const Test TESTS[] = {
     T_(open_dialog_dims_the_document_behind_it),
     T_(ctrl_p_quick_opens_recently_read_files),
     T_(session_restores_tabs_panes_and_places),
+    T_(session_tabs_open_when_first_shown),
     T_(places_are_saved_while_reading_and_survive_a_crash),
     T_(saving_while_reading_skips_files_that_havent_changed),
     T_(hand_edited_session_history_and_settings_files_are_read),

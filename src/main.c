@@ -271,9 +271,10 @@ typedef struct {
     // or F5 tries again, and so does switching to its tab (see
     // reader_reopen in session.c). Ctrl+W closes it like any other.
     bool missing;
-    // Missing only because nobody has looked at it: one of several files
-    // picked at once (see file_picker.c), opened when its tab is first
-    // switched to. If that fails, it's missing like any other.
+    // Missing only because nobody has looked at it yet: from the last
+    // session, or one of several files picked at once (see file_picker.c).
+    // It's opened when its tab is first switched to; if that fails, it's
+    // missing like any other.
     bool untried;
     struct {
         int   zoom_pct, page;
@@ -1828,11 +1829,10 @@ static bool tab_reopen_missing(Tab *t) {
             fprintf(stderr, "warning: %s '%s': %s\n", first ? "could not open" : "still can't open", r->path, r->error);
             continue;
         }
+        history_restore_book_offset(r); // its spot has the position, not this
         if (first) {
-            history_restore(r); // only now is it being read
+            history_remember(r); // only now is it being read
             history_save();
-        } else {
-            history_restore_book_offset(r); // the session has positions, not this
         }
         p->sidebar.drawn[0] = 0;
         any = true;
@@ -2101,12 +2101,13 @@ int main(int argc, char **argv) {
     // Restore the last session, then open the files given on the command
     // line (the file manager's "Open With" can pass several), each in a new
     // tab, or switch to it if it's already open.
+    // Nothing from the session is opened yet: the loop below opens what's in
+    // the active tab, and each other tab when it's switched to.
     session_load();
     for (int i = 1; i < argc; i++) tabs_open_path(argv[i]);
     for (int i = 0; i < tab_count; i++) {
         for (Pane *p = pane_first_leaf(tabs[i].root); p; p = pane_next_leaf(p)) {
             p->reader->max_texture_size = max_texture_size;
-            history_restore_book_offset(p->reader); // the session has positions, not this
         }
     }
 
@@ -2159,12 +2160,13 @@ int main(int argc, char **argv) {
     bool  panning = false;      // left button held after a press off the text: the page follows the mouse
     bool  pan_moved = false;    // and it has moved since (otherwise the release is a click)
     float pan_x = 0.0f, pan_y = 0.0f; // where the mouse was last frame (output pixels)
-    Pane *reopen_tried = tabs[active_tab].root; // the tab missing documents were last tried for (session_load just did)
+    Pane *reopen_tried = nullptr; // the tab missing documents were last tried for
     bool running = true;
     while (running && tab_count > 0) {
         Tab *tab = &tabs[active_tab];
-        // Switched to another tab: try its missing documents again (see
-        // Reader.missing), in case their drive has been plugged in since.
+        // Switched to another tab (or just started): open its documents that
+        // haven't been yet (see Reader.untried), and try its missing ones
+        // again, in case their drive has been plugged in since.
         if (tab->root != reopen_tried) {
             reopen_tried = tab->root;
             if (tab_reopen_missing(tab)) tab_bar.dirty = true;

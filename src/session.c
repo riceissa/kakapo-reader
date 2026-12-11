@@ -32,10 +32,11 @@
 //
 // A file that can't be opened (on a drive that isn't plugged in, say)
 // keeps its place as a missing pane (see Reader.missing): its line is
-// written back as it was read, until it opens again or is closed. A file
-// picked along with others but not looked at yet (Reader.untried) is
-// written the same way; its center x is -1 (the middle) if it was never
-// read before, as only opening it tells how wide it is.
+// written back as it was read, until it opens again or is closed. So is
+// that of a file not looked at yet since the reader started, or since it
+// was picked along with others (see Reader.untried). The center x is -1
+// (the middle) for a file that was never read before, as only opening it
+// tells how wide it is.
 
 #include <errno.h>
 #include <fcntl.h>
@@ -278,10 +279,11 @@ static void session_load_window(SessionWindow *win) {
     return true;
 }
 
-// Open one pane from its fields ("<zoom %> <page> ... <path>"). If the
-// file can't be opened, the pane is kept as a missing one (with a
-// warning); nullptr only for a line that makes no sense.
-static Pane *session_open_pane(Str fields) {
+// Make one pane from its fields ("<zoom %> <page> ... <path>"). Its file
+// isn't opened until its tab is shown (see Reader.untried), but if it's
+// plainly not there, the pane is a missing one from the start (with a
+// warning), so its tab says so. nullptr for a line that makes no sense.
+static Pane *session_read_pane(Str fields) {
     Str rest = fields;
     int zoom_pct, page;
     float offset, center_x;
@@ -300,21 +302,23 @@ static Pane *session_open_pane(Str fields) {
 
     Reader *r = calloc(1, sizeof(*r));
     snprintf(r->path, sizeof(r->path), STR_FMT, STR_ARG(doc_path));
-    r->missing = true; // until it opens
+    r->missing = r->untried = true; // until it opens
     r->spot.zoom_pct     = zoom_percent(zoom_from_percent(zoom_pct));
     r->spot.page         = SDL_max(page, 0);
     r->spot.offset       = offset;
     r->spot.center_x     = center_x;
     r->spot.sidebar_open = sidebar_open != 0;
     r->zoom = zoom_from_percent(zoom_pct); // (the toolbar and keys work on it meanwhile)
-    if (!reader_reopen(r)) {
+    if (access(r->path, R_OK) != 0) {
+        r->untried = false;
+        snprintf(r->error, sizeof(r->error), "%s", strerror(errno));
         fprintf(stderr, "warning: could not reopen '%s' (kept as missing): %s\n", r->path, r->error);
     }
     return pane_new_leaf(r);
 }
 
 // Read a split ("<h|v> <ratio>", the rest of its line) and its two
-// children from the lines that follow. Panes that can't be reopened drop
+// children from the lines that follow. Panes whose line is damaged drop
 // out; a split left with one child is just that child, and with none,
 // nullptr.
 static Pane *session_read_split(Str *text, Str fields, int depth) {
@@ -329,7 +333,7 @@ static Pane *session_read_split(Str *text, Str fields, int depth) {
     for (int k = 0; k < 2 && text->len > 0; k++) {
         Str line = str_chop_line(text);
         if      (str_chop_prefix(&line, S("split "))) child[k] = session_read_split(text, line, depth + 1);
-        else if (str_chop_prefix(&line, S("pane ")))  child[k] = session_open_pane(line);
+        else if (str_chop_prefix(&line, S("pane ")))  child[k] = session_read_pane(line);
         else fprintf(stderr, "warning: expected a pane in session file: " STR_FMT "\n", STR_ARG(line));
     }
     if (!child[0] || !child[1]) return child[0] ? child[0] : child[1];
@@ -343,8 +347,8 @@ static Pane *session_read_split(Str *text, Str fields, int depth) {
     return p;
 }
 
-// Open the tabs from the last session. Files that can't be opened are
-// kept as missing panes, with a warning.
+// Bring back the tabs from the last session, without opening their files
+// (see session_read_pane).
 static void session_load(void) {
     Arena scratch = {};
     Str text;
@@ -374,7 +378,7 @@ static void session_load(void) {
                 }
                 root = session_read_split(&text, line, 0);
             } else {
-                root = session_open_pane(line);
+                root = session_read_pane(line);
             }
             if (!root) continue;
             int i = tab_count++;
