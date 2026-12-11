@@ -33,7 +33,8 @@
 //   PageDown/PageUp           scroll by a screenful (also Space / Shift+Space)
 //   Home/End                  start/end of document
 //   Ctrl+O, Ctrl+T            open a file in a new tab (see open_dialog.c; in a Flatpak,
-//                             the system file picker: see file_picker.c); in the dialog,
+//                             the system file picker, which takes several files at once:
+//                             see file_picker.c); in the dialog,
 //                             Shift+Enter opens it in this pane instead, Ctrl+Enter in a
 //                             new pane to the right, Ctrl+Shift+Enter in one below
 //   Ctrl+P                    quick open: a recently read file, opened the same ways
@@ -270,9 +271,13 @@ typedef struct {
     // or F5 tries again, and so does switching to its tab (see
     // reader_reopen in session.c). Ctrl+W closes it like any other.
     bool missing;
+    // Missing only because nobody has looked at it: one of several files
+    // picked at once (see file_picker.c), opened when its tab is first
+    // switched to. If that fails, it's missing like any other.
+    bool untried;
     struct {
         int   zoom_pct, page;
-        float offset, center_x; // y in the page, center x in the strip (points)
+        float offset, center_x; // y in the page, center x in the strip (points; negative: the middle)
         bool  sidebar_open;
     } spot;
 
@@ -1786,7 +1791,7 @@ static const char *tab_title(const Reader *r) {
 
 // The name in the tab bar and the window title: a missing document says so.
 static void tab_label(const Reader *r, char *out, size_t size) {
-    snprintf(out, size, "%s%s", r->missing ? "Missing: " : "", tab_title(r));
+    snprintf(out, size, "%s%s", r->missing && !r->untried ? "Missing: " : "", tab_title(r));
 }
 
 #include "session.c"
@@ -1818,11 +1823,17 @@ static bool tab_reopen_missing(Tab *t) {
     for (Pane *p = pane_first_leaf(t->root); p; p = pane_next_leaf(p)) {
         Reader *r = p->reader;
         if (!r->missing) continue;
+        bool first = r->untried;
         if (!reader_reopen(r)) {
-            fprintf(stderr, "warning: still can't open '%s': %s\n", r->path, r->error);
+            fprintf(stderr, "warning: %s '%s': %s\n", first ? "could not open" : "still can't open", r->path, r->error);
             continue;
         }
-        history_restore_book_offset(r); // the session has positions, not this
+        if (first) {
+            history_restore(r); // only now is it being read
+            history_save();
+        } else {
+            history_restore_book_offset(r); // the session has positions, not this
+        }
         p->sidebar.drawn[0] = 0;
         any = true;
     }
@@ -1841,7 +1852,7 @@ static bool tabs_open_path(const char *path) {
     }
     for (int i = 0; i < tab_count; i++) {
         for (Pane *p = pane_first_leaf(tabs[i].root); p; p = pane_next_leaf(p)) {
-            if (p->reader->doc && strcmp(p->reader->path, fresh.path) == 0) {
+            if ((p->reader->doc || p->reader->untried) && strcmp(p->reader->path, fresh.path) == 0) {
                 reader_close(&fresh);
                 tabs_activate(i);
                 tabs[i].focus = p;

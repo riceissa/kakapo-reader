@@ -32,7 +32,10 @@
 //
 // A file that can't be opened (on a drive that isn't plugged in, say)
 // keeps its place as a missing pane (see Reader.missing): its line is
-// written back as it was read, until it opens again or is closed.
+// written back as it was read, until it opens again or is closed. A file
+// picked along with others but not looked at yet (Reader.untried) is
+// written the same way; its center x is -1 (the middle) if it was never
+// read before, as only opening it tells how wide it is.
 
 #include <errno.h>
 #include <fcntl.h>
@@ -255,6 +258,7 @@ static void session_load_window(SessionWindow *win) {
 // r->error says why.
 [[nodiscard]] static bool reader_reopen(Reader *r) {
     Reader fresh = {};
+    r->untried = false;
     if (!reader_open(&fresh, r->path)) {
         memcpy(r->error, fresh.error, sizeof(r->error));
         reader_close(&fresh);
@@ -263,7 +267,7 @@ static void session_load_window(SessionWindow *win) {
     int page = SDL_clamp(r->spot.page, 0, fresh.page_count - 1);
     fresh.zoom             = zoom_from_percent(r->spot.zoom_pct);
     fresh.scroll_y         = fresh.page_top[page] + r->spot.offset;
-    fresh.center_x         = r->spot.center_x;
+    if (r->spot.center_x >= 0.0f) fresh.center_x = r->spot.center_x; // else the middle, as opened
     fresh.sidebar_open     = r->spot.sidebar_open;
     fresh.pixel_ratio      = r->pixel_ratio;
     fresh.max_texture_size = r->max_texture_size;

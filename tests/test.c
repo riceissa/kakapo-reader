@@ -60,6 +60,7 @@ static SDL_Window *test_GetMouseFocus(void);
 static bool        test_RenderPresent(SDL_Renderer *renderer);
 static SDL_Cursor *test_CreateSystemCursor(SDL_SystemCursor id);
 static bool        test_SetCursor(SDL_Cursor *cursor);
+static bool        test_ShowSimpleMessageBox(SDL_MessageBoxFlags flags, const char *title, const char *message, SDL_Window *window);
 static void        test_ShowOpenFileDialog(SDL_DialogFileCallback callback, void *userdata, SDL_Window *window,
                                            const SDL_DialogFileFilter *filters, int nfilters,
                                            const char *default_location, bool allow_many);
@@ -108,7 +109,8 @@ static fz_alloc_context test_fz_alloc = { nullptr, test_fz_malloc, test_fz_reall
 #define SDL_RenderPresent      test_RenderPresent
 #define SDL_CreateSystemCursor test_CreateSystemCursor
 #define SDL_SetCursor          test_SetCursor
-#define SDL_ShowOpenFileDialog test_ShowOpenFileDialog
+#define SDL_ShowOpenFileDialog   test_ShowOpenFileDialog
+#define SDL_ShowSimpleMessageBox test_ShowSimpleMessageBox
 #define fz_run_display_list    test_run_display_list
 #define fz_load_page           test_load_page
 #undef _DEFAULT_SOURCE // main.c defines it again
@@ -122,6 +124,7 @@ static fz_alloc_context test_fz_alloc = { nullptr, test_fz_malloc, test_fz_reall
 #undef SDL_CreateSystemCursor
 #undef SDL_SetCursor
 #undef SDL_ShowOpenFileDialog
+#undef SDL_ShowSimpleMessageBox
 #undef fz_run_display_list
 #undef fz_load_page
 
@@ -158,6 +161,10 @@ static struct {
     char picker_filter[256];
     char picker_folder[PATH_MAX]; // where it was last shown ("" for nowhere in particular)
     char pick[PATH_MAX];
+    const char **pick_many;       // or these, ending in nullptr (if it takes several; else the first)
+    bool picker_many;             // whether it last took several
+    int  message_boxes;           // shown by the reader, and what the last one said
+    char message_box[1024];
 
     // Handshake between the test thread and the reader's main thread.
     SDL_Semaphore *launch;  // test -> main: start the reader
@@ -211,15 +218,22 @@ static bool test_SetCursor(SDL_Cursor *cursor) {
     return SDL_SetCursor(cursor);
 }
 
-// The system file picker, answered at once with T.pick (or Cancel).
+// The system file picker, answered at once with T.pick_many or T.pick (or Cancel).
 static void test_ShowOpenFileDialog(SDL_DialogFileCallback callback, void *userdata, SDL_Window *window,
                                     const SDL_DialogFileFilter *filters, int nfilters,
                                     const char *default_location, bool allow_many) {
     T.pickers++;
     snprintf(T.picker_filter, sizeof(T.picker_filter), "%s", nfilters > 0 ? filters[0].pattern : "");
     snprintf(T.picker_folder, sizeof(T.picker_folder), "%s", default_location ? default_location : "");
-    const char *files[] = { T.pick[0] ? T.pick : nullptr, nullptr };
-    callback(userdata, files, 0);
+    T.picker_many = allow_many;
+    const char *files[] = { T.pick_many ? T.pick_many[0] : T.pick[0] ? T.pick : nullptr, nullptr };
+    callback(userdata, T.pick_many && allow_many ? T.pick_many : files, 0);
+}
+
+static bool test_ShowSimpleMessageBox(SDL_MessageBoxFlags, const char *, const char *message, SDL_Window *) {
+    T.message_boxes++;
+    snprintf(T.message_box, sizeof(T.message_box), "%s", message);
+    return true;
 }
 
 // Rendering a page (on the reader's render thread), unless the test holds
@@ -3692,6 +3706,7 @@ TEST(a_file_lent_until_logout_is_chosen_again_with_ctrl_r) {
     step(); // the picker's answer comes back as an event
     CHECK_INT(T.pickers, 1);
     CHECK_STR(T.picker_folder, folder);
+    CHECK(!T.picker_many); // just that file
     CHECK_INT(tab_count, 1);
     CHECK(reader()->missing);
     // Another file opens as usual, in a new tab.
@@ -4298,6 +4313,108 @@ TEST(file_picker_opens_the_file_in_a_new_tab) {
     CHECK(T.quit);
 }
 
+// Several files picked at once: a tab each, the first shown, the others
+// not opened until they're switched to. Unopened ones are kept in the
+// session, and go where they were left if they were read before.
+TEST(file_picker_opens_several_files_in_tabs_of_their_own) {
+    setenv("READER_FILE_PICKER", "system", 1);
+    static char labels[PATH_MAX], wide[PATH_MAX], toc[PATH_MAX], broken[PATH_MAX];
+    snprintf(labels, sizeof(labels), "%s", doc("labels.pdf"));
+    snprintf(wide, sizeof(wide), "%s", doc("wide.pdf"));
+    snprintf(toc, sizeof(toc), "%s", doc("toc.pdf"));
+    snprintf(broken, sizeof(broken), "%s", doc("broken.pdf"));
+    if (T.phase == 0) {
+        char text[PATH_MAX * 2];
+        snprintf(text, sizeof(text), "file 1 150 1 10.00 306.00 sidebar=0 %s\n", toc);
+        write_file(history_file(), text);
+        static const char *files[] = { labels, wide, toc, broken, nullptr };
+        T.pick_many = files;
+        launch(doc("sample.pdf"));
+        ctrl(SDL_SCANCODE_O);
+        step(); // the picker's answer comes back as an event
+        CHECK(T.picker_many);
+        CHECK_INT(tab_count, 5);
+        CHECK_INT(active_tab, 1);
+        CHECK_STR(tab_name(1), "labels.pdf");
+        CHECK(reader()->doc);
+        for (int i = 2; i < 5; i++) CHECK(!tabs[i].focus->reader->doc);
+        char label[64];
+        tab_label(tabs[2].focus->reader, label, sizeof(label));
+        CHECK_STR(label, "wide.pdf"); // not "Missing: "
+        CHECK_LACKS(read_file(history_file()), "wide.pdf"); // not read yet
+
+        alt(SDL_SCANCODE_4); // read before: where it was
+        step();
+        CHECK(reader()->doc && !reader()->missing);
+        CHECK_STR(tab_name(3), "toc.pdf");
+        CHECK_INT(reader_current_page(reader()), 1);
+        CHECK_INT(zoom_percent(reader()->zoom), 150);
+        CHECK(!tabs[2].focus->reader->doc);
+
+        alt(SDL_SCANCODE_5); // can't be opened: says so in its tab
+        step();
+        CHECK(reader()->missing && !reader()->untried);
+        tab_label(reader(), label, sizeof(label));
+        CHECK_STR(label, "Missing: broken.pdf");
+        CHECK_INT(T.message_boxes, 0);
+        ctrl(SDL_SCANCODE_W);
+        CHECK_INT(tab_count, 4);
+        quit();
+        CHECK_CONTAINS(read_file(session_file()), wide);
+        next_phase();
+    }
+    // The one never looked at is back, in the middle as a new file would be.
+    launch();
+    CHECK_INT(tab_count, 4);
+    alt(SDL_SCANCODE_3);
+    step();
+    CHECK_STR(tab_name(2), "wide.pdf");
+    CHECK(reader()->doc);
+    key(SDL_SCANCODE_HOME, 0);
+    CHECK(SDL_fabsf(reader()->center_x - reader()->doc_w / 2.0f) < 1.0f);
+    CHECK_INT(zoom_percent(reader()->zoom), 100);
+}
+
+TEST(file_picker_fills_the_blank_tab_with_the_first_of_several) {
+    setenv("READER_FILE_PICKER", "system", 1);
+    static char labels[PATH_MAX], wide[PATH_MAX];
+    snprintf(labels, sizeof(labels), "%s", doc("labels.pdf"));
+    snprintf(wide, sizeof(wide), "%s", doc("wide.pdf"));
+    static const char *files[] = { labels, wide, nullptr };
+    T.pick_many = files;
+    launch();
+    step();
+    CHECK_INT(tab_count, 2);
+    CHECK_INT(active_tab, 0);
+    CHECK_STR(tab_name(0), "labels.pdf");
+    CHECK(reader()->doc);
+    CHECK(!tabs[1].focus->reader->doc);
+    // Closing the first shows, so opens, the second.
+    ctrl(SDL_SCANCODE_W);
+    step();
+    CHECK_STR(tab_name(0), "wide.pdf");
+    CHECK(reader()->doc);
+}
+
+TEST(file_picker_says_which_of_several_files_were_left_out) {
+    setenv("READER_FILE_PICKER", "system", 1);
+    static char labels[PATH_MAX];
+    snprintf(labels, sizeof(labels), "%s", doc("labels.pdf"));
+    static const char *files[MAX_TABS + 3]; // one bad name, then one more than fits beside sample.pdf
+    files[0] = "/tmp/two\nlines.pdf";
+    for (int i = 1; i <= MAX_TABS; i++) files[i] = labels;
+    T.pick_many = files;
+    launch(doc("sample.pdf"));
+    ctrl(SDL_SCANCODE_O);
+    step();
+    CHECK_INT(tab_count, MAX_TABS);
+    CHECK_INT(active_tab, 1);
+    CHECK(reader()->doc);
+    CHECK_INT(T.message_boxes, 1);
+    CHECK_CONTAINS(T.message_box, "1 with line breaks");
+    CHECK_CONTAINS(T.message_box, "1 with no room");
+}
+
 TEST(palette_puts_recently_used_commands_first) {
     launch(doc("sample.pdf"));
     palette_run("mark this");
@@ -4580,6 +4697,9 @@ static const Test TESTS[] = {
     T_(file_picker_offers_markdown_when_mupdf_opens_it),
     T_(only_the_formats_the_reader_supports_open),
     T_(file_picker_opens_the_file_in_a_new_tab),
+    T_(file_picker_opens_several_files_in_tabs_of_their_own),
+    T_(file_picker_fills_the_blank_tab_with_the_first_of_several),
+    T_(file_picker_says_which_of_several_files_were_left_out),
     T_(flatpak_mupdf_leaves_out_what_a_reader_never_uses),
     T_(open_dialog_dims_the_document_behind_it),
     T_(ctrl_p_quick_opens_recently_read_files),

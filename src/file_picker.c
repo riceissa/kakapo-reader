@@ -4,7 +4,7 @@
 // Inside a Flatpak sandbox the reader can't list folders, so Ctrl+O, Ctrl+T
 // and starting with nothing open use this instead of the overlay in
 // open_dialog.c. The portal shows the dialog outside the sandbox and hands
-// the reader just the file picked (as a /run/user/<uid>/doc/... path).
+// the reader just the files picked (as /run/user/<uid>/doc/... paths).
 // Ctrl+P's recent files (quick open) stay the overlay. READER_FILE_PICKER=system or
 // READER_FILE_PICKER=overlay overrides the check, to try either outside
 // a Flatpak.
@@ -14,10 +14,14 @@
 // here to say otherwise: to open a file in this pane or a split, use
 // quick open's (Ctrl+P) Shift+Enter, Ctrl+Enter or Ctrl+Shift+Enter.
 //
+// Several files can be picked at once: each gets a tab, the first is shown,
+// and the others aren't opened until their tab is switched to (see
+// Reader.untried), so picking a whole folder's worth costs little.
+//
 // The picker doesn't block: the reader keeps running, and the answer comes
 // back as a FILE_PICKER_EVENT.
 
-static Uint32 FILE_PICKER_EVENT; // event.user.data1 = malloc'd path, or nullptr: cancelled
+static Uint32 FILE_PICKER_EVENT; // event.user.data1 = the files picked (malloc'd, ending in nullptr), or nullptr: cancelled
 
 static struct {
     bool active; // a picker is up
@@ -35,17 +39,30 @@ static bool file_picker_wanted(void) {
     return in_flatpak();
 }
 
+static void file_picker_free(char **paths) {
+    for (int i = 0; paths && paths[i]; i++) free(paths[i]);
+    free(paths);
+}
+
 // Called by SDL when the dialog closes, maybe on another thread.
 static void SDLCALL file_picker_done(void *userdata, const char *const *files, int filter) {
     if (!files) fprintf(stderr, "error: file picker: %s\n", SDL_GetError());
     SDL_Event e = { .type = FILE_PICKER_EVENT };
-    e.user.data1 = files && files[0] ? strdup(files[0]) : nullptr;
-    if (!SDL_PushEvent(&e)) free(e.user.data1);
+    char **paths = nullptr;
+    if (files && files[0]) {
+        int count = 0;
+        while (files[count]) count++;
+        paths = calloc((size_t)count + 1, sizeof(*paths));
+        for (int i = 0; i < count; i++) paths[i] = strdup(files[i]);
+    }
+    e.user.data1 = paths;
+    if (!SDL_PushEvent(&e)) file_picker_free(paths);
 }
 
-// Show the picker, starting in the folder of `near` (a path, or empty).
-// Does nothing if one is already up.
-static void file_picker_begin(SDL_Window *window, const char *near) {
+// Show the picker, starting in the folder of `near` (a path, or empty), to
+// pick one file or, with `many`, any number. Does nothing if one is
+// already up.
+static void file_picker_show(SDL_Window *window, const char *near, bool many) {
     if (file_picker.active) return;
     file_picker.active = true;
     snprintf(file_picker.folder, sizeof(file_picker.folder), "%s", near);
@@ -66,7 +83,11 @@ static void file_picker_begin(SDL_Window *window, const char *near) {
         { "All files", "*" },
     };
     SDL_ShowOpenFileDialog(file_picker_done, nullptr, window, filters, SDL_arraysize(filters),
-                           file_picker.folder[0] ? file_picker.folder : nullptr, false);
+                           file_picker.folder[0] ? file_picker.folder : nullptr, many);
+}
+
+static void file_picker_begin(SDL_Window *window, const char *near) {
+    file_picker_show(window, near, true);
 }
 
 // Ctrl+R / F5 on missing reader r, whose file came through the document
@@ -75,7 +96,7 @@ static void file_picker_begin(SDL_Window *window, const char *near) {
 // it opens in r where it was left; another file opens as usual.
 static void file_picker_regrant(SDL_Window *window, Reader *r, const char *host) {
     if (file_picker.active) return;
-    file_picker_begin(window, host);
+    file_picker_show(window, host, false);
     file_picker.regrant = r;
     snprintf(file_picker.regrant_path, sizeof(file_picker.regrant_path), "%s", r->path);
     snprintf(file_picker.regrant_host, sizeof(file_picker.regrant_host), "%s", host);
@@ -110,12 +131,56 @@ static bool file_picker_regranted(const char *path) {
     return false;
 }
 
-// Handle the picker's answer (takes path; nullptr if cancelled). Returns
+// Several files were picked: a tab for each, in order (the first in the
+// blank tab, if that's what is there), and the first is opened. One that
+// can't be opened says so in its tab, like a missing one. Returns true if
+// the first was opened.
+static bool file_picker_open_many(SDL_Window *window, char **paths) {
+    const Reader defaults = { .zoom = ZOOM_DEFAULT };
+    const Reader *like = tab_count > 0 ? tabs[active_tab].focus->reader : &defaults;
+    bool blank = tab_count > 0 && !reader_has_doc(like);
+    int first = -1, bad_names = 0, no_room = 0;
+    for (int k = 0; paths[k]; k++) {
+        if (!path_is_one_line(paths[k])) { // the session couldn't keep it
+            fprintf(stderr, "error: could not open '%s': file names with line breaks aren't supported\n", paths[k]);
+            bad_names++;
+            continue;
+        }
+        int i = blank ? active_tab : tabs_add_blank(like);
+        blank = false;
+        if (i < 0) {
+            fprintf(stderr, "error: too many tabs to open '%s'\n", paths[k]);
+            no_room++;
+            continue;
+        }
+        reader_set_untried(tabs[i].focus->reader, paths[k]);
+        if (first < 0) first = i;
+    }
+    bool opened = false;
+    if (first >= 0) {
+        tabs_activate(first);
+        opened = tab_reopen_missing(&tabs[first]);
+    }
+    if (bad_names + no_room > 0) {
+        char names[80] = "", room[80] = "";
+        if (bad_names) snprintf(names, sizeof(names), "\n%d with line breaks in the name", bad_names);
+        if (no_room)   snprintf(room, sizeof(room), "\n%d with no room for more tabs (%d at most)", no_room, MAX_TABS);
+        char msg[256];
+        snprintf(msg, sizeof(msg), "Some files were not opened:%s%s", names, room);
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Could not open every file", msg, window);
+    }
+    // Not one: the picker again, as when a single file can't be opened.
+    if (first < 0) file_picker_begin(window, paths[0]);
+    return opened;
+}
+
+// Handle the picker's answer (takes paths; nullptr if cancelled). Returns
 // true if a document was opened.
-static bool file_picker_handle(SDL_Window *window, char *path, int divider, float min_size) {
+static bool file_picker_handle(SDL_Window *window, char **paths, int divider, float min_size) {
     file_picker.active = false;
+    const char *path = paths ? paths[0] : nullptr;
     if (file_picker.regrant && path && file_picker_regranted(path)) {
-        free(path);
+        file_picker_free(paths);
         return true;
     }
     file_picker.regrant = nullptr;
@@ -124,6 +189,8 @@ static bool file_picker_handle(SDL_Window *window, char *path, int divider, floa
     if (!path) {
         // Cancelled, like Esc in the overlay: the blank tab started with goes.
         if (blank) tabs_close(active_tab);
+    } else if (paths[1]) {
+        opened = file_picker_open_many(window, paths);
     } else if (tab_count == 0) {
         opened = tabs_open_path(path);
     } else {
@@ -140,7 +207,7 @@ static bool file_picker_handle(SDL_Window *window, char *path, int divider, floa
             file_picker_begin(window, path);
         }
     }
-    free(path);
+    file_picker_free(paths);
     return opened;
 }
 

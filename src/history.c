@@ -269,6 +269,26 @@ static void history_restore(Reader *r) {
     history_remember(r);
 }
 
+// Make blank reader r stand for `path` without opening it yet (see
+// Reader.untried), to be opened where it was last time, if it's been read
+// before.
+static void reader_set_untried(Reader *r, const char *path) {
+    snprintf(r->path, sizeof(r->path), "%s", path);
+    r->missing = r->untried = true;
+    r->spot.zoom_pct = zoom_percent(ZOOM_DEFAULT);
+    r->spot.center_x = -1.0f;
+    history_load();
+    const HistoryEntry *h = history_find(path);
+    if (h) {
+        r->spot.zoom_pct     = h->zoom_pct;
+        r->spot.page         = h->page;
+        r->spot.offset       = h->offset;
+        r->spot.center_x     = h->center_x;
+        r->spot.sidebar_open = h->sidebar_open;
+    }
+    r->zoom = zoom_from_percent(r->spot.zoom_pct);
+}
+
 // Up to `max` recently opened files that still exist, newest first, minus
 // `exclude` (the document already in this tab). The strings belong to the
 // history.
