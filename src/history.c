@@ -26,6 +26,14 @@
 // it's kept as a missing one whose note names the real path, and Ctrl+R
 // opens the picker there to choose the file again (file_picker_regrant).
 //
+// Before the files come the folders opened with the palette's "Open
+// folder…", most recent first, at most HISTORY_MAX_FOLDERS of them:
+//
+//   folder <path>
+//
+// The palette lists them: in a Flatpak, the file chooser's access to a
+// folder lasts, so it needn't be asked for again.
+//
 // Updated when a document is closed (tab closed, replaced by another, quit)
 // and when one is opened, and the places of open documents a moment after
 // each change (see save_places in main.c). Tabs restored from the session use the session's
@@ -35,6 +43,7 @@
 #include <time.h>
 
 constexpr int HISTORY_MAX_FILES = 1000;
+constexpr int HISTORY_MAX_FOLDERS = 10;
 
 typedef struct {
     char   *path;
@@ -51,6 +60,9 @@ typedef struct {
 static HistoryEntry *history;
 static int  history_count, history_cap;
 static bool history_loaded;
+
+static char *history_folders[HISTORY_MAX_FOLDERS]; // most recent first; no '/' at the end
+static int   history_folder_count;
 
 static bool history_path(char *out, size_t size, bool create) {
     char session[PATH_MAX];
@@ -109,6 +121,13 @@ static void history_load(void) {
             continue;
         }
         last_kept = false;
+        if (str_chop_prefix(&line, S("folder "))) {
+            line = str_trim_left(line);
+            if (line.len > 0 && history_folder_count < HISTORY_MAX_FOLDERS) {
+                history_folders[history_folder_count++] = str_dup(line);
+            }
+            continue;
+        }
         int64_t last;
         int zoom_pct, page, sidebar, book = 0;
         float offset, center_x;
@@ -177,6 +196,7 @@ static void history_save(void) {
     FILE *f = open_memstream(&text, &len);
     if (!f) return;
     fprintf(f, "# kakapo-reader file history, most recent first\n");
+    for (int i = 0; i < history_folder_count; i++) fprintf(f, "folder %s\n", history_folders[i]);
     for (int i = 0; i < history_count; i++) {
         const HistoryEntry *h = &history[i];
         char book[32] = "";
@@ -190,6 +210,24 @@ static void history_save(void) {
         return;
     }
     save_text_file(path, text, len, &saved, "history");
+}
+
+// Folder `path` (no '/' at the end) was just opened: it goes first.
+static void history_remember_folder(const char *path) {
+    if (!path_is_one_line(path)) return; // it would be lines of its own
+    history_load();
+    int at = 0;
+    while (at < history_folder_count && strcmp(history_folders[at], path) != 0) at++;
+    char *entry;
+    if (at < history_folder_count) {
+        entry = history_folders[at];
+    } else {
+        entry = strdup(path);
+        if (history_folder_count < HISTORY_MAX_FOLDERS) history_folder_count++;
+        else free(history_folders[--at]); // the oldest makes room
+    }
+    memmove(&history_folders[1], &history_folders[0], at * sizeof(history_folders[0]));
+    history_folders[0] = entry;
 }
 
 // Copy where r is in its document into h.

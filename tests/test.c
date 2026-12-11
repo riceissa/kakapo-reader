@@ -60,6 +60,8 @@ static SDL_Window *test_GetMouseFocus(void);
 static bool        test_RenderPresent(SDL_Renderer *renderer);
 static SDL_Cursor *test_CreateSystemCursor(SDL_SystemCursor id);
 static bool        test_SetCursor(SDL_Cursor *cursor);
+static void        test_ShowOpenFolderDialog(SDL_DialogFileCallback callback, void *userdata, SDL_Window *window,
+                                             const char *default_location, bool allow_many);
 static bool        test_ShowSimpleMessageBox(SDL_MessageBoxFlags flags, const char *title, const char *message, SDL_Window *window);
 static void        test_ShowOpenFileDialog(SDL_DialogFileCallback callback, void *userdata, SDL_Window *window,
                                            const SDL_DialogFileFilter *filters, int nfilters,
@@ -110,6 +112,7 @@ static fz_alloc_context test_fz_alloc = { nullptr, test_fz_malloc, test_fz_reall
 #define SDL_CreateSystemCursor test_CreateSystemCursor
 #define SDL_SetCursor          test_SetCursor
 #define SDL_ShowOpenFileDialog   test_ShowOpenFileDialog
+#define SDL_ShowOpenFolderDialog test_ShowOpenFolderDialog
 #define SDL_ShowSimpleMessageBox test_ShowSimpleMessageBox
 #define fz_run_display_list    test_run_display_list
 #define fz_load_page           test_load_page
@@ -124,6 +127,7 @@ static fz_alloc_context test_fz_alloc = { nullptr, test_fz_malloc, test_fz_reall
 #undef SDL_CreateSystemCursor
 #undef SDL_SetCursor
 #undef SDL_ShowOpenFileDialog
+#undef SDL_ShowOpenFolderDialog
 #undef SDL_ShowSimpleMessageBox
 #undef fz_run_display_list
 #undef fz_load_page
@@ -163,6 +167,7 @@ static struct {
     char pick[PATH_MAX];
     const char **pick_many;       // or these, ending in nullptr (if it takes several; else the first)
     bool picker_many;             // whether it last took several
+    int  folder_pickers;          // how often the one for a folder was shown (it answers with T.pick)
     int  message_boxes;           // shown by the reader, and what the last one said
     char message_box[1024];
 
@@ -228,6 +233,14 @@ static void test_ShowOpenFileDialog(SDL_DialogFileCallback callback, void *userd
     T.picker_many = allow_many;
     const char *files[] = { T.pick_many ? T.pick_many[0] : T.pick[0] ? T.pick : nullptr, nullptr };
     callback(userdata, T.pick_many && allow_many ? T.pick_many : files, 0);
+}
+
+static void test_ShowOpenFolderDialog(SDL_DialogFileCallback callback, void *userdata, SDL_Window *window,
+                                      const char *default_location, bool allow_many) {
+    T.folder_pickers++;
+    snprintf(T.picker_folder, sizeof(T.picker_folder), "%s", default_location ? default_location : "");
+    const char *files[] = { T.pick[0] ? T.pick : nullptr, nullptr };
+    callback(userdata, files, -1);
 }
 
 static bool test_ShowSimpleMessageBox(SDL_MessageBoxFlags, const char *, const char *message, SDL_Window *) {
@@ -4159,7 +4172,7 @@ TEST(palette_lists_only_what_can_be_done_now) {
     // With nothing open: only what makes sense without a document.
     static Palette p;
     Reader blank = { .zoom = ZOOM_DEFAULT };
-    palette_begin(&p, &blank, false, 1, false);
+    palette_begin(&p, &blank, nullptr, false, 1, false);
     bool ok = true;
     for (int i = 0; i < p.match_count; i++) {
         enum command c = p.items[p.matches[i].item].cmd;
@@ -4333,6 +4346,380 @@ TEST(a_portal_file_shows_its_real_path) {
     type("Books");
     shift(SDL_SCANCODE_RETURN);
     CHECK_STR(reader()->path, portal);
+}
+
+// --- Folder tabs (folder.c) ---------------------------------------------------------
+
+static const Folder *folder(void) { return tab()->folder; }
+
+// The row called `name` in the active tab's folder tree: for a click on it.
+#define tree_row(name) tree_row_at(__FILE__, __LINE__, name)
+static SDL_FPoint tree_row_at(const char *file, int line, const char *name) {
+    const Folder *f = folder();
+    for (int k = 0; f && k < f->visible_count; k++) {
+        if (strcmp(f->visible[k]->name, name) != 0) continue;
+        return (SDL_FPoint){ 80.0f, (float)(tab_bar_height(1.0f) + toolbar_height(1.0f)) +
+                                    ((float)k - f->scroll + 0.5f) * SIDEBAR_ROW_PX };
+    }
+    fail(file, line, "no row \"%s\" in the folder tree", name);
+    return (SDL_FPoint){};
+}
+
+// The tree's rows, in order, with a space for each level and a '/' after folders.
+static const char *tree_text(void) {
+    static char out[4096];
+    size_t n = 0;
+    out[0] = 0;
+    for (int k = 0; k < folder()->visible_count; k++) {
+        const TreeNode *node = folder()->visible[k];
+        n += (size_t)snprintf(out + n, sizeof(out) - n, "%*s%s%s|", node->depth, "", node->name, node->is_dir ? "/" : "");
+    }
+    return out;
+}
+
+static const char *bar_label(int i) {
+    static char label[PATH_MAX];
+    tab_bar_label(&tabs[i], label, sizeof(label));
+    return label;
+}
+
+// home/My Books, with documents, other files and subfolders; its path.
+static const char *make_books(void) {
+    static char books[PATH_MAX];
+    snprintf(books, sizeof(books), "%s", out_file("home/My Books"));
+    make_link(out_file("home/My Books/wide.pdf"), doc("wide.pdf"));
+    make_link(out_file("home/My Books/Sample.pdf"), doc("sample.pdf"));
+    make_link(out_file("home/My Books/broken.pdf"), doc("broken.pdf"));
+    make_link(out_file("home/My Books/papers/labels.pdf"), doc("labels.pdf"));
+    make_link(out_file("home/My Books/papers/old/toc.pdf"), doc("toc.pdf"));
+    write_file(out_file("home/My Books/notes.xyz"), "not a document");
+    write_file(out_file("home/My Books/.hidden.pdf"), "");
+    make_link(out_file("home/My Books/papers/loop"), books); // a folder in itself
+    return books;
+}
+
+// Open `path` with the palette's "Open folder…".
+static void open_folder(const char *path) {
+    snprintf(T.pick, sizeof(T.pick), "%s", path);
+    palette_run("open folder");
+    step(); // the picker's answer comes back as an event
+    T.pick[0] = 0;
+}
+
+// "Open folder…" gives the folder a tab with its tree. Nothing is open in
+// it until a document is clicked, which opens in the tab; another click
+// replaces it, and Back returns to it.
+TEST(a_folder_opens_in_one_tab_with_its_tree) {
+    const char *books = make_books();
+    launch(doc("labels.pdf"));
+    // Cancel: nothing happens.
+    open_folder("");
+    CHECK_INT(T.folder_pickers, 1);
+    CHECK_STR(T.picker_folder, doc("")); // it starts in the document's folder
+    CHECK_INT(tab_count, 1);
+    open_folder(books);
+    CHECK_INT(T.folder_pickers, 2);
+    CHECK_INT(T.pickers, 0);
+    CHECK_INT(tab_count, 2);
+    CHECK_INT(active_tab, 1);
+    REQUIRE(folder());
+    CHECK_STR(bar_label(1), "My Books");
+    CHECK_STR(window_title(), "My Books");
+    CHECK(!reader()->doc);
+    CHECK_STR(tree_text(), "papers/|broken.pdf|Sample.pdf|wide.pdf|"); // folders first; not notes.xyz or the hidden one
+    // It's drawn, left of the pane.
+    CHECK_INT(tab()->focus->rect.x, (int)SIDEBAR_W_PX);
+    SDL_FPoint below = tree_row("wide.pdf");
+    CHECK_COLOR(below.x, below.y + 3 * SIDEBAR_ROW_PX, theme.panel);
+
+    // A folder expands and collapses.
+    click_at(tree_row("papers"));
+    CHECK_STR(tree_text(), "papers/| loop/| old/| labels.pdf|broken.pdf|Sample.pdf|wide.pdf|");
+    click_at(tree_row("papers"));
+    CHECK_STR(tree_text(), "papers/|broken.pdf|Sample.pdf|wide.pdf|");
+
+    // A document opens in the tab, and is highlighted.
+    click_at(tree_row("Sample.pdf"));
+    CHECK_INT(tab_count, 2);
+    CHECK_STR(bar_label(1), "My Books: Sample.pdf");
+    CHECK(reader()->doc);
+    SDL_FPoint row = tree_row("Sample.pdf");
+    CHECK_COLOR(3.0f, row.y, theme.selected);
+    palette_run("3"); // go to page 3
+    CHECK_INT(current_page(), 2);
+    click_at(row); // open already: stays where it is
+    CHECK_INT(current_page(), 2);
+    click_at(tree_row("wide.pdf"));
+    CHECK_STR(bar_label(1), "My Books: wide.pdf");
+    CHECK_INT(tab_count, 2);
+    // Back to the other: by Back, and (from the history) by clicking it again.
+    alt(SDL_SCANCODE_LEFT);
+    CHECK_STR(bar_label(1), "My Books: Sample.pdf");
+    CHECK_INT(current_page(), 2);
+    click_at(tree_row("wide.pdf"));
+    click_at(tree_row("Sample.pdf"));
+    CHECK_INT(current_page(), 2);
+    // One that can't be opened changes nothing.
+    click_at(tree_row("broken.pdf"));
+    CHECK_STR(bar_label(1), "My Books: Sample.pdf");
+    CHECK(reader()->doc);
+
+    // The document beside the tree works as ever: a double click selects the word under it.
+    key(SDL_SCANCODE_HOME, 0);
+    double_click(text_point(0, "Kakapo"));
+    ctrl(SDL_SCANCODE_C);
+    CHECK_STR(clipboard(), "Kakapo");
+
+    // Ctrl+O opens in a tab of its own, not the folder's.
+    ctrl(SDL_SCANCODE_O);
+    key(SDL_SCANCODE_ESCAPE, 0);
+    CHECK_INT(tab_count, 2);
+}
+
+// Ctrl+click in the tree opens a document in a new pane. The focused
+// pane's document is the one highlighted, its folders expanded.
+TEST(ctrl_click_in_a_folder_tree_splits) {
+    const char *books = make_books();
+    launch(doc("labels.pdf"));
+    open_folder(books);
+    T.mods = SDL_KMOD_LCTRL; // in the empty pane: there
+    click_at(tree_row("Sample.pdf"));
+    CHECK_INT(pane_count(tab()->root), 1);
+    CHECK_STR(reader()->path, out_file("home/My Books/Sample.pdf"));
+    click_at(tree_row("wide.pdf"));
+    T.mods = 0;
+    CHECK_INT(pane_count(tab()->root), 2);
+    CHECK_INT(tab()->root->split, SPLIT_V);
+    CHECK_STR(tab_name(1), "wide.pdf");
+    CHECK_INT(tab()->root->rect.x, (int)SIDEBAR_W_PX);
+    // A click goes to the focused pane.
+    click_at(tree_row("papers"));
+    click_at(tree_row("labels.pdf"));
+    CHECK_STR(tab()->root->child[1]->reader->path, out_file("home/My Books/papers/labels.pdf"));
+    CHECK_STR(tab()->root->child[0]->reader->path, out_file("home/My Books/Sample.pdf"));
+    // Collapsed, the folder is highlighted in its place.
+    click_at(tree_row("papers"));
+    CHECK_COLOR(3.0f, tree_row("papers").y, theme.selected);
+    // Ctrl+W closes the pane, then the tab, folder and all. Ctrl+Shift+T undoes both.
+    ctrl(SDL_SCANCODE_W);
+    CHECK_INT(pane_count(tab()->root), 1);
+    CHECK(folder());
+    ctrl(SDL_SCANCODE_W);
+    CHECK_INT(tab_count, 1);
+    CHECK(!folder());
+    key(SDL_SCANCODE_T, SDL_KMOD_LCTRL | SDL_KMOD_LSHIFT);
+    REQUIRE(folder());
+    CHECK_STR(bar_label(1), "My Books: Sample.pdf");
+    key(SDL_SCANCODE_T, SDL_KMOD_LCTRL | SDL_KMOD_LSHIFT);
+    CHECK_INT(pane_count(tab()->root), 2);
+}
+
+// "Find file in folder…" lists every document in the folder, subfolders
+// too (but not round in circles through a link to a folder).
+TEST(find_file_in_folder_lists_all_its_documents) {
+    const char *books = make_books();
+    launch(doc("wide.pdf"));
+    ctrl(SDL_SCANCODE_K);
+    CHECK_INT(palette_find("Find file in folder…"), -1); // not in a folder's tab
+    key(SDL_SCANCODE_ESCAPE, 0);
+    open_folder(books);
+    FolderFiles files = folder_files(folder()); // (the reader is parked: ui.ctx is free)
+    CHECK_INT(files.count, 5);
+    CHECK_STR(((const char **)files.shown.base)[0], "My Books/papers/old/toc.pdf");
+    CHECK(!files.partial);
+    palette_run("find file in");
+    type("old/");
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_INT(tab_count, 2);
+    CHECK_STR(bar_label(1), "My Books: toc.pdf");
+    // The tree shows where that is.
+    CHECK_STR(tree_text(), "papers/| loop/| old/|  toc.pdf| labels.pdf|broken.pdf|Sample.pdf|wide.pdf|");
+    // Shift+Enter: in a new tab.
+    palette_run("find file in");
+    type("sample");
+    shift(SDL_SCANCODE_RETURN);
+    CHECK_INT(tab_count, 3);
+    CHECK_STR(bar_label(2), "Sample.pdf");
+    CHECK(!folder());
+    // Esc in the list, with no document open, doesn't close the folder's tab.
+    char papers[PATH_MAX];
+    snprintf(papers, sizeof(papers), "%s/papers", books);
+    open_folder(papers);
+    CHECK_INT(tab_count, 4);
+    palette_run("find file in");
+    key(SDL_SCANCODE_ESCAPE, 0);
+    ctrl(SDL_SCANCODE_O);
+    key(SDL_SCANCODE_ESCAPE, 0);
+    CHECK_INT(tab_count, 4);
+    CHECK_STR(bar_label(3), "papers");
+}
+
+// The palette lists the folders opened, after a restart too, while they're
+// there; picking one that has a tab switches to it. The session keeps a
+// folder's tab, with a document or none, its tree's width and whether
+// it's shown.
+TEST(folders_are_remembered_and_their_tabs_restored) {
+    const char *books = make_books();
+    if (T.phase == 0) {
+        launch(doc("sample.pdf"));
+        char with_slash[PATH_MAX];
+        snprintf(with_slash, sizeof(with_slash), "%s/", books);
+        open_folder(with_slash); // the same folder, with or without the '/'
+        click_at(tree_row("papers"));
+        click_at(tree_row("labels.pdf"));
+        palette_run("2"); // go to page 2
+        char papers[PATH_MAX];
+        snprintf(papers, sizeof(papers), "%s/papers", books);
+        open_folder(papers);
+        CHECK_INT(tab_count, 3);
+        palette_run("hide folder tree");
+        CHECK_INT(tab()->focus->rect.x, 0);
+        alt(SDL_SCANCODE_1);
+        palette_run("my books"); // typing finds the folder; it's open: its tab
+        CHECK_INT(tab_count, 3);
+        CHECK_INT(active_tab, 1);
+        drag((SDL_FPoint){ SIDEBAR_W_PX, 400.0f }, (SDL_FPoint){ SIDEBAR_W_PX + 60.0f, 400.0f }); // the tree's edge
+        CHECK_INT(tab()->focus->rect.x, (int)SIDEBAR_W_PX + 60);
+        quit();
+        const char *session = read_file(session_file());
+        CHECK_CONTAINS(session, "folder_width 320\n");
+        CHECK_CONTAINS(session, "home/My Books\ntab 100 1 ");
+        CHECK_CONTAINS(session, "folder tree=0 ");
+        CHECK_CONTAINS(session, "home/My Books/papers\ntab blank\n");
+        next_phase();
+    }
+    if (T.phase == 1) {
+        launch();
+        CHECK_INT(tab_count, 3);
+        CHECK_INT(active_tab, 1);
+        REQUIRE(folder());
+        CHECK_STR(bar_label(1), "My Books: labels.pdf");
+        CHECK_INT(current_page(), 1);
+        CHECK_INT(tab()->focus->rect.x, (int)SIDEBAR_W_PX + 60);
+        CHECK_CONTAINS(tree_text(), "papers/| loop/| old/| labels.pdf|"); // expanded to show it
+        CHECK(!tabs[2].folder->root); // not read until it's shown
+        alt(SDL_SCANCODE_3);
+        CHECK_STR(bar_label(2), "papers");
+        CHECK(!reader()->doc);
+        CHECK_INT(tab()->focus->rect.x, 0);
+        palette_run("show folder tree");
+        click_at(tree_row("labels.pdf"));
+        CHECK_STR(bar_label(2), "papers: labels.pdf");
+        ctrl(SDL_SCANCODE_W);
+        alt(SDL_SCANCODE_2);
+        ctrl(SDL_SCANCODE_W);
+        CHECK_INT(tab_count, 1);
+        // Closed, it's opened again, without asking for it.
+        palette_run("my books");
+        CHECK_INT(tab_count, 2);
+        CHECK_STR(bar_label(1), "My Books");
+        CHECK_INT(T.folder_pickers, 0);
+        quit();
+        char moved[PATH_MAX];
+        snprintf(moved, sizeof(moved), "%s", out_file("home/Moved"));
+        REQUIRE(rename(books, moved) == 0);
+        next_phase();
+    }
+    // Gone: its tab says so, and the palette doesn't list it. (make_books
+    // above made it again.)
+    REQUIRE(rename(books, out_file("home/Moved2")) == 0);
+    launch();
+    CHECK_INT(tab_count, 2);
+    REQUIRE(folder());
+    CHECK(folder()->unreadable);
+    CHECK_INT(folder()->visible_count, 0);
+    ctrl(SDL_SCANCODE_K);
+    CHECK_INT(palette_find("My Books/"), -1);
+    CHECK(palette_find("Open folder…") >= 0);
+    key(SDL_SCANCODE_ESCAPE, 0);
+    // The last HISTORY_MAX_FOLDERS are kept, the latest first. (The reader is parked.)
+    for (int i = 0; i < HISTORY_MAX_FOLDERS + 2; i++) {
+        char name[32];
+        snprintf(name, sizeof(name), "/f%d", i);
+        history_remember_folder(name);
+    }
+    history_remember_folder("/f5");
+    CHECK_INT(history_folder_count, HISTORY_MAX_FOLDERS);
+    CHECK_STR(history_folders[0], "/f5");
+    CHECK_STR(history_folders[1], "/f11");
+    CHECK_STR(history_folders[HISTORY_MAX_FOLDERS - 1], "/f2");
+}
+
+// Files that came or went are seen when the window gets focus again, with
+// what was expanded still expanded. A long tree scrolls, by itself to the
+// document opened, and by its scrollbar and the wheel.
+TEST(a_folder_tree_follows_the_folder_and_scrolls) {
+    const char *books = make_books();
+    launch(doc("sample.pdf"));
+    open_folder(books);
+    click_at(tree_row("papers"));
+    for (int i = 0; i < 60; i++) {
+        char path[PATH_MAX];
+        snprintf(path, sizeof(path), "%s/papers/p%02d.pdf", books, i);
+        make_link(path, doc("sample.pdf"));
+    }
+    unlink(out_file("home/My Books/broken.pdf"));
+    SDL_Event e = { .type = SDL_EVENT_WINDOW_FOCUS_GAINED };
+    SDL_PushEvent(&e);
+    step();
+    CHECK_INT(folder()->visible_count, 4 + 60 + 2);
+    CHECK_LACKS(tree_text(), "broken.pdf");
+
+    palette_run("find file in");
+    type("p50");
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_STR(tab_name(1), "p50.pdf");
+    CHECK(folder()->scroll > 0.0f);
+    SDL_FPoint p = tree_row("p50.pdf");
+    int w, h;
+    output_size(&w, &h);
+    CHECK(p.y < (float)h);
+    CHECK_COLOR(3.0f, p.y, theme.selected);
+    // The wheel over the tree scrolls it, not the document.
+    float scroll = folder()->scroll, scroll_y = reader()->scroll_y;
+    wheel(p.x, p.y, 0.0f, 1.0f);
+    CHECK(folder()->scroll < scroll);
+    CHECK(reader()->scroll_y == scroll_y);
+    // Dragging its scrollbar's thumb to the top.
+    SDL_FRect strip;
+    int top = tab_bar_height(1.0f) + toolbar_height(1.0f);
+    ScrollbarGeometry g = list_scrollbar(folder()->scroll, folder()->visible_count, 0, top, (int)SIDEBAR_W_PX, h - top, 1.0f, &strip);
+    REQUIRE(g.scrollable);
+    drag((SDL_FPoint){ strip.x + strip.w / 2.0f, g.thumb_pos + 5.0f }, (SDL_FPoint){ strip.x + strip.w / 2.0f, (float)top - 20.0f });
+    CHECK(folder()->scroll == 0.0f);
+    click_at(tree_row("papers")); // and rows are still where they're drawn
+    CHECK_STR(tree_text(), "papers/|Sample.pdf|wide.pdf|");
+}
+
+// A folder given to the Flatpak through the document portal: the palette
+// shows where it really is. Stood in for by a folder with the portal's xattr.
+TEST(a_portal_folder_is_listed_by_its_real_path) {
+    setenv("READER_FILE_PICKER", "system", 1);
+    char host[PATH_MAX], portal[PATH_MAX], want[PATH_MAX + 32], path[PATH_MAX + 32];
+    snprintf(host, sizeof(host), "%s", out_file("home/Books")); // not there, as in the sandbox
+    snprintf(portal, sizeof(portal), "%s", out_file("doc/4444/Books"));
+    snprintf(path, sizeof(path), "%s/sample.pdf", portal);
+    snprintf(want, sizeof(want), "%s/sample.pdf", host);
+    make_portal_file(path, want);
+    REQUIRE(setxattr(portal, "user.document-portal.host-path", host, strlen(host), 0) == 0);
+    snprintf(T.pick, sizeof(T.pick), "%s", doc("labels.pdf")); // for the picker the reader starts with
+    launch();
+    step();
+    open_folder(portal);
+    CHECK_STR(bar_label(1), "Books");
+    click_at(tree_row("sample.pdf"));
+    CHECK_STR(reader()->path, path);
+    ctrl(SDL_SCANCODE_K);
+    int i = palette_find("Books/");
+    REQUIRE(i >= 0);
+    CHECK_STR(palette_item(i)->path, portal);
+    CHECK_LACKS(palette_item(i)->keys, "doc/4444");
+    CHECK_CONTAINS(palette_item(i)->keys, "home");
+    key(SDL_SCANCODE_ESCAPE, 0);
+    // Opening one from there, the picker starts in the document's real folder.
+    open_folder("");
+    snprintf(want, sizeof(want), "%s/", host);
+    CHECK_STR(T.picker_folder, want);
 }
 
 // The system picker (the Flatpak's): the file picked opens in a new tab,
@@ -4787,6 +5174,12 @@ static const Test TESTS[] = {
     T_(palette_goes_to_a_page),
     T_(palette_opens_recent_files),
     T_(a_portal_file_shows_its_real_path),
+    T_(a_folder_opens_in_one_tab_with_its_tree),
+    T_(ctrl_click_in_a_folder_tree_splits),
+    T_(find_file_in_folder_lists_all_its_documents),
+    T_(folders_are_remembered_and_their_tabs_restored),
+    T_(a_folder_tree_follows_the_folder_and_scrolls),
+    T_(a_portal_folder_is_listed_by_its_real_path),
     T_(palette_puts_recently_used_commands_first),
     T_(palette_works_with_the_mouse),
 };

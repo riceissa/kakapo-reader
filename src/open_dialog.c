@@ -16,6 +16,9 @@
 //
 // Recent mode (Ctrl+P, "quick open") lists recently read files instead, newest first;
 // the input filters them (case-insensitive substring of the full path).
+// "Find file in folder…" lists every document in the tab's folder the same
+// way (see folder.c); there Enter opens it in this pane and Shift+Enter in
+// a new tab, as the tab is for going through the folder.
 //
 // Keys:
 //   typing, Backspace, Delete, Left/Right, Home/End   edit the input
@@ -97,6 +100,8 @@ typedef struct {
     char **recent;
     char **recent_shown; // the path shown and matched: the real one behind a portal path (recent_shown_path)
     int    recent_count;
+    bool   in_folder; // recent mode, but these are a folder's files
+    char   placeholder[160];   // shown while the input is empty
     char   doc_path[PATH_MAX]; // the document the dialog was opened from, for switching modes
 
     SDL_Texture *texture;
@@ -191,7 +196,8 @@ static void open_dialog_refresh(OpenDialog *d) {
     if (d->recent_mode) {
         d->matches = arena_push(&d->match_arena, d->recent_count * sizeof(*d->matches));
         for (int i = 0; i < d->recent_count; i++) {
-            if (contains_ignoring_case(d->recent_shown[i], d->input) || contains_ignoring_case(d->recent[i], d->input)) d->matches[d->match_count++] = i;
+            if (contains_ignoring_case(d->recent_shown[i], d->input) ||
+                (!d->in_folder && contains_ignoring_case(d->recent[i], d->input))) d->matches[d->match_count++] = i;
         }
         d->valid_len = (d->match_count > 0 || d->input_len == 0) ? d->input_len : 0;
         return;
@@ -240,6 +246,7 @@ static void open_dialog_begin(OpenDialog *d, const char *current_doc_path) {
     ui_init();
     if (current_doc_path != d->doc_path) snprintf(d->doc_path, sizeof(d->doc_path), "%s", current_doc_path);
     d->recent_mode = false;
+    d->in_folder = false;
 
     // Start in the current document's folder. Only the folder is resolved
     // (to get an absolute path without "..") so that opening a symlinked
@@ -264,8 +271,10 @@ static void open_dialog_begin(OpenDialog *d, const char *current_doc_path) {
     d->active = true;
 }
 
-// Open (or switch to) recent mode, listing `paths` (copied), newest first.
-static void open_dialog_begin_recent(OpenDialog *d, const char *current_doc_path, const char **paths, int count) {
+// List `paths` (copied), shown as `shown` says, or if that's nullptr as
+// recent files are. The callers below say what they are.
+static void open_dialog_begin_list(OpenDialog *d, const char *current_doc_path, const char **paths, const char **shown,
+                                   int count) {
     ui_init();
     if (current_doc_path != d->doc_path) snprintf(d->doc_path, sizeof(d->doc_path), "%s", current_doc_path);
     arena_reset(&d->recent_arena);
@@ -273,12 +282,27 @@ static void open_dialog_begin_recent(OpenDialog *d, const char *current_doc_path
     d->recent_shown = arena_push(&d->recent_arena, count * sizeof(*d->recent_shown));
     for (int i = 0; i < count; i++) {
         d->recent[i] = arena_strdup(&d->recent_arena, paths[i]);
-        d->recent_shown[i] = arena_strdup(&d->recent_arena, recent_shown_path(paths[i]));
+        d->recent_shown[i] = arena_strdup(&d->recent_arena, shown ? shown[i] : recent_shown_path(paths[i]));
     }
     d->recent_count = count;
     d->recent_mode = true;
+    d->in_folder = shown != nullptr;
     open_dialog_set_input(d, "");
     d->active = true;
+}
+
+// Open (or switch to) recent mode, listing `paths`, newest first.
+static void open_dialog_begin_recent(OpenDialog *d, const char *current_doc_path, const char **paths, int count) {
+    snprintf(d->placeholder, sizeof(d->placeholder), "Recent files (type to filter, Ctrl+P for folders)");
+    open_dialog_begin_list(d, current_doc_path, paths, nullptr, count);
+}
+
+// List the documents in the folder called `name`; `partial`: not all of them.
+static void open_dialog_begin_in_folder(OpenDialog *d, const char *current_doc_path, const char *name, bool partial,
+                                        const char **paths, const char **shown, int count) {
+    snprintf(d->placeholder, sizeof(d->placeholder), "%s in %.80s (type to filter)",
+             partial ? "Some of the files (there are too many)" : "Files", name);
+    open_dialog_begin_list(d, current_doc_path, paths, shown, count);
 }
 
 static void open_dialog_end(OpenDialog *d) {
@@ -370,6 +394,8 @@ static void open_dialog_move_selection(OpenDialog *d, int delta) {
     case SDLK_ESCAPE: return OPEN_ACTION_CLOSE;
     case SDLK_RETURN: case SDLK_KP_ENTER:
         d->where = open_where_for(mod);
+        if (d->in_folder && d->where == OPEN_IN_NEW_TAB) d->where = OPEN_HERE;
+        else if (d->in_folder && d->where == OPEN_HERE)  d->where = OPEN_IN_NEW_TAB;
         return open_dialog_accept(d);
     case SDLK_TAB:  open_dialog_move_selection(d, shift ? -1 : 1); break;
     case SDLK_DOWN: open_dialog_move_selection(d, 1); break;
@@ -469,7 +495,7 @@ static void open_dialog_render(OpenDialog *d, SDL_Renderer *renderer, int w, int
         }
         open_dialog_draw_input(dev, d, d->caret, d->input_len, x, input_y + text_dy, size);
         if (d->recent_mode && d->input_len == 0 && !ui_ime_composing()) {
-            ui_draw_text(dev, "Recent files (type to filter, Ctrl+P for folders)", -1, text_x0 + pad * 0.4f,
+            ui_draw_text(dev, d->placeholder, -1, text_x0 + pad * 0.4f,
                          input_y + text_dy, size, theme.dim);
         }
 
@@ -495,7 +521,7 @@ static void open_dialog_render(OpenDialog *d, SDL_Renderer *renderer, int w, int
             y += row_h;
         }
         if (d->match_count == 0 && d->valid_len == d->input_len) {
-            const char *empty = d->recent_mode ? "no recent files yet" : "no documents here";
+            const char *empty = d->recent_mode && !d->in_folder ? "no recent files yet" : "no documents here";
             ui_draw_text(dev, empty, -1, pad * 1.6f, y + text_dy, size, theme.dim);
             y += row_h;
         }
@@ -511,7 +537,9 @@ static void open_dialog_render(OpenDialog *d, SDL_Renderer *renderer, int w, int
             snprintf(info, sizeof(info), "%d of %d", d->selected + 1, d->match_count);
             footer_end = ui_draw_text(dev, info, -1, pad * 1.6f, y + text_dy, size, theme.dim);
         }
-        const char *hint = "Enter: new tab   Shift: this pane   Ctrl: split right   Ctrl+Shift: split down";
+        const char *hint = d->in_folder
+            ? "Enter: this pane   Shift: new tab   Ctrl: split right   Ctrl+Shift: split down"
+            : "Enter: new tab   Shift: this pane   Ctrl: split right   Ctrl+Shift: split down";
         float hint_size = size * 0.85f;
         float hint_x = (float)w - pad * 1.6f - ui_text_width(hint, -1, hint_size);
         if (hint_x > footer_end + pad * 2.0f) ui_draw_text(dev, hint, -1, hint_x, y + text_dy, hint_size, theme.dim);

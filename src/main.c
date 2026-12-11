@@ -37,6 +37,8 @@
 //                             see file_picker.c); in the dialog,
 //                             Shift+Enter opens it in this pane instead, Ctrl+Enter in a
 //                             new pane to the right, Ctrl+Shift+Enter in one below
+//                             (The palette's "Open folder…" opens a whole folder in one
+//                             tab, with its tree on the left: see folder.c)
 //   Ctrl+P                    quick open: a recently read file, opened the same ways
 //                             (see history.c)
 //   Ctrl+Shift+T              reopen the last closed tab or pane, splits and all (again
@@ -1210,6 +1212,7 @@ static void book_offset_changed(const Reader *r); // after the tabs
 #include "links.c"
 #include "toolbar.c"
 #include "sidebar.c"
+#include "folder.c"
 #include "menu.c"
 #include "properties.c"
 #include "missing.c"
@@ -1232,9 +1235,10 @@ static void history_restore_book_offset(Reader *r);
 // wheel scrolls whichever pane is under the mouse. Ctrl+W closes the
 // focused pane, and the tab with its last pane.
 //
-// A tab whose only pane has no document (doc == nullptr) only exists
-// while the open dialog (or the system picker) the reader starts with,
-// when there's nothing to restore, is up.
+// A tab whose only pane has no document (doc == nullptr) is a folder's,
+// before a document is picked in it, or else only exists while the open
+// dialog (or the system picker) the reader starts with, when there's
+// nothing to restore, is up (tab_is_blank).
 //
 // mru[] lists tab indices from most to least recently used, for Ctrl+Tab.
 // While Ctrl is held, repeated Tabs walk further down it (cycle_pos) without
@@ -1268,6 +1272,7 @@ struct Pane {
 typedef struct {
     Pane *root;
     Pane *focus; // always a leaf
+    Folder *folder; // allocated; or nullptr: not a folder's tab (see folder.c)
 } Tab;
 
 static Tab  tabs[MAX_TABS];
@@ -1436,6 +1441,12 @@ static bool pane_has_doc(const Pane *p) {
     return pane_has_doc(p->child[0]) || pane_has_doc(p->child[1]);
 }
 
+// The tab the reader starts with when there's nothing to restore: no
+// document, and not a folder's either.
+static bool tab_is_blank(const Tab *t) {
+    return !t->folder && !pane_has_doc(t->root);
+}
+
 // Is `node` (a leaf or a split) in the tree under p?
 static bool pane_contains(const Pane *p, const Pane *node) {
     if (p == node) return true;
@@ -1467,6 +1478,7 @@ typedef struct {
     Reader *focus;   // the pane to focus when it's back, by its reader (a split
                      // moves the reader down a level: the pane holding it changes)
     int   tab_index; // a tab: where it was in the tab bar
+    Folder *folder;  // a tab: its folder, if it has one
     Pane *split;     // a pane: the split it was half of (nullptr for a tab)
     Pane *anchor;    // a pane: what took the split's place
     bool  more;      // undo the entry below this one too
@@ -1492,6 +1504,7 @@ static void closed_push(Closed c) {
     pane_put_away(c.gone);
     if (closed_count == CLOSED_MAX) {
         pane_free(closed[0].gone);
+        folder_free(closed[0].folder);
         free(closed[0].split);
         memmove(&closed[0], &closed[1], (CLOSED_MAX - 1) * sizeof(closed[0]));
         closed_count--;
@@ -1670,8 +1683,8 @@ static int tabs_add_blank(const Reader *like) {
 static void tabs_close(int i) {
     tabs_end_cycle();
     // A blank tab (the first dialog cancelled) has nothing to reopen.
-    if (pane_has_doc(tabs[i].root)) {
-        closed_push((Closed){ .gone = tabs[i].root, .focus = tabs[i].focus->reader, .tab_index = i });
+    if (!tab_is_blank(&tabs[i])) {
+        closed_push((Closed){ .gone = tabs[i].root, .focus = tabs[i].focus->reader, .tab_index = i, .folder = tabs[i].folder });
     } else {
         pane_free(tabs[i].root);
     }
@@ -1732,13 +1745,14 @@ static void tab_focus_reader(Tab *t, const Reader *r) {
 }
 
 // Put tree `root` back as tab `index` (or the last, if there are fewer
-// now), focus the pane showing `focus` and switch to it. Returns false if
-// there's no room.
-static bool tabs_insert(Pane *root, const Reader *focus, int index) {
+// now), with its folder (or nullptr), focus the pane showing `focus` and
+// switch to it. Returns false if there's no room.
+static bool tabs_insert(Pane *root, Folder *folder, const Reader *focus, int index) {
     if (tab_count == MAX_TABS) return false;
     int i = tab_count++;
     root->parent = nullptr;
-    tabs[i] = (Tab){ .root = root, .focus = pane_first_leaf(root) };
+    tabs[i] = (Tab){ .root = root, .focus = pane_first_leaf(root), .folder = folder };
+    if (folder) folder->drawn.drawn[0] = 0; // the theme may have changed meanwhile
     tab_focus_reader(&tabs[i], focus);
     mru[i] = i;
     tabs_move(i, SDL_min(index, i));
@@ -1760,14 +1774,14 @@ static bool tabs_reopen_closed(void) {
             p->sidebar.drawn[0] = 0;                // the theme may have changed meanwhile
         }
         if (!c.split) {
-            tabs_insert(c.gone, c.focus, c.tab_index);
+            tabs_insert(c.gone, c.folder, c.focus, c.tab_index);
             continue;
         }
         int t = 0;
         while (t < tab_count && !pane_contains(tabs[t].root, c.anchor)) t++;
         if (t == tab_count) {
             // Its place is gone (shouldn't happen: see above): a tab of its own.
-            if (!tabs_insert(c.gone, c.focus, tab_count)) { closed[closed_count++] = c; return true; }
+            if (!tabs_insert(c.gone, nullptr, c.focus, tab_count)) { closed[closed_count++] = c; return true; }
             continue;
         }
         // c.split goes back where anchor is now, with anchor and gone as its children.
@@ -1793,6 +1807,16 @@ static const char *tab_title(const Reader *r) {
 // The name in the tab bar and the window title: a missing document says so.
 static void tab_label(const Reader *r, char *out, size_t size) {
     snprintf(out, size, "%s%s", r->missing && !r->untried ? "Missing: " : "", tab_title(r));
+}
+
+// A tab's name in the tab bar: a folder's has the folder's name first.
+static void tab_bar_label(const Tab *t, char *out, size_t size) {
+    const Reader *r = t->focus->reader;
+    char label[512]; // (as much as any tab has room for)
+    tab_label(r, label, sizeof(label));
+    if (!t->folder)              snprintf(out, size, "%s", label);
+    else if (!reader_has_doc(r)) snprintf(out, size, "%s", folder_name(t->folder));
+    else                         snprintf(out, size, "%.255s: %s", folder_name(t->folder), label);
 }
 
 #include "session.c"
@@ -1898,16 +1922,18 @@ static bool tabs_open_path(const char *path) {
 
 // Open `path` (picked in the open dialog, quick open, the palette or the
 // system picker) where `where` says, next to the active tab's focused
-// pane: in a new tab, in a new pane beside it, or in it. A pane with no
-// document (the blank tab the reader starts with; not a missing one)
-// takes it in any case.
+// pane: in a new tab, in a new pane beside it, or in it. The blank tab the
+// reader starts with takes it in any case, and an empty pane in a folder's
+// tab if it isn't for a new tab.
 // The document starts at the default zoom, or where it was last left if
 // it was read before. On failure nothing changes and err says why.
 [[nodiscard]] static bool open_document(const char *path, enum open_where where, int divider, float min_size,
                                         char *err, size_t err_size) {
     Tab *t = &tabs[active_tab];
     Reader *here = t->focus->reader;
-    if (!reader_has_doc(here) || where == OPEN_HERE) return reader_open_here(here, path, err, err_size);
+    if (tab_is_blank(t) || where == OPEN_HERE || (!reader_has_doc(here) && where != OPEN_IN_NEW_TAB)) {
+        return reader_open_here(here, path, err, err_size);
+    }
 
     enum split how = where == OPEN_IN_SPLIT_DOWN ? SPLIT_H : SPLIT_V;
     if (where == OPEN_IN_NEW_TAB && tab_count == MAX_TABS) {
@@ -1981,7 +2007,6 @@ static bool tabs_open_path(const char *path) {
                 fprintf(stderr, "error: could not reload '%s': %s\n", wanted, err);
                 return false;
             }
-            p->sidebar.drawn[0] = 0; // its key has the document's address, which may be reused
         }
     }
     return true;
@@ -2013,6 +2038,20 @@ static void book_offset_changed(const Reader *r) {
 static bool wheel_is_touchpad(float dx, float dy) {
     float a = dx * 120.0f, b = dy * 120.0f;
     return SDL_fabsf(a - SDL_roundf(a)) > 0.004f || SDL_fabsf(b - SDL_roundf(b)) > 0.004f;
+}
+
+// How wide tab t's folder tree is, in output pixels: 0 if it has none, or
+// it's hidden. `width` is the setting, in logical pixels.
+static int tab_tree_width(const Tab *t, float width, int out_w, float pr) {
+    return t->folder && !t->folder->hidden ? sidebar_width(width, out_w, pr) : 0;
+}
+
+// Lay out tab t's panes in `area`: right of its folder tree, if it has one.
+// Returns the tree's width.
+static int tab_layout(Tab *t, SDL_Rect area, float tree_w, int divider, float pr) {
+    int w = tab_tree_width(t, tree_w, area.w, pr);
+    pane_layout(t->root, (SDL_Rect){ area.x + w, area.y, SDL_max(1, area.w - w), area.h }, divider);
+    return w;
 }
 
 int main(int argc, char **argv) {
@@ -2058,7 +2097,7 @@ int main(int argc, char **argv) {
     bool use_picker = file_picker_wanted(); // the system picker instead of the overlay (see file_picker.c)
 
     // Window size and maximized state come back from the last session.
-    SessionWindow win = { .normal_w = 800, .normal_h = 1000, .sidebar_w = SIDEBAR_W_PX };
+    SessionWindow win = { .normal_w = 800, .normal_h = 1000, .sidebar_w = SIDEBAR_W_PX, .tree_w = SIDEBAR_W_PX };
     session_load_window(&win);
     SDL_Rect usable;
     if (SDL_GetDisplayUsableBounds(SDL_GetPrimaryDisplay(), &usable) && usable.w > 0 && usable.h > 0) {
@@ -2157,6 +2196,10 @@ int main(int argc, char **argv) {
     float hb_grab = 0.0f;       // where on that thumb it was grabbed (output pixels from its left)
     bool  side_sb_dragging = false; // dragging the focused pane's sidebar scrollbar thumb
     float side_sb_grab = 0.0f;      // where on that thumb it was grabbed (output pixels from its top)
+    bool  tree_dragging = false;    // dragging the edge of the tab's folder tree to resize it
+    bool  tree_sb_dragging = false; // dragging its scrollbar thumb
+    float tree_sb_grab = 0.0f;      // where on that thumb it was grabbed (output pixels from its top)
+    StatusLabel pick_note = {};     // in a folder's tab with no document yet
     bool  panning = false;      // left button held after a press off the text: the page follows the mouse
     bool  pan_moved = false;    // and it has moved since (otherwise the release is a click)
     float pan_x = 0.0f, pan_y = 0.0f; // where the mouse was last frame (output pixels)
@@ -2170,6 +2213,7 @@ int main(int argc, char **argv) {
         if (tab->root != reopen_tried) {
             reopen_tried = tab->root;
             if (tab_reopen_missing(tab)) tab_bar.dirty = true;
+            if (tab->folder) folder_rescan(tab->folder); // it may have changed meanwhile
         }
 
         // Output size is in real pixels (differs from window size on HiDPI).
@@ -2186,14 +2230,15 @@ int main(int argc, char **argv) {
         }
         float pixel_ratio = window_w > 0 ? (float)out_w / (float)window_w : 1.0f;
 
-        // Top to bottom: tab bar, toolbar, then the panes. Each pane is its
+        // Top to bottom: tab bar, toolbar, then the panes, right of the
+        // folder tree if the tab has one (tree_w wide). Each pane is its
         // sidebar (if open), document view and scrollbar side by side (see
         // pane_geometry). bar_h is where the panes start.
         int tab_h   = tab_bar_height(pixel_ratio);
         int bar_h   = tab_h + toolbar_height(pixel_ratio);
         int divider = pane_divider_width(pixel_ratio);
         SDL_Rect panes_area = { 0, bar_h, out_w, SDL_max(1, out_h - bar_h) };
-        pane_layout(tab->root, panes_area, divider);
+        int tree_w = tab_layout(tab, panes_area, win.tree_w, divider, pixel_ratio);
         ToolbarLayout tl = toolbar_layout(out_w, (float)tab_h, pixel_ratio, tab->focus->reader->page_count,
                                           tab->focus->reader->is_pdf);
         float edge_grab    = SDL_roundf(SIDEBAR_EDGE_GRAB_PX * pixel_ratio);
@@ -2207,8 +2252,21 @@ int main(int argc, char **argv) {
         float abs_my = mouse_y * pixel_ratio;
         if (divider_dragging) {
             pane_drag_divider(divider_dragging, abs_mx, abs_my, divider, pane_min);
-            pane_layout(tab->root, panes_area, divider);
+            tree_w = tab_layout(tab, panes_area, win.tree_w, divider, pixel_ratio);
         }
+        // Dragging the folder tree's edge or scrollbar: the same.
+        Folder *folder = tab->folder;
+        if (tree_dragging) {
+            win.tree_w = sidebar_clamp_width(abs_mx / pixel_ratio, window_w);
+            tree_w = tab_layout(tab, panes_area, win.tree_w, divider, pixel_ratio);
+        }
+        if (tree_sb_dragging && tree_w > 0) {
+            SDL_FRect strip;
+            ScrollbarGeometry g = list_scrollbar(folder->scroll, folder->visible_count, 0, bar_h, tree_w, panes_area.h,
+                                                 pixel_ratio, &strip);
+            if (g.scrollable) folder->scroll = scrollbar_scroll_at(g, abs_my - tree_sb_grab);
+        }
+        if (folder) folder_update(folder, tab->focus->reader->path, (float)panes_area.h, pixel_ratio);
         // Dragging a tab: once the mouse is over another tab's place, the
         // dragged tab moves there (and the ones in between shift over).
         if (tab_drag >= 0) {
@@ -2299,10 +2357,20 @@ int main(int argc, char **argv) {
         // What the mouse is over, unless a drag owns it: a divider, or a
         // pane and the part of it (sidebar, its edge, view, scrollbars).
         bool dragging = reader->selecting || panning || sb_dragging || hb_dragging || side_sb_dragging || side_dragging ||
-                        divider_dragging || tab_drag >= 0;
+                        tree_sb_dragging || tree_dragging || divider_dragging || tab_drag >= 0;
         bool mouse_free = !dragging && !open_dialog.active && !props.active && !menu.open && !palette.open;
-        Pane *hover_divider = mouse_free ? pane_divider_at(tab->root, abs_mx, abs_my, divider_grab) : nullptr;
-        Pane *hover = mouse_free && !hover_divider ? pane_at(tab->root, abs_mx, abs_my) : nullptr;
+        // The folder tree's edge and scrollbar go before the pane's beside it.
+        bool over_tree_edge = false, over_tree_thumb = false;
+        if (mouse_free && tree_w > 0 && abs_my >= (float)bar_h) {
+            SDL_FRect strip;
+            ScrollbarGeometry g = list_scrollbar(folder->scroll, folder->visible_count, 0, bar_h, tree_w, panes_area.h,
+                                                 pixel_ratio, &strip);
+            bool over_bar = g.scrollable && point_in_frect(abs_mx, abs_my, strip);
+            over_tree_thumb = over_bar && abs_my >= g.thumb_pos && abs_my < g.thumb_pos + g.thumb_len;
+            over_tree_edge = !over_bar && SDL_fabsf(abs_mx - (float)tree_w) <= edge_grab;
+        }
+        Pane *hover_divider = mouse_free && !over_tree_edge ? pane_divider_at(tab->root, abs_mx, abs_my, divider_grab) : nullptr;
+        Pane *hover = mouse_free && !hover_divider && !over_tree_edge ? pane_at(tab->root, abs_mx, abs_my) : nullptr;
         PaneGeometry hg = hover ? pane_geometry(hover, win.sidebar_w, pixel_ratio) : (PaneGeometry){};
         bool over_scrollbar = hover && abs_mx >= (float)hg.sb_x && abs_my < (float)(hg.view.y + hg.view.h);
         bool over_hbar = hover && hg.hb_h > 0 && abs_my >= (float)hg.hb_y &&
@@ -2442,7 +2510,7 @@ int main(int argc, char **argv) {
                            point_in_frect(abs_mx, abs_my, tl.zoom_box) ||
                            point_in_frect(abs_mx, abs_my, tl.search_box));
         const Pane *divider_shown = divider_dragging ? divider_dragging : hover_divider;
-        SDL_Cursor *want = (over_side_edge || side_dragging) ? cursor_resize
+        SDL_Cursor *want = (over_side_edge || side_dragging || over_tree_edge || tree_dragging) ? cursor_resize
                          : divider_shown ? (divider_shown->split == SPLIT_V ? cursor_resize : cursor_resize_ns)
                          : panning ? cursor_move
                          : hover_link ? cursor_hand
@@ -2457,8 +2525,10 @@ int main(int argc, char **argv) {
         if (reader->doc) {
             snprintf(title, sizeof(title), "%s  [%d / %d]  %d%%", tab_title(reader), reader_current_page(reader) + 1,
                      reader->page_count, zoom_percent(reader->zoom));
-        } else {
+        } else if (reader->missing) {
             tab_label(reader, title, sizeof(title));
+        } else {
+            tab_bar_label(tab, title, sizeof(title)); // a folder's name
         }
         if (strcmp(title, shown_title) != 0) {
             memcpy(shown_title, title, sizeof(title));
@@ -2501,11 +2571,21 @@ int main(int argc, char **argv) {
             }
         }
         pane_draw_dividers(renderer, tab->root, divider_dragging);
+        if (tree_w > 0) {
+            folder_draw(folder, renderer, reader->path, 0, bar_h, tree_w, panes_area.h, pixel_ratio,
+                        tree_dragging, over_tree_thumb, tree_sb_dragging);
+        }
+        if (folder && !reader_has_doc(reader)) {
+            const char *text = "Click a document in the folder to open it here";
+            int max_w = SDL_max(1, fg.view.w), w = status_label_width(text, max_w, pixel_ratio);
+            status_label_draw(&pick_note, renderer, text, fg.view.x + SDL_max(0, (fg.view.w - w) / 2),
+                              fg.view.y + fg.view.h / 3, max_w, pixel_ratio);
+        }
         {
             static char labels[MAX_TABS][PATH_MAX];
             const char *titles[MAX_TABS];
             for (int i = 0; i < tab_count; i++) {
-                tab_label(tabs[i].focus->reader, labels[i], sizeof(labels[i]));
+                tab_bar_label(&tabs[i], labels[i], sizeof(labels[i]));
                 titles[i] = labels[i];
             }
             tab_bar_draw(&tab_bar, renderer, out_w, pixel_ratio, titles, tab_count, active_tab);
@@ -2580,7 +2660,8 @@ int main(int argc, char **argv) {
             if (tab_count == 0) break;
             // An earlier event may have switched tabs, focus or split a pane.
             tab = &tabs[active_tab];
-            pane_layout(tab->root, panes_area, divider);
+            tree_w = tab_layout(tab, panes_area, win.tree_w, divider, pixel_ratio);
+            folder = tab->folder;
             focus  = tab->focus;
             reader = focus->reader;
             fg = pane_geometry(focus, win.sidebar_w, pixel_ratio);
@@ -2644,14 +2725,14 @@ int main(int argc, char **argv) {
                 case OPEN_ACTION_NONE: break;
                 case OPEN_ACTION_CLOSE:
                     open_dialog_end(&open_dialog);
-                    if (!reader_has_doc(reader)) tabs_close(active_tab); // the blank tab started with: quit
+                    if (tab_is_blank(tab)) tabs_close(active_tab); // the blank tab started with: quit
                     break;
                 case OPEN_ACTION_TOGGLE_RECENT:
-                    if (open_dialog.recent_mode && use_picker) {
+                    if (open_dialog.recent_mode && !open_dialog.in_folder && use_picker) {
                         // Ctrl+P back from recent files: the system picker takes over.
                         open_dialog_end(&open_dialog);
                         file_picker_begin(window, open_dialog.doc_path);
-                    } else if (open_dialog.recent_mode) {
+                    } else if (open_dialog.recent_mode && !open_dialog.in_folder) {
                         open_dialog_begin(&open_dialog, open_dialog.doc_path);
                     } else {
                         static const char *recent[HISTORY_MAX_FILES];
@@ -2683,7 +2764,7 @@ int main(int argc, char **argv) {
                     char *msg = e.user.data1;
                     if (strstr(msg, "open ") && open_dialog.active) {
                         open_dialog_end(&open_dialog);
-                        if (!reader_has_doc(reader)) tabs_close(active_tab);
+                        if (tab_is_blank(tab)) tabs_close(active_tab);
                     }
                     single_instance_handle(window, msg);
                     free(msg);
@@ -2693,6 +2774,9 @@ int main(int argc, char **argv) {
                     if (file_picker_handle(window, e.user.data1, divider, pane_min)) described_link = nullptr; // the old document's links may be gone
                     tab_bar.dirty = true;
                 }
+                break;
+            case SDL_EVENT_WINDOW_FOCUS_GAINED:
+                if (folder) folder_rescan(folder); // files may have come or gone meanwhile
                 break;
             case SDL_EVENT_SYSTEM_THEME_CHANGED: theme_check = true; break;
             case SDL_EVENT_TEXT_INPUT:
@@ -2731,6 +2815,11 @@ int main(int argc, char **argv) {
                 float wx, wy;
                 SDL_GetMouseState(&wx, &wy);
                 float px = wx * pixel_ratio, py = wy * pixel_ratio;
+                if (px < (float)tree_w && py >= (float)bar_h) {
+                    folder->scroll = list_clamp_scroll(folder->scroll - e.wheel.y * 3.0f, folder->visible_count,
+                                                       (float)panes_area.h, pixel_ratio);
+                    break;
+                }
                 Pane *p = pane_at(tab->root, px, py);
                 if (!p) p = focus;
                 Reader *r = p->reader;
@@ -2933,6 +3022,53 @@ int main(int argc, char **argv) {
                     break;
                 }
 
+                // The folder tree: its scrollbar and edge as a sidebar's
+                // (below), then its rows.
+                if (tree_w > 0) {
+                    SDL_FRect strip;
+                    ScrollbarGeometry g = list_scrollbar(folder->scroll, folder->visible_count, 0, bar_h, tree_w,
+                                                         panes_area.h, pixel_ratio, &strip);
+                    bool on_bar = g.scrollable && point_in_frect(bx, by, strip);
+                    bool on_edge = !on_bar && SDL_fabsf(bx - (float)tree_w) <= edge_grab;
+                    if (on_bar && e.button.button == SDL_BUTTON_LEFT) {
+                        bool on_thumb = by >= g.thumb_pos && by < g.thumb_pos + g.thumb_len;
+                        tree_sb_grab = on_thumb ? by - g.thumb_pos : g.thumb_len / 2.0f;
+                        if (!on_thumb) folder->scroll = scrollbar_scroll_at(g, by - tree_sb_grab);
+                        tree_sb_dragging = true;
+                        SDL_CaptureMouse(true);
+                        break;
+                    }
+                    if (on_edge && e.button.button == SDL_BUTTON_LEFT) {
+                        tree_dragging = true;
+                        SDL_CaptureMouse(true);
+                        break;
+                    }
+                    if (bx < (float)tree_w) {
+                        TreeNode *node = e.button.button == SDL_BUTTON_LEFT && !on_bar
+                                       ? folder_node_at(folder, by - (float)bar_h, pixel_ratio) : nullptr;
+                        char path[PATH_MAX];
+                        if (!node || !folder_node_path(folder, node, path, sizeof(path))) break;
+                        if (node->is_dir) {
+                            folder_toggle(folder, node);
+                            break;
+                        }
+                        SDL_Keymod mod = SDL_GetModState();
+                        enum open_where where = (mod & SDL_KMOD_CTRL) ? open_where_for(mod) : OPEN_HERE;
+                        if (where == OPEN_HERE && reader->doc && strcmp(reader->path, path) == 0) break; // it's open here
+                        char err[512] = "";
+                        if (open_document(path, where, divider, pane_min, err, sizeof(err))) {
+                            toolbar.drawn[0] = 0; // its key has the document's address, which may be reused
+                            described_link = nullptr;
+                            tab_bar.dirty = true;
+                        } else {
+                            fprintf(stderr, "error: could not open '%s': %s\n", path, err);
+                            snprintf(notice_text, sizeof(notice_text), "Could not open %.45s", node->name);
+                            notice_until = SDL_GetTicks() + NOTICE_MS;
+                        }
+                        break;
+                    }
+                }
+
                 // Panes from here on. A divider: drag it.
                 Pane *d = pane_divider_at(tab->root, bx, by, divider_grab);
                 if (d) {
@@ -3066,6 +3202,10 @@ int main(int argc, char **argv) {
                 }
                 if (e.button.button == SDL_BUTTON_LEFT && side_dragging) {
                     side_dragging = false;
+                    SDL_CaptureMouse(false);
+                }
+                if (e.button.button == SDL_BUTTON_LEFT && (tree_dragging || tree_sb_dragging)) {
+                    tree_dragging = tree_sb_dragging = false;
                     SDL_CaptureMouse(false);
                 }
                 if (e.button.button == SDL_BUTTON_LEFT && side_sb_dragging) {
@@ -3209,7 +3349,7 @@ int main(int argc, char **argv) {
             case CMD_NONE: break;
             case CMD_PALETTE:
                 toolbar_end_edit(&toolbar);
-                palette_begin(&palette, reader, tab->root->split != SPLIT_NONE, tab_count, fg.hb_h > 0);
+                palette_begin(&palette, reader, folder, tab->root->split != SPLIT_NONE, tab_count, fg.hb_h > 0);
                 // Alt+X's text event, if the desktop sends one, isn't typed into it.
                 if (e.type == SDL_EVENT_KEY_DOWN && event_key(&e) == SDLK_X) palette.skip_text = "x";
                 break;
@@ -3220,6 +3360,18 @@ int main(int argc, char **argv) {
                 if (use_picker) file_picker_begin(window, reader->path);
                 else open_dialog_begin(&open_dialog, reader->path);
                 break;
+            case CMD_OPEN_FOLDER: file_picker_begin_folder(window, reader->path); break;
+            case CMD_OPEN_RECENT_FOLDER: tabs_open_folder(window, palette.result.path); break;
+            case CMD_FIND_IN_FOLDER: {
+                if (!folder) break;
+                FolderFiles files = folder_files(folder);
+                open_dialog_begin_in_folder(&open_dialog, reader->path, folder_name(folder), files.partial,
+                                            (const char **)files.paths.base, (const char **)files.shown.base, files.count);
+                arena_release(&files.paths);
+                arena_release(&files.shown);
+                arena_release(&files.text);
+            } break;
+            case CMD_FOLDER_TREE: if (folder) folder->hidden = !folder->hidden; break;
             case CMD_QUICK_OPEN: {
                 static const char *recent[HISTORY_MAX_FILES];
                 int n = history_recent(recent, HISTORY_MAX_FILES, reader->doc ? reader->path : nullptr);
@@ -3349,6 +3501,8 @@ int main(int argc, char **argv) {
                 hb_dragging = false;
                 side_sb_dragging = false;
                 side_dragging = false;
+                tree_sb_dragging = false;
+                tree_dragging = false;
                 panning = false;
                 divider_dragging = nullptr;
                 toolbar_end_edit(&toolbar);
@@ -3378,6 +3532,7 @@ int main(int argc, char **argv) {
                 palette.dirty = true;
             }
             for (int i = 0; i < tab_count; i++) {
+                if (c.ui && tabs[i].folder) tabs[i].folder->drawn.drawn[0] = 0;
                 for (Pane *p = pane_first_leaf(tabs[i].root); p; p = pane_next_leaf(p)) {
                     if (c.doc) p->reader->render_gen++; // shown in the old colors until redone
                     if (c.ui) p->sidebar.drawn[0] = 0;

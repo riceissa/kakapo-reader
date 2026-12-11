@@ -18,6 +18,11 @@
 // and the others aren't opened until their tab is switched to (see
 // Reader.untried), so picking a whole folder's worth costs little.
 //
+// The palette's "Open folder…" shows the picker for a folder instead, in
+// the sandbox or not. The folder picked gets a tab with its tree (see
+// folder.c), and the palette lists it from then on. In the sandbox that
+// gives the reader the folder and everything in it, for good.
+//
 // The picker doesn't block: the reader keeps running, and the answer comes
 // back as a FILE_PICKER_EVENT.
 
@@ -25,6 +30,7 @@ static Uint32 FILE_PICKER_EVENT; // event.user.data1 = the files picked (malloc'
 
 static struct {
     bool active; // a picker is up
+    bool for_folder; // to pick a folder, not files
     char folder[PATH_MAX]; // where the dialog starts (SDL may read it until the answer)
     // Up for file_picker_regrant: the missing reader to bring back, its
     // path, and the real path of its file.
@@ -59,16 +65,22 @@ static void SDLCALL file_picker_done(void *userdata, const char *const *files, i
     if (!SDL_PushEvent(&e)) file_picker_free(paths);
 }
 
-// Show the picker, starting in the folder of `near` (a path, or empty), to
-// pick one file or, with `many`, any number. Does nothing if one is
-// already up.
-static void file_picker_show(SDL_Window *window, const char *near, bool many) {
-    if (file_picker.active) return;
+// About to show a picker, starting in the folder of `near` (a path, or
+// empty). False if one is already up.
+static bool file_picker_start(const char *near) {
+    if (file_picker.active) return false;
     file_picker.active = true;
     snprintf(file_picker.folder, sizeof(file_picker.folder), "%s", near);
     char *slash = strrchr(file_picker.folder, '/');
     if (slash) slash[1] = 0;
     else file_picker.folder[0] = 0;
+    return true;
+}
+
+// Show the picker, starting in the folder of `near`, to pick one file or,
+// with `many`, any number. Does nothing if one is already up.
+static void file_picker_show(SDL_Window *window, const char *near, bool many) {
+    if (!file_picker_start(near)) return;
 
     // What register_document_handlers opens. Markdown only if this MuPDF
     // has it: it came in 1.28, and a build can leave it out. (SDL reads
@@ -88,6 +100,48 @@ static void file_picker_show(SDL_Window *window, const char *near, bool many) {
 
 static void file_picker_begin(SDL_Window *window, const char *near) {
     file_picker_show(window, near, true);
+}
+
+// Show the picker for a folder, starting in the folder of document `near`.
+static void file_picker_begin_folder(SDL_Window *window, const char *near) {
+    char host[PATH_MAX]; // not the portal's folder for it, which has just that file
+    if (!file_picker_start(portal_host_path(near, host, sizeof(host)) ? host : near)) return;
+    file_picker.for_folder = true;
+    SDL_ShowOpenFolderDialog(file_picker_done, nullptr, window,
+                             file_picker.folder[0] ? file_picker.folder : nullptr, false);
+}
+
+// Open folder `path` in a tab of its own (see folder.c), or switch to its
+// tab if it has one, and remember it for the palette. The blank tab the
+// reader starts with becomes the folder's.
+static void tabs_open_folder(SDL_Window *window, const char *path) {
+    const char *err = !path_is_one_line(path) ? "Folder names with line breaks aren't supported."
+                    : strlen(path) >= PATH_MAX ? "Its path is too long." : nullptr;
+    Folder *f = folder_new(path);
+    int i = 0;
+    while (i < tab_count && !(tabs[i].folder && strcmp(tabs[i].folder->path, f->path) == 0)) i++;
+    if (!err && i == tab_count) {
+        const Reader defaults = { .zoom = ZOOM_DEFAULT };
+        bool blank = tab_count > 0 && tab_is_blank(&tabs[active_tab]);
+        i = blank ? active_tab : tabs_add_blank(tab_count > 0 ? tabs[active_tab].focus->reader : &defaults);
+        if (i >= 0) {
+            tabs[i].folder = f;
+            f = nullptr;
+        } else {
+            err = "There are too many tabs open.";
+        }
+    }
+    if (err) {
+        fprintf(stderr, "error: could not open folder '%s': %s\n", path, err);
+        char msg[PATH_MAX + 600];
+        snprintf(msg, sizeof(msg), "Could not open %.*s:\n%s", PATH_MAX, path, err);
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Could not open folder", msg, window);
+    } else {
+        tabs_activate(i);
+        history_remember_folder(tabs[i].folder->path);
+        history_save();
+    }
+    folder_free(f);
 }
 
 // Ctrl+R / F5 on missing reader r, whose file came through the document
@@ -138,7 +192,7 @@ static bool file_picker_regranted(const char *path) {
 static bool file_picker_open_many(SDL_Window *window, char **paths) {
     const Reader defaults = { .zoom = ZOOM_DEFAULT };
     const Reader *like = tab_count > 0 ? tabs[active_tab].focus->reader : &defaults;
-    bool blank = tab_count > 0 && !reader_has_doc(like);
+    bool blank = tab_count > 0 && tab_is_blank(&tabs[active_tab]);
     int first = -1, bad_names = 0, no_room = 0;
     for (int k = 0; paths[k]; k++) {
         if (!path_is_one_line(paths[k])) { // the session couldn't keep it
@@ -179,12 +233,19 @@ static bool file_picker_open_many(SDL_Window *window, char **paths) {
 static bool file_picker_handle(SDL_Window *window, char **paths, int divider, float min_size) {
     file_picker.active = false;
     const char *path = paths ? paths[0] : nullptr;
+    bool for_folder = file_picker.for_folder;
+    file_picker.for_folder = false;
+    if (for_folder && path) {
+        tabs_open_folder(window, path);
+        file_picker_free(paths);
+        return false;
+    }
     if (file_picker.regrant && path && file_picker_regranted(path)) {
         file_picker_free(paths);
         return true;
     }
     file_picker.regrant = nullptr;
-    bool blank = tab_count > 0 && !reader_has_doc(tabs[active_tab].focus->reader);
+    bool blank = tab_count > 0 && tab_is_blank(&tabs[active_tab]);
     bool opened = false;
     if (!path) {
         // Cancelled, like Esc in the overlay: the blank tab started with goes.

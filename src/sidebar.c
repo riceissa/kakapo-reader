@@ -21,6 +21,7 @@ constexpr float SIDEBAR_MIN_W_PX = 120.0f;
 constexpr float SIDEBAR_MIN_VIEW_PX = 200.0f; // always leave this much for the document
 constexpr float SIDEBAR_EDGE_GRAB_PX = 4.0f;  // how close to the edge counts as grabbing it
 constexpr float SIDEBAR_ROW_PX   = 24.0f;
+constexpr int   SIDEBAR_MAX_ROWS = 1024;   // in view at once (more than any screen has)
 constexpr float SIDEBAR_INDENT   = 14.0f;
 constexpr float SIDEBAR_FONT_PX  = 13.0f;
 constexpr float SIDEBAR_HEADING_GAP_PT = 12.0f; // land a little above a heading
@@ -139,18 +140,31 @@ static int sidebar_rows_fit(float h, float pr) {
     return (int)(h / SDL_roundf(SIDEBAR_ROW_PX * pr));
 }
 
-static void sidebar_clamp_scroll(Reader *r, float h, float pr) {
-    float max_scroll = (float)SDL_max(0, r->outline_visible_count - sidebar_rows_fit(h, pr));
-    r->outline_scroll = SDL_clamp(r->outline_scroll, 0.0f, max_scroll);
+// How many rows can be in view, with one cut off at each end.
+static int sidebar_rows_shown(float h, float pr) {
+    return SDL_min(sidebar_rows_fit(h, pr) + 2, SIDEBAR_MAX_ROWS);
 }
 
-// The scrollbar of a sidebar at (x, y), w x h output pixels, scrolling by
-// rows, and its strip in *strip. Not scrollable when every row fits.
-static ScrollbarGeometry sidebar_scrollbar(const Reader *r, int x, int y, int w, int h, float pr, SDL_FRect *strip) {
+// The outline and a folder's tree (folder.c) are both lists of rows that
+// scroll by rows: `count` of them, the first in view being `scroll`.
+static float list_clamp_scroll(float scroll, int count, float h, float pr) {
+    return SDL_clamp(scroll, 0.0f, (float)SDL_max(0, count - sidebar_rows_fit(h, pr)));
+}
+
+// The scrollbar of a list at (x, y), w x h output pixels, and its strip in
+// *strip. Not scrollable when every row fits.
+static ScrollbarGeometry list_scrollbar(float scroll, int count, int x, int y, int w, int h, float pr, SDL_FRect *strip) {
     int line = SDL_max(1, (int)pr), sb_w = scrollbar_width(pr);
     *strip = (SDL_FRect){ (float)(x + w - line - sb_w), (float)y, (float)sb_w, (float)h };
-    return scrollbar_axis(r->outline_scroll, (float)sidebar_rows_fit((float)h, pr), (float)r->outline_visible_count,
-                          (float)y, (float)h, pr);
+    return scrollbar_axis(scroll, (float)sidebar_rows_fit((float)h, pr), (float)count, (float)y, (float)h, pr);
+}
+
+static void sidebar_clamp_scroll(Reader *r, float h, float pr) {
+    r->outline_scroll = list_clamp_scroll(r->outline_scroll, r->outline_visible_count, h, pr);
+}
+
+static ScrollbarGeometry sidebar_scrollbar(const Reader *r, int x, int y, int w, int h, float pr, SDL_FRect *strip) {
+    return list_scrollbar(r->outline_scroll, r->outline_visible_count, x, y, w, h, pr, strip);
 }
 
 static void sidebar_scroll(Reader *r, float rows, float h, float pr) {
@@ -193,10 +207,20 @@ static void pixmap_fill_triangle(fz_pixmap *pix, float cx, float cy, float size,
     }
 }
 
-// The list, without its scrollbar (drawn over it by sidebar_draw), which
-// takes the last `bar_w` pixels before the divider.
-static void sidebar_render(Sidebar *sb, SDL_Renderer *renderer, Reader *r, int w, int h, float pr, int current,
-                           int bar_w, bool dragging) {
+// A row as it's drawn.
+typedef struct {
+    const char *title;
+    int  depth;
+    bool expandable, open; // has a triangle, and which way it points
+    bool current; // highlighted
+    bool dim;
+} SidebarRow;
+
+// The rows in view, from y0 down, without the scrollbar (drawn over them
+// by sidebar_draw_rows), which takes the last `bar_w` pixels before the
+// divider. `note` is shown instead if there are no rows (or nullptr).
+static void sidebar_render(Sidebar *sb, SDL_Renderer *renderer, const SidebarRow *rows, int count, float y0,
+                           const char *note, int w, int h, float pr, int bar_w, bool dragging) {
     fz_context *ctx = ui.ctx;
     float size   = SIDEBAR_FONT_PX * pr;
     float row_h  = SDL_roundf(SIDEBAR_ROW_PX * pr);
@@ -215,35 +239,27 @@ static void sidebar_render(Sidebar *sb, SDL_Renderer *renderer, Reader *r, int w
         pixmap_fill_rect(pix, w - (dragging ? 2 * line : line), 0, dragging ? 2 * line : line, h,
                          dragging ? theme.accent : theme.border);
 
-        int first = (int)SDL_floorf(r->outline_scroll);
-        float y0 = -(r->outline_scroll - (float)first) * row_h;
-        int rows = sidebar_rows_fit((float)h, pr) + 2;
-
-        for (int k = 0; k < rows && first + k < r->outline_visible_count; k++) {
-            int i = r->outline_visible[first + k];
-            const OutlineItem *it = &r->outline[i];
+        for (int k = 0; k < count; k++) {
+            const SidebarRow *row = &rows[k];
             float y = y0 + k * row_h;
-            if (i == current) pixmap_fill_rect(pix, 0, (int)y, w - line, (int)row_h, theme.selected);
-            if (it->end > i + 1) {
+            if (row->current) pixmap_fill_rect(pix, 0, (int)y, w - line, (int)row_h, theme.selected);
+            if (row->expandable) {
                 float tri = SDL_roundf(7.0f * pr);
-                pixmap_fill_triangle(pix, pad + it->depth * indent + indent / 2.0f, y + row_h / 2.0f, tri, it->open, theme.dim);
+                pixmap_fill_triangle(pix, pad + row->depth * indent + indent / 2.0f, y + row_h / 2.0f, tri, row->open, theme.dim);
             }
         }
 
         dev = fz_new_draw_device(ctx, fz_identity, pix);
-        if (!r->doc) {
-            // Blank tab: nothing to show.
-        } else if (r->outline_count == 0) {
-            ui_draw_text(dev, "No table of contents", -1, pad * 2.0f, row_h * 0.5f + size * 0.35f + pad, size, theme.dim);
+        if (count == 0 && note) {
+            ui_draw_text(dev, note, -1, pad * 2.0f, row_h * 0.5f + size * 0.35f + pad, size, theme.dim);
         }
-        for (int k = 0; k < rows && first + k < r->outline_visible_count; k++) {
-            int i = r->outline_visible[first + k];
-            const OutlineItem *it = &r->outline[i];
-            float x = pad + (it->depth + 1) * indent + SDL_roundf(2.0f * pr);
+        for (int k = 0; k < count; k++) {
+            const SidebarRow *row = &rows[k];
+            float x = pad + (row->depth + 1) * indent + SDL_roundf(2.0f * pr);
             char label[512];
-            ui_ellipsize(label, sizeof(label), it->title, (float)(w - bar_w) - x - pad, size);
-            uint32_t color = it->page < 0 ? theme.dim : theme.text;
-            ui_draw_text(dev, label, -1, x, y0 + k * row_h + row_h * 0.5f + size * 0.35f, size, color);
+            ui_ellipsize(label, sizeof(label), row->title, (float)(w - bar_w) - x - pad, size);
+            ui_draw_text(dev, label, -1, x, y0 + k * row_h + row_h * 0.5f + size * 0.35f, size,
+                         row->dim ? theme.dim : theme.text);
         }
         fz_close_device(ctx, dev);
         ui_upload(renderer, pix, &sb->texture, &sb->tex_w, &sb->tex_h);
@@ -258,32 +274,54 @@ static void sidebar_render(Sidebar *sb, SDL_Renderer *renderer, Reader *r, int w
     }
 }
 
-// Draw the sidebar for reader r at (x, y), w x h output pixels. `dragging`
+// Draw a list at (x, y), w x h output pixels: rows[0 .. count-1] are those
+// in view, starting with row number floor(scroll) of `total`. `dragging`
 // is its edge being dragged; bar_hover and bar_dragging are its
 // scrollbar's thumb under the mouse or being dragged.
-static void sidebar_draw(Sidebar *sb, SDL_Renderer *renderer, Reader *r, int x, int y, int w, int h, float pr,
-                         bool dragging, bool bar_hover, bool bar_dragging) {
+static void sidebar_draw_rows(Sidebar *sb, SDL_Renderer *renderer, const SidebarRow *rows, int count,
+                              float scroll, int total, const char *note, int x, int y, int w, int h, float pr,
+                              bool dragging, bool bar_hover, bool bar_dragging) {
     if (w < 1 || h < 1) return;
-    outline_load(r);
-    sidebar_clamp_scroll(r, (float)h, pr);
-    int current = outline_current(r);
     SDL_FRect strip;
-    ScrollbarGeometry bar = sidebar_scrollbar(r, x, y, w, h, pr, &strip);
+    ScrollbarGeometry bar = list_scrollbar(scroll, total, x, y, w, h, pr, &strip);
     int bar_w = bar.scrollable ? (int)strip.w : 0;
+    float part = scroll - SDL_floorf(scroll); // of the first row, above the top
 
-    // Redraw only when something shown changed. The visible-row signature
-    // catches expand/collapse.
+    // Redraw only when something shown changed.
     unsigned sig = 2166136261u;
-    for (int k = 0; k < r->outline_visible_count; k++) sig = (sig ^ (unsigned)r->outline_visible[k]) * 16777619u;
+    for (int k = 0; k < count; k++) {
+        const SidebarRow *row = &rows[k];
+        for (const char *c = row->title; *c; c++) sig = (sig ^ (unsigned char)*c) * 16777619u;
+        unsigned rest = (unsigned)row->depth << 4 | row->expandable << 3 | row->open << 2 | row->current << 1 | row->dim;
+        sig = (sig ^ (rest + 256u)) * 16777619u;
+    }
     char key[sizeof(sb->drawn)];
-    snprintf(key, sizeof(key), "%p %d %d %.3f %.3f %d %d %u %d", (void *)r->doc, w, h, pr, r->outline_scroll,
-             current, r->outline_visible_count, sig, dragging);
+    snprintf(key, sizeof(key), "%d %d %.3f %.3f %d %d %u %d %s", w, h, pr, part, bar_w, count, sig, dragging, note ? note : "");
     if (strcmp(key, sb->drawn) != 0 || !sb->texture) {
-        sidebar_render(sb, renderer, r, w, h, pr, current, bar_w, dragging);
+        sidebar_render(sb, renderer, rows, count, -part * SDL_roundf(SIDEBAR_ROW_PX * pr), note, w, h, pr, bar_w, dragging);
         memcpy(sb->drawn, key, sizeof(key));
     }
     if (!sb->texture) return;
     SDL_Rect dst = { x, y, w, h };
     draw_texture(renderer, sb->texture, dst);
     if (bar.scrollable) scrollbar_draw(renderer, bar, false, strip.x, strip.w, pr, bar_hover, bar_dragging);
+}
+
+// Draw the table of contents of reader r (see sidebar_draw_rows).
+static void sidebar_draw(Sidebar *sb, SDL_Renderer *renderer, Reader *r, int x, int y, int w, int h, float pr,
+                         bool dragging, bool bar_hover, bool bar_dragging) {
+    outline_load(r);
+    sidebar_clamp_scroll(r, (float)h, pr);
+    int current = outline_current(r);
+    static SidebarRow rows[SIDEBAR_MAX_ROWS];
+    int first = (int)SDL_floorf(r->outline_scroll), count = 0;
+    for (int k = first; k < r->outline_visible_count && count < sidebar_rows_shown((float)h, pr); k++) {
+        int i = r->outline_visible[k];
+        const OutlineItem *it = &r->outline[i];
+        rows[count++] = (SidebarRow){ .title = it->title, .depth = it->depth, .expandable = it->end > i + 1,
+                                      .open = it->open, .current = i == current, .dim = it->page < 0 };
+    }
+    const char *note = r->doc && r->outline_count == 0 ? "No table of contents" : nullptr; // (blank tab: nothing to show)
+    sidebar_draw_rows(sb, renderer, rows, count, r->outline_scroll, r->outline_visible_count, note, x, y, w, h, pr,
+                      dragging, bar_hover, bar_dragging);
 }

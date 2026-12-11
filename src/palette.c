@@ -18,7 +18,8 @@
 //
 // With a number typed (alone, or after something like "page" or "go
 // to"), the first entry is "Go to page N". After the commands come the
-// recently read files, matched by name (or anywhere in the path), which
+// folders opened with "Open folder…" (picking one opens it again, or
+// switches to its tab: tabs_open_folder), then the recently read files, matched by name (or anywhere in the path), which
 // open as Quick open's (Ctrl+P) do: in a new tab, or with Shift+Enter in
 // this pane, Ctrl+Enter in a new pane to the right, Ctrl+Shift+Enter below.
 //
@@ -44,7 +45,8 @@ constexpr int   PALETTE_MAX_RECENT   = 200;    // recent files listed
 enum command : int {
     CMD_NONE,
     CMD_PALETTE,
-    CMD_OPEN, CMD_QUICK_OPEN, CMD_NEW_TAB,
+    CMD_OPEN, CMD_OPEN_FOLDER, CMD_QUICK_OPEN, CMD_NEW_TAB,
+    CMD_FIND_IN_FOLDER, CMD_FOLDER_TREE, // in a folder's tab
     CMD_CLOSE_PANE, // Ctrl+W: the pane, or with its tab's last pane the tab, or with the last tab, quit
     CMD_CLOSE_OTHER_PANES, CMD_CLOSE_TAB, CMD_REOPEN_CLOSED,
     CMD_SPLIT_RIGHT, CMD_SPLIT_DOWN,
@@ -66,6 +68,7 @@ enum command : int {
     // Palette entries that carry an argument.
     CMD_GOTO_PAGE_N,   // PaletteItem.page
     CMD_OPEN_RECENT_FILE, // PaletteItem.path
+    CMD_OPEN_RECENT_FOLDER, // same
     CMD_COUNT,
 };
 
@@ -80,6 +83,14 @@ typedef struct {
 static const CommandInfo COMMANDS[CMD_COUNT] = {
     [CMD_OPEN]              = { "Open file…",           "Ctrl+O",
                                 "load, browse, choose file, document, pdf, epub" },
+    [CMD_OPEN_FOLDER]       = { "Open folder…",         "",
+                                "browse folder, choose folder, directory, library, give access, allow folder, add folder" },
+    [CMD_FIND_IN_FOLDER]    = { "Find file in folder…", "",
+                                "open file in folder, go to file, search folder, list files, all files" },
+    [CMD_FOLDER_TREE]       = { "Folder tree",          "",
+                                "folder sidebar, file tree, files, explorer, toggle folder, show files, hide files" },
+    [CMD_OPEN_RECENT_FOLDER] = { "",                    "",
+                                "open folder, browse folder, directory" },
     [CMD_QUICK_OPEN]        = { "Quick open…",          "Ctrl+P",
                                 "open recent file, history, recently read, previous files, reopen, go to file" },
     [CMD_NEW_TAB]           = { "New tab",              "Ctrl+T",
@@ -166,9 +177,9 @@ static const CommandInfo COMMANDS[CMD_COUNT] = {
 typedef struct {
     enum command cmd;
     const char  *name;
-    const char  *keys; // shortcut, dimmed on the right; for a recent file, its folder
+    const char  *keys; // shortcut, dimmed on the right; for a recent file or folder, the folder it's in
     const char  *also;
-    const char  *path;  // CMD_OPEN_RECENT_FILE
+    const char  *path;  // CMD_OPEN_RECENT_FILE, CMD_OPEN_RECENT_FOLDER
     const char  *shown; // and the path shown for it (recent_shown_path)
     int          page; // CMD_GOTO_PAGE_N: 0-based
 } PaletteItem;
@@ -179,7 +190,7 @@ typedef struct {
     Str         why;  // the other word that matched (in the item's `also`), or {}
 } PaletteMatch;
 
-constexpr int PALETTE_MAX_ITEMS = CMD_COUNT + PALETTE_MAX_RECENT + 1;
+constexpr int PALETTE_MAX_ITEMS = CMD_COUNT + HISTORY_MAX_FOLDERS + PALETTE_MAX_RECENT + 1;
 
 typedef struct {
     bool open;
@@ -325,7 +336,7 @@ static int palette_text_score(Str s, const PaletteQuery *pq) {
 }
 
 // The best score of the query against item: its name (preferred), its
-// other words, and for a recent file the whole path.
+// other words, and for a recent file or folder the whole path.
 static PaletteMatch palette_score(const PaletteItem *it, const PaletteQuery *pq) {
     PaletteMatch best = { .score = -1 };
     int s = palette_text_score(str_from_cstr(it->name), pq);
@@ -408,10 +419,11 @@ static void palette_add(Palette *p, enum command cmd, const char *name, const ch
     };
 }
 
-// Open the palette with what can be done now in reader r's pane: split
+// Open the palette with what can be done now in reader r's pane: folder is
+// its tab's (or nullptr), split
 // (r's tab has other panes), tabs (how many there are), hbar (r's pages
 // are wider than the pane: Left/Right scroll sideways instead of paging).
-static void palette_begin(Palette *p, const Reader *r, bool split, int tabs, bool hbar) {
+static void palette_begin(Palette *p, const Reader *r, const Folder *folder, bool split, int tabs, bool hbar) {
     ui_init();
     p->item_count = 0;
     bool doc = r->doc != nullptr;
@@ -421,7 +433,12 @@ static void palette_begin(Palette *p, const Reader *r, bool split, int tabs, boo
     enum command list[CMD_COUNT];
     int n = 0;
     list[n++] = CMD_OPEN;
+    list[n++] = CMD_OPEN_FOLDER;
     list[n++] = CMD_QUICK_OPEN;
+    if (folder) {
+        list[n++] = CMD_FIND_IN_FOLDER;
+        list[n++] = CMD_FOLDER_TREE;
+    }
     if (doc) {
         list[n++] = CMD_FIND;
         if (search_active(r) && (r->search.hit_count > 0 || search_scanning(r))) {
@@ -495,6 +512,7 @@ static void palette_begin(Palette *p, const Reader *r, bool split, int tabs, boo
         enum command c = order[i];
         const char *name = nullptr, *keys = nullptr;
         if (c == CMD_SIDEBAR) name = r->sidebar_open ? "Hide table of contents" : "Show table of contents";
+        if (c == CMD_FOLDER_TREE) name = folder->hidden ? "Show folder tree" : "Hide folder tree";
         if (c == CMD_CLOSE_TAB && !split) keys = "Ctrl+W";
         if (c == i_theme) keys = "I";
         if (c == CMD_NEXT_PAGE) keys = hbar ? "" : "Right, L";
@@ -502,9 +520,30 @@ static void palette_begin(Palette *p, const Reader *r, bool split, int tabs, boo
         palette_add(p, c, name, keys);
     }
 
-    // Recent files: name, and its folder dimmed (with ~ for home; the real
-    // one for a document portal path).
+    // Folders opened before that are still there: name, and the folder
+    // it's in dimmed (with ~ for home; the real one for a document portal
+    // path).
     arena_reset(&p->arena);
+    history_load();
+    for (int i = 0; i < history_folder_count; i++) {
+        if (!path_is_dir(history_folders[i]) || p->item_count >= PALETTE_MAX_ITEMS - 1) continue;
+        char host[PATH_MAX], name[PATH_MAX + 1], folder[PATH_MAX];
+        const char *path  = arena_strdup(&p->arena, history_folders[i]);
+        const char *shown = portal_host_path(path, host, sizeof(host)) ? arena_strdup(&p->arena, host) : path;
+        const char *slash = strrchr(shown, '/');
+        snprintf(name, sizeof(name), "%s/", slash ? slash + 1 : shown);
+        recent_folder(folder, sizeof(folder), shown);
+        p->items[p->item_count++] = (PaletteItem){
+            .cmd   = CMD_OPEN_RECENT_FOLDER,
+            .name  = arena_strdup(&p->arena, name),
+            .keys  = arena_strdup(&p->arena, folder),
+            .also  = COMMANDS[CMD_OPEN_RECENT_FOLDER].also,
+            .path  = path,
+            .shown = shown,
+        };
+    }
+
+    // Recent files, the same way.
     static const char *recent[PALETTE_MAX_RECENT];
     int nr = history_recent(recent, PALETTE_MAX_RECENT, doc ? r->path : nullptr);
     for (int i = 0; i < nr; i++) {
@@ -541,7 +580,7 @@ static void palette_pick(Palette *p, int i) {
     p->result = p->items[p->matches[i].item];
     p->where  = OPEN_IN_NEW_TAB; // (Enter with a modifier says otherwise after this)
     enum command c = p->result.cmd;
-    if (c == CMD_GOTO_PAGE_N || c == CMD_OPEN_RECENT_FILE || c == CMD_HONK) return; // (keep the secret)
+    if (c == CMD_GOTO_PAGE_N || c == CMD_OPEN_RECENT_FILE || c == CMD_OPEN_RECENT_FOLDER || c == CMD_HONK) return; // (keep the secret)
     // Remember it as used most recently (each command is in the list once).
     int at = 0;
     while (at < palette_used_count && palette_used[at] != c) at++;
@@ -750,17 +789,17 @@ static void palette_render(Palette *p, SDL_Renderer *renderer, PaletteLayout l, 
             const PaletteMatch *m = &p->matches[p->list_scroll + row];
             const PaletteItem *it = &p->items[m->item];
             float baseline = y + text_dy;
-            bool file = it->cmd == CMD_OPEN_RECENT_FILE;
+            const char *kind = it->cmd == CMD_OPEN_RECENT_FILE ? "Recent: " : it->cmd == CMD_OPEN_RECENT_FOLDER ? "Folder: " : "";
 
             // Shortcut (or folder) on the right, given room for the name.
-            float name_w = ui_text_width(it->name, -1, size) + (file ? ui_text_width("Recent: ", -1, small) : 0.0f);
+            float name_w = ui_text_width(it->name, -1, size) + ui_text_width(kind, -1, small);
             char keys[PATH_MAX];
             ui_ellipsize(keys, sizeof(keys), it->keys, SDL_max(0.0f, right - x0 - name_w - pad * 3.0f), small);
             float keys_w = ui_text_width(keys, -1, small);
             ui_draw_text(dev, keys, -1, right - keys_w, baseline, small, theme.dim);
 
             float x = x0;
-            if (file) x = ui_draw_text(dev, "Recent: ", -1, x, baseline, small, theme.dim);
+            if (kind[0]) x = ui_draw_text(dev, kind, -1, x, baseline, small, theme.dim);
             char name[512];
             ui_ellipsize(name, sizeof(name), it->name, SDL_max(0.0f, right - keys_w - pad * 2.0f - x), size);
             x = ui_draw_text(dev, name, -1, x, baseline, size, theme.text);

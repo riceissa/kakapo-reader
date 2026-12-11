@@ -33,7 +33,8 @@ It tests and bundles x86_64 and aarch64 with the scripts above and makes
 a draft release (with the MuPDF source, for the AGPL) to publish by hand.
 The Flatpak and `./install.sh`
 share the `.desktop` name, so have only one installed. The sandbox has no
-file access: files come from the file chooser portal (kept across reboots)
+file access: files, and whole folders (the palette's "Open folder…"),
+come from the file chooser portal (kept across reboots)
 or the file manager (`--file-forwarding`: lent only until logout, then a new
 `/run/user/<uid>/doc/<id>` path, which is why history.c also matches the
 portal's host path; a session tab left on one comes back missing, and

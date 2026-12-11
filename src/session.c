@@ -10,10 +10,14 @@
 //   window <width> <height> <maximized 0/1>  size in logical pixels; when
 //                                             maximized, the size to restore to
 //   sidebar_width <logical pixels>             same for all tabs
+//   folder_width <logical pixels>              of the folder trees; same for all tabs
 //   active <tab index>
 //   mru <tab index> <tab index> ...        most recently used first
 //   tab <pane>                             a tab with one pane
 //   tab split <h|v> <ratio> focus=<n>      a tab split into panes
+//   folder tree=<0/1> <path>               the next tab is this folder's (see
+//                                             folder.c); tree=0: its tree is hidden
+//   tab blank                              only after a folder: no document yet
 //
 // where <pane> is
 //
@@ -156,7 +160,7 @@ static bool session_path(char *out, size_t size, bool create) {
 typedef struct {
     int  normal_w, normal_h;
     bool maximized;
-    float sidebar_w; // logical pixels
+    float sidebar_w, tree_w; // of tables of contents and folder trees, logical pixels
 } SessionWindow;
 
 // Write the pane tree under p (`tab` for the root). Blank panes are left
@@ -204,11 +208,12 @@ static void session_save(SessionWindow win) {
     // the saved tabs separately.
     int saved_index[MAX_TABS];
     int count = 0;
-    for (int i = 0; i < tab_count; i++) saved_index[i] = pane_has_doc(tabs[i].root) ? count++ : -1;
+    for (int i = 0; i < tab_count; i++) saved_index[i] = tab_is_blank(&tabs[i]) ? -1 : count++;
 
     fprintf(f, "# kakapo-reader session\n");
     fprintf(f, "window %d %d %d\n", win.normal_w, win.normal_h, win.maximized ? 1 : 0);
     fprintf(f, "sidebar_width %d\n", (int)SDL_roundf(win.sidebar_w));
+    fprintf(f, "folder_width %d\n", (int)SDL_roundf(win.tree_w));
     if (count > 0 && saved_index[active_tab] >= 0) fprintf(f, "active %d\n", saved_index[active_tab]);
     fprintf(f, "mru");
     for (int k = 0; k < tab_count; k++) {
@@ -217,6 +222,12 @@ static void session_save(SessionWindow win) {
     fprintf(f, "\n");
     for (int i = 0; i < tab_count; i++) {
         if (saved_index[i] < 0) continue;
+        const Folder *folder = tabs[i].folder;
+        if (folder) fprintf(f, "folder tree=%d %s\n", folder->hidden ? 0 : 1, folder->path);
+        if (!pane_has_doc(tabs[i].root)) {
+            fprintf(f, "tab blank\n");
+            continue;
+        }
         // The focused pane's number among the panes that get written.
         int focus = 0;
         for (Pane *p = pane_first_leaf(tabs[i].root); p && p != tabs[i].focus; p = pane_next_leaf(p)) {
@@ -240,7 +251,7 @@ static void session_load_window(SessionWindow *win) {
     if (!session_read(&scratch, &text)) return;
     while (text.len > 0) {
         Str line = str_chop_line(&text);
-        int w, h, maximized, sidebar_w;
+        int w, h, maximized, sidebar_w, tree_w;
         if (str_chop_prefix(&line, S("window ")) && str_chop_int(&line, &w) && str_chop_int(&line, &h) &&
             str_chop_int(&line, &maximized)) {
             // Guard against a corrupt or hand-edited file making a useless window.
@@ -249,6 +260,8 @@ static void session_load_window(SessionWindow *win) {
             win->maximized = maximized != 0;
         } else if (str_chop_prefix(&line, S("sidebar_width ")) && str_chop_int(&line, &sidebar_w)) {
             win->sidebar_w = SDL_clamp((float)sidebar_w, SIDEBAR_MIN_W_PX, 4096.0f);
+        } else if (str_chop_prefix(&line, S("folder_width ")) && str_chop_int(&line, &tree_w)) {
+            win->tree_w = SDL_clamp((float)tree_w, SIDEBAR_MIN_W_PX, 4096.0f);
         }
     }
     arena_release(&scratch);
@@ -358,6 +371,7 @@ static void session_load(void) {
     int saved_mru[MAX_TABS], saved_mru_count = 0;
     int new_index[MAX_TABS]; // saved tab number -> index in tabs[], or -1
     int saved_tabs = 0;
+    Folder *folder = nullptr; // of the next tab
 
     while (text.len > 0) {
         Str line = str_chop_line(&text);
@@ -366,6 +380,17 @@ static void session_load(void) {
         } else if (str_chop_prefix(&line, S("mru"))) {
             int value;
             while (saved_mru_count < MAX_TABS && str_chop_int(&line, &value)) saved_mru[saved_mru_count++] = value;
+        } else if (str_chop_prefix(&line, S("folder "))) {
+            int tree = 1;
+            line = str_trim_left(line);
+            if (str_chop_prefix(&line, S("tree=")) && !str_chop_int(&line, &tree)) continue;
+            line = str_trim_left(line); // the path is the rest of the line (it may have spaces)
+            if (line.len == 0 || line.len >= PATH_MAX) continue;
+            char *folder_path = str_dup(line);
+            folder_free(folder);
+            folder = folder_new(folder_path);
+            folder->hidden = tree == 0;
+            free(folder_path);
         } else if (saved_tabs < MAX_TABS && str_chop_prefix(&line, S("tab "))) {
             int idx = saved_tabs++;
             new_index[idx] = -1;
@@ -377,17 +402,27 @@ static void session_load(void) {
                     if (str_chop_prefix(&word, S("focus=")) && !str_to_int(word, &focus)) focus = 0;
                 }
                 root = session_read_split(&text, line, 0);
+            } else if (folder && str_eq(line, S("blank"))) {
+                Reader *r = calloc(1, sizeof(*r));
+                r->zoom = ZOOM_DEFAULT;
+                root = pane_new_leaf(r);
             } else {
                 root = session_read_pane(line);
             }
-            if (!root) continue;
+            if (!root) {
+                folder_free(folder);
+                folder = nullptr;
+                continue;
+            }
             int i = tab_count++;
-            tabs[i] = (Tab){ .root = root, .focus = pane_first_leaf(root) };
+            tabs[i] = (Tab){ .root = root, .focus = pane_first_leaf(root), .folder = folder };
+            folder = nullptr;
             for (int k = 0; k < focus && pane_next_leaf(tabs[i].focus); k++) tabs[i].focus = pane_next_leaf(tabs[i].focus);
             new_index[idx] = i;
         }
     }
     arena_release(&scratch);
+    folder_free(folder); // with no tab after it
     if (tab_count == 0) return;
 
     // Rebuild the MRU order from the saved one, skipping tabs that didn't
