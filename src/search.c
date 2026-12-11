@@ -29,6 +29,7 @@ static void search_reset(Search *s) {
     s->current = -1;
     s->pending = 0;
     s->jump = false;
+    s->go_to = false;
 }
 
 // Start a new search. The first hit at or after `from_y` (strip y) becomes
@@ -87,6 +88,18 @@ static void search_resolve(Reader *r) {
 
     switch (s->pending) {
     case 0:
+        return;
+
+    case SEARCH_PENDING_HIT: // a match picked in a list of them (find.c): the view went there already
+        if (s->scanned <= s->pending_page && !done) return;
+        for (int i = 0; i < s->hit_count; i++) {
+            if (s->hits[i].page != s->pending_page) continue;
+            if (i + s->pending_nth < s->hit_count && s->hits[i + s->pending_nth].page == s->pending_page) {
+                s->current = i + s->pending_nth;
+            }
+            break;
+        }
+        s->pending = 0;
         return;
 
     case 2: // first hit at or after pending_y (typing)
@@ -169,18 +182,45 @@ static void search_move(Reader *r, int dir) {
     search_resolve(r);
 }
 
-// Scroll so the current hit sits a third of the way down the view, and
-// horizontally into view if zoomed in.
+// Search r for `query` and make the nth match on `page`, which is at `at`
+// there, the current one. The view goes there right away (next frame, when
+// the pane's size is known); the scan may take a while to reach it.
+static void search_go_to(Reader *r, const char *query, int page, int nth, fz_rect at) {
+    Search *s = &r->search;
+    if (strcmp(s->query, query) != 0) search_set_query(r, query, 0.0f);
+    s->visible = true;
+    s->current = -1;
+    s->jump = false;
+    s->pending = SEARCH_PENDING_HIT;
+    s->pending_page = page;
+    s->pending_nth  = nth;
+    s->go_to    = page < r->page_count; // (unless the file has changed since)
+    s->go_to_at = at;
+    search_resolve(r);
+}
+
+// Scroll so the current hit (or the one to go to: search_go_to) sits a
+// third of the way down the view, and horizontally into view if zoomed in.
 static void search_scroll_to_current(Reader *r, int view_w, int view_h) {
     Search *s = &r->search;
-    if (s->current < 0 || s->current >= s->hit_count) return;
-    const SearchHit *h = &s->hits[s->current];
-    r->scroll_y = h->y - (float)view_h / r->scale / 3.0f;
+    int page;
+    float y;
+    fz_rect hit;
+    if (s->go_to) {
+        page = s->pending_page;
+        hit  = s->go_to_at;
+        y    = r->page_top[page] + (hit.y0 - r->page_bounds[page].y0);
+    } else if (s->current >= 0 && s->current < s->hit_count) {
+        const SearchHit *h = &s->hits[s->current];
+        page = h->page;
+        hit  = fz_rect_from_quad(s->quads[h->first_quad]);
+        y    = h->y;
+    } else return;
+    r->scroll_y = y - (float)view_h / r->scale / 3.0f;
 
-    fz_rect b = r->page_bounds[h->page];
-    fz_rect hit = fz_rect_from_quad(s->quads[h->first_quad]);
-    float hit_x0 = page_left(r, h->page) + (hit.x0 - b.x0);
-    float hit_x1 = page_left(r, h->page) + (hit.x1 - b.x0);
+    fz_rect b = r->page_bounds[page];
+    float hit_x0 = page_left(r, page) + (hit.x0 - b.x0);
+    float hit_x1 = page_left(r, page) + (hit.x1 - b.x0);
     float half = (float)view_w / r->scale / 2.0f;
     if (hit_x0 < r->center_x - half || hit_x1 > r->center_x + half) {
         r->center_x = (hit_x0 + hit_x1) / 2.0f;

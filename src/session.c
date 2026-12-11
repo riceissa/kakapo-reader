@@ -41,6 +41,9 @@
 // was picked along with others (see Reader.untried). The center x is -1
 // (the middle) for a file that was never read before, as only opening it
 // tells how wide it is.
+//
+// Lists of matches from many documents (find.c) aren't kept: a tab or
+// split with one is saved as if it wasn't there.
 
 #include <errno.h>
 #include <fcntl.h>
@@ -204,11 +207,11 @@ static void session_save(SessionWindow win) {
     FILE *f = open_memstream(&text, &len);
     if (!f) return;
 
-    // Blank tabs (an open dialog still up at quit) aren't saved, so number
-    // the saved tabs separately.
+    // Blank tabs (an open dialog still up at quit) and those with just a
+    // list of matches aren't saved, so number the saved tabs separately.
     int saved_index[MAX_TABS];
     int count = 0;
-    for (int i = 0; i < tab_count; i++) saved_index[i] = tab_is_blank(&tabs[i]) ? -1 : count++;
+    for (int i = 0; i < tab_count; i++) saved_index[i] = tabs[i].folder || pane_has_doc(tabs[i].root) ? count++ : -1;
 
     fprintf(f, "# kakapo-reader session\n");
     fprintf(f, "window %d %d %d\n", win.normal_w, win.normal_h, win.maximized ? 1 : 0);

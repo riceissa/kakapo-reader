@@ -47,6 +47,8 @@ enum command : int {
     CMD_PALETTE,
     CMD_OPEN, CMD_OPEN_FOLDER, CMD_QUICK_OPEN, CMD_NEW_TAB,
     CMD_FIND_IN_FOLDER, CMD_FOLDER_TREE, // in a folder's tab
+    CMD_SEARCH_FOLDER, CMD_SEARCH_OPEN, // many documents at once (find.c); Ctrl+Shift+F
+    CMD_OPEN_MATCH, // the selected one in a list of them: not in the palette (see main's match_where)
     CMD_OPEN_TREE_FILE, // the tree's: not in the palette (see main's tree_file)
     CMD_CLOSE_PANE, // Ctrl+W: the pane, or with its tab's last pane the tab, or with the last tab, quit
     CMD_CLOSE_OTHER_PANES, CMD_CLOSE_TAB, CMD_REOPEN_CLOSED,
@@ -87,7 +89,11 @@ static const CommandInfo COMMANDS[CMD_COUNT] = {
     [CMD_OPEN_FOLDER]       = { "Open folder…",         "",
                                 "browse folder, choose folder, directory, library, give access, allow folder, add folder" },
     [CMD_FIND_IN_FOLDER]    = { "Find file in folder…", "",
-                                "open file in folder, go to file, search folder, list files, all files" },
+                                "open file in folder, go to file, list files, all files" },
+    [CMD_SEARCH_FOLDER]     = { "Search folder…",       "Ctrl+Shift+F",
+                                "find in folder, find in files, grep, full text search, search all files, search every document, search directory" },
+    [CMD_SEARCH_OPEN]       = { "Search all open documents…", "",
+                                "find in all tabs, search tabs, search everywhere, find in open files, search all files, grep, full text search" },
     [CMD_FOLDER_TREE]       = { "Folder tree",          "",
                                 "folder sidebar, file tree, files, explorer, toggle folder, show files, hide files" },
     [CMD_OPEN_RECENT_FOLDER] = { "",                    "",
@@ -424,9 +430,9 @@ static void palette_add(Palette *p, enum command cmd, const char *name, const ch
 
 // Open the palette with what can be done now in reader r's pane: folder is
 // its tab's (or nullptr), split
-// (r's tab has other panes), tabs (how many there are), hbar (r's pages
+// (r's tab has other panes), tab_n (how many there are), hbar (r's pages
 // are wider than the pane: Left/Right scroll sideways instead of paging).
-static void palette_begin(Palette *p, const Reader *r, const Folder *folder, bool split, int tabs, bool hbar) {
+static void palette_begin(Palette *p, const Reader *r, const Folder *folder, bool split, int tab_n, bool hbar) {
     ui_init();
     p->item_count = 0;
     bool doc = r->doc != nullptr;
@@ -439,8 +445,16 @@ static void palette_begin(Palette *p, const Reader *r, const Folder *folder, boo
     list[n++] = CMD_OPEN_FOLDER;
     list[n++] = CMD_QUICK_OPEN;
     if (folder) {
+        list[n++] = CMD_SEARCH_FOLDER;
         list[n++] = CMD_FIND_IN_FOLDER;
         list[n++] = CMD_FOLDER_TREE;
+    }
+    bool any_open = false;
+    for (int i = 0; i < tab_count; i++) any_open = any_open || pane_has_doc(tabs[i].root);
+    if (any_open) list[n++] = CMD_SEARCH_OPEN;
+    if (r->find) {
+        list[n++] = CMD_FIND;
+        list[n++] = CMD_RELOAD;
     }
     if (doc) {
         list[n++] = CMD_FIND;
@@ -477,7 +491,7 @@ static void palette_begin(Palette *p, const Reader *r, const Folder *folder, boo
     list[n++] = CMD_NEW_TAB;
     list[n++] = CMD_CLOSE_TAB;
     if (closed_count > 0) list[n++] = CMD_REOPEN_CLOSED;
-    if (tabs > 1) {
+    if (tab_n > 1) {
         list[n++] = CMD_NEXT_TAB;
         list[n++] = CMD_PREV_TAB;
         list[n++] = CMD_LAST_USED_TAB;
@@ -515,6 +529,9 @@ static void palette_begin(Palette *p, const Reader *r, const Folder *folder, boo
         enum command c = order[i];
         const char *name = nullptr, *keys = nullptr;
         if (c == CMD_SIDEBAR) name = r->sidebar_open ? "Hide table of contents" : "Show table of contents";
+        if (c == CMD_SEARCH_OPEN && !folder) keys = "Ctrl+Shift+F";
+        if (c == CMD_FIND && r->find)   name = "Search for something else";
+        if (c == CMD_RELOAD && r->find) name = "Search again";
         if (c == CMD_FOLDER_TREE) name = folder->hidden ? "Show folder tree" : "Hide folder tree";
         if (c == CMD_CLOSE_TAB && !split) keys = "Ctrl+W";
         if (c == i_theme) keys = "I";

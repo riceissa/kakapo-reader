@@ -28,7 +28,8 @@
 //   Ctrl+Shift+C              copy selected text line for line, as on the page
 //   Right click               menu: copy or search for the selection, open or copy a link,
 //                             back / forward, mark, close this pane or the others; on a
-//                             document in a folder's tree, ways to open it (see menu.c)
+//                             document in a folder's tree, or a match in a list of them,
+//                             ways to open it (see menu.c)
 //   Left/Right, H/L           previous/next page (snaps to the top of it); when the
 //                             pages are wider than the pane, scroll sideways instead
 //   PageDown/PageUp           scroll by a screenful (also Space / Shift+Space)
@@ -63,6 +64,11 @@
 //   Click book page box       (PDFs) the same with the book's own page numbers;
 //                             first tell it which book page this is (see toolbar.c)
 //   Ctrl+F, /, search box     search (as you type); Enter/Shift+Enter next/previous
+//   Ctrl+Shift+F              search every document in the folder (in a folder's tab) or
+//                             every open one, whichever tab or pane it's in: the matches
+//                             are listed in a new tab (see find.c). There: Up/Down, Enter
+//                             or a click goes to one (Ctrl, Ctrl+Shift: in a split),
+//                             Left/Right collapses/expands a document's
 //   Ctrl+G / Ctrl+Shift+G     next/previous search match (also F3 / Shift+F3, and
 //                             N / Shift+N, and the arrow buttons right of the search box)
 //   F12, toolbar button       toggle the table of contents sidebar (per pane)
@@ -190,6 +196,8 @@ typedef struct {
     float y;                      // strip y of the hit's top, for "next after here"
 } SearchHit;
 
+constexpr int SEARCH_PENDING_HIT = 3;
+
 typedef struct {
     char query[256];
     bool visible;      // highlights shown (Esc in the search box hides them)
@@ -203,8 +211,12 @@ typedef struct {
     int        quad_count;
 
     int   current;     // index into hits, or -1
-    int   pending;     // waiting for the scan: +1 next, -1 previous, 2 first at/after pending_y
+    int   pending;     // waiting for the scan: +1 next, -1 previous, 2 first at/after pending_y,
+                       // SEARCH_PENDING_HIT the pending_nth match of pending_page (search_go_to)
     float pending_y;
+    int   pending_page, pending_nth;
+    bool    go_to;     // scroll to pending_page's go_to_at
+    fz_rect go_to_at;
     bool  jump;        // current changed: scroll to it
     bool  landed;      // landed_y is valid
     float landed_y;    // where the last search jump left the view; if we're
@@ -361,6 +373,11 @@ typedef struct {
     int     back_count;
     ViewPos forward[HISTORY_MAX];
     int     forward_count;
+
+    // A pane with a list of matches from many documents, instead of a
+    // document (doc is nullptr): see find.c. What's in its search box is in
+    // `search`, as a document's is.
+    struct Find *find;
 } Reader;
 
 #include "render.c" // pages are rendered on a thread of their own
@@ -1113,8 +1130,14 @@ static void reader_draw(Reader *r, SDL_Renderer *renderer, int out_w, int out_h)
     cache_drop_outdated(r);
 }
 
+static void find_free(Reader *r); // find.c, after the tabs
+static void find_stop(Reader *r);
+static const char *find_label(const Reader *r);
+static bool find_start(Reader *r);
+
 // Free everything reader_open allocated (also after a failed open).
 static void reader_close(Reader *r) {
+    find_free(r);
     render_stop(r); // before the context and document go
     reader_invalidate_cache(r);
     if (r->ctx) { // what came from the document, then the document, then the context
@@ -1443,10 +1466,15 @@ static bool pane_has_doc(const Pane *p) {
     return pane_has_doc(p->child[0]) || pane_has_doc(p->child[1]);
 }
 
+static bool pane_has_find(const Pane *p) {
+    if (p->split == SPLIT_NONE) return p->reader->find;
+    return pane_has_find(p->child[0]) || pane_has_find(p->child[1]);
+}
+
 // The tab the reader starts with when there's nothing to restore: no
-// document, and not a folder's either.
+// document, and not a folder's or a list of matches either.
 static bool tab_is_blank(const Tab *t) {
-    return !t->folder && !pane_has_doc(t->root);
+    return !t->folder && !pane_has_doc(t->root) && !pane_has_find(t->root);
 }
 
 // Is `node` (a leaf or a split) in the tree under p?
@@ -1498,6 +1526,7 @@ static void pane_put_away(Pane *p) {
         return;
     }
     if (p->reader->doc) history_remember(p->reader);
+    find_stop(p->reader);
     reader_invalidate_cache(p->reader);
     p->reader->selecting = false;
 }
@@ -1801,6 +1830,7 @@ static bool tabs_reopen_closed(void) {
 }
 
 static const char *tab_title(const Reader *r) {
+    if (r->find) return find_label(r);
     if (!reader_has_doc(r)) return "New tab";
     const char *slash = strrchr(r->path, '/');
     return slash ? slash + 1 : r->path;
@@ -1926,14 +1956,16 @@ static bool tabs_open_path(const char *path) {
 // system picker) where `where` says, next to the active tab's focused
 // pane: in a new tab, in a new pane beside it, or in it. The blank tab the
 // reader starts with takes it in any case, and an empty pane in a folder's
-// tab if it isn't for a new tab.
+// tab if it isn't for a new tab. A list of matches (find.c) isn't replaced:
+// a new tab instead.
 // The document starts at the default zoom, or where it was last left if
 // it was read before. On failure nothing changes and err says why.
 [[nodiscard]] static bool open_document(const char *path, enum open_where where, int divider, float min_size,
                                         char *err, size_t err_size) {
     Tab *t = &tabs[active_tab];
     Reader *here = t->focus->reader;
-    if (tab_is_blank(t) || where == OPEN_HERE || (!reader_has_doc(here) && where != OPEN_IN_NEW_TAB)) {
+    if (here->find && where == OPEN_HERE) where = OPEN_IN_NEW_TAB;
+    if (!here->find && (tab_is_blank(t) || where == OPEN_HERE || (!reader_has_doc(here) && where != OPEN_IN_NEW_TAB))) {
         return reader_open_here(here, path, err, err_size);
     }
 
@@ -2029,6 +2061,7 @@ static void book_offset_changed(const Reader *r) {
     history_save();
 }
 
+#include "find.c"
 #include "single_instance.c"
 #include "file_picker.c"
 
@@ -2201,6 +2234,8 @@ int main(int argc, char **argv) {
     bool  tree_dragging = false;    // dragging the edge of the tab's folder tree to resize it
     bool  tree_sb_dragging = false; // dragging its scrollbar thumb
     float tree_sb_grab = 0.0f;      // where on that thumb it was grabbed (output pixels from its top)
+    bool  find_sb_dragging = false; // dragging the scrollbar thumb of the focused pane's list of matches
+    float find_sb_grab = 0.0f;      // where on that thumb it was grabbed (output pixels from its top)
     StatusLabel pick_note = {};     // in a folder's tab with no document yet
     bool  panning = false;      // left button held after a press off the text: the page follows the mouse
     bool  pan_moved = false;    // and it has moved since (otherwise the release is a click)
@@ -2296,7 +2331,7 @@ int main(int argc, char **argv) {
             // a newly found current match.
             search_step(r);
             scanning = scanning || search_scanning(r);
-            if (r->search.jump) {
+            if (r->search.jump || r->search.go_to) {
                 // Record where the search started from (but not each match
                 // stepped through: only if we've moved since the last one).
                 Search *s = &r->search;
@@ -2304,12 +2339,14 @@ int main(int argc, char **argv) {
                 ViewPos before = reader_view_pos(r);
                 bool moved_away = !s->landed || SDL_fabsf(r->scroll_y - s->landed_y) > 0.5f;
                 search_scroll_to_current(r, g.view.w, g.view.h);
+                s->go_to = false;
                 reader_clamp_scroll(r, g.view.w, g.view.h);
                 if (moved_away && !view_pos_equal(before, reader_view_pos(r))) reader_remember(r, before);
                 s->landed = true;
                 s->landed_y = r->scroll_y;
             }
             if (r->doc) reader_clamp_scroll(r, g.view.w, g.view.h);
+            if (r->find) find_update(r->find, p->rect, pixel_ratio);
         }
 
         Pane   *focus  = tab->focus;
@@ -2347,6 +2384,12 @@ int main(int argc, char **argv) {
             if (g.scrollable) reader->outline_scroll = scrollbar_scroll_at(g, abs_my - side_sb_grab);
             sidebar_clamp_scroll(reader, (float)side_h, pixel_ratio);
         }
+        if (find_sb_dragging && reader->find) {
+            SDL_FRect strip;
+            ScrollbarGeometry g = find_scrollbar(reader->find, focus->rect, pixel_ratio, &strip);
+            if (g.scrollable) reader->find->scroll = scrollbar_scroll_at(g, abs_my - find_sb_grab);
+            find_update(reader->find, focus->rect, pixel_ratio);
+        }
         if (panning && (abs_mx != pan_x || abs_my != pan_y)) {
             reader->center_x -= (abs_mx - pan_x) / reader->scale;
             reader->scroll_y -= (abs_my - pan_y) / reader->scale;
@@ -2359,7 +2402,7 @@ int main(int argc, char **argv) {
         // What the mouse is over, unless a drag owns it: a divider, or a
         // pane and the part of it (sidebar, its edge, view, scrollbars).
         bool dragging = reader->selecting || panning || sb_dragging || hb_dragging || side_sb_dragging || side_dragging ||
-                        tree_sb_dragging || tree_dragging || divider_dragging || tab_drag >= 0;
+                        find_sb_dragging || tree_sb_dragging || tree_dragging || divider_dragging || tab_drag >= 0;
         bool mouse_free = !dragging && !open_dialog.active && !props.active && !menu.open && !palette.open;
         // The folder tree's edge and scrollbar go before the pane's beside it.
         bool over_tree_edge = false, over_tree_thumb = false;
@@ -2398,6 +2441,16 @@ int main(int argc, char **argv) {
         if (over_hbar && hover->reader->doc) {
             ScrollbarGeometry g = hscrollbar_geometry(hover->reader, (float)hg.view.x, (float)hg.view.w, pixel_ratio);
             over_hthumb = abs_mx >= g.thumb_pos && abs_mx < g.thumb_pos + g.thumb_len;
+        }
+
+        // In a list of matches: its scrollbar, or a row.
+        bool over_match = false, over_find_thumb = false;
+        if (hover && hover->reader->find) {
+            SDL_FRect strip;
+            ScrollbarGeometry g = find_scrollbar(hover->reader->find, hover->rect, pixel_ratio, &strip);
+            bool over_bar = g.scrollable && point_in_frect(abs_mx, abs_my, strip);
+            over_find_thumb = over_bar && abs_my >= g.thumb_pos && abs_my < g.thumb_pos + g.thumb_len;
+            over_match = !over_bar && find_row_at(hover->reader->find, hover->rect, abs_my, pixel_ratio) >= 0;
         }
 
         bool over_text = false;
@@ -2511,11 +2564,12 @@ int main(int argc, char **argv) {
                           (point_in_frect(abs_mx, abs_my, tl.book_box) || point_in_frect(abs_mx, abs_my, tl.page_box) ||
                            point_in_frect(abs_mx, abs_my, tl.zoom_box) ||
                            point_in_frect(abs_mx, abs_my, tl.search_box));
+        over_field = over_field || (reader->find && mouse_free && point_in_frect(abs_mx, abs_my, tl.search_box));
         const Pane *divider_shown = divider_dragging ? divider_dragging : hover_divider;
         SDL_Cursor *want = (over_side_edge || side_dragging || over_tree_edge || tree_dragging) ? cursor_resize
                          : divider_shown ? (divider_shown->split == SPLIT_V ? cursor_resize : cursor_resize_ns)
                          : panning ? cursor_move
-                         : hover_link ? cursor_hand
+                         : hover_link || over_match ? cursor_hand
                          : (over_text || over_field || reader->selecting) ? cursor_ibeam : cursor_arrow;
         if (want && want != cursor_shown) {
             SDL_SetCursor(want);
@@ -2560,6 +2614,8 @@ int main(int argc, char **argv) {
                 }
             } else if (r->missing) {
                 missing_note_draw(&p->note, renderer, r, p->rect, pixel_ratio);
+            } else if (r->find) {
+                find_draw(r->find, renderer, p->rect, pixel_ratio, p == hover && over_find_thumb, p == focus && find_sb_dragging);
             }
             if (g.side_w > 0) {
                 sidebar_draw(&p->sidebar, renderer, r, p->rect.x, g.view.y, g.side_w, SDL_max(1, p->rect.h), pixel_ratio,
@@ -2677,6 +2733,8 @@ int main(int argc, char **argv) {
             enum command cmd = CMD_NONE; // a command to run (see below), from a key or the palette
             static char tree_file[PATH_MAX]; // CMD_OPEN_TREE_FILE: the document to open,
             enum open_where tree_where = OPEN_HERE; // and where
+            enum open_where match_where = OPEN_HERE; // CMD_OPEN_MATCH: the same (OPEN_HERE: as a click does)
+            bool edit_search = false; // start typing in the search box, once this event is done with
 
             // Releasing Ctrl ends a Ctrl+Tab cycle on the tab it landed on.
             if ((e.type == SDL_EVENT_KEY_UP && (event_key(&e) == SDLK_LCTRL || event_key(&e) == SDLK_RCTRL) &&
@@ -2757,6 +2815,7 @@ int main(int argc, char **argv) {
                 }
             } else if (toolbar.focus != TOOLBAR_FIELD_NONE && (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_TEXT_INPUT)) {
                 consumed = toolbar_handle_event(&toolbar, reader, &e, fg.view.h);
+                if (reader->find) tab_bar.dirty = true; // a search started: its tab is named after it
             }
             if (!consumed) switch (e.type) {
             case SDL_EVENT_QUIT: running = false; break;
@@ -2789,7 +2848,7 @@ int main(int argc, char **argv) {
                 // the key: key events don't have Shift applied (Shift+; is
                 // SDLK_SEMICOLON), and the text is right on every layout
                 // (/ is Shift+7 on German keyboards).
-                if (strcmp(e.text.text, "/") == 0 && reader->doc) cmd = CMD_FIND;
+                if (strcmp(e.text.text, "/") == 0 && (reader->doc || reader->find)) cmd = CMD_FIND;
                 if (strcmp(e.text.text, ":") == 0) cmd = CMD_PALETTE;
                 break;
             case SDL_EVENT_MOUSE_MOTION:
@@ -2827,6 +2886,7 @@ int main(int argc, char **argv) {
                 Pane *p = pane_at(tab->root, px, py);
                 if (!p) p = focus;
                 Reader *r = p->reader;
+                if (r->find) r->find->scroll -= e.wheel.y * 3.0f; // (clamped by find_update)
                 if (!r->doc) break;
                 PaneGeometry g = pane_geometry(p, win.sidebar_w, pixel_ratio);
                 if (px < (float)(p->rect.x + g.side_w) && py >= (float)bar_h) {
@@ -2906,6 +2966,12 @@ int main(int argc, char **argv) {
                                        : item == MENU_FILE_TAB     ? OPEN_IN_NEW_TAB
                                        : item == MENU_FILE_SPLIT_V ? OPEN_IN_SPLIT_RIGHT : OPEN_IN_SPLIT_DOWN;
                             break;
+                        case MENU_MATCH_OPEN: case MENU_MATCH_TAB: case MENU_MATCH_SPLIT_V: case MENU_MATCH_SPLIT_H:
+                            cmd = CMD_OPEN_MATCH;
+                            match_where = item == MENU_MATCH_OPEN    ? OPEN_HERE
+                                        : item == MENU_MATCH_TAB     ? OPEN_IN_NEW_TAB
+                                        : item == MENU_MATCH_SPLIT_V ? OPEN_IN_SPLIT_RIGHT : OPEN_IN_SPLIT_DOWN;
+                            break;
                         case MENU_COPY_CLEAN: cmd = CMD_COPY; break;
                         case MENU_COPY_RAW:   cmd = CMD_COPY_RAW; break;
                         case MENU_SEARCH_SELECTION: {
@@ -2984,6 +3050,7 @@ int main(int argc, char **argv) {
                     if (e.button.button != SDL_BUTTON_LEFT) break;
                     if (point_in_frect(bx, by, tl.sidebar_button)) { cmd = CMD_SIDEBAR; break; }
                     if (point_in_frect(bx, by, tl.menu_button)) { menu_open_toolbar(&menu, reader->doc != nullptr); break; }
+                    if (reader->find && on_search_box) toolbar_begin_search_edit(&toolbar, reader);
                     if (!reader->doc) break;
                     if (point_in_frect(bx, by, tl.back))    { cmd = CMD_BACK; break; }
                     if (point_in_frect(bx, by, tl.forward)) { cmd = CMD_FORWARD; break; }
@@ -3096,6 +3163,46 @@ int main(int argc, char **argv) {
                     reader = p->reader;
                     fg = pane_geometry(p, win.sidebar_w, pixel_ratio);
                     tab_bar.dirty = true;
+                }
+
+                // A list of matches: its scrollbar, as the folder tree's, and
+                // its rows. A heading collapses or expands, a match is gone to.
+                if (reader->find) {
+                    Find *find = reader->find;
+                    bool left = e.button.button == SDL_BUTTON_LEFT, right = e.button.button == SDL_BUTTON_RIGHT;
+                    SDL_FRect strip;
+                    ScrollbarGeometry g = find_scrollbar(find, p->rect, pixel_ratio, &strip);
+                    if (g.scrollable && point_in_frect(bx, by, strip)) {
+                        if (!left) break;
+                        bool on_thumb = by >= g.thumb_pos && by < g.thumb_pos + g.thumb_len;
+                        find_sb_grab = on_thumb ? by - g.thumb_pos : g.thumb_len / 2.0f;
+                        if (!on_thumb) find->scroll = scrollbar_scroll_at(g, by - find_sb_grab);
+                        find_sb_dragging = true;
+                        SDL_CaptureMouse(true);
+                        break;
+                    }
+                    int row = left || right ? find_row_at(find, p->rect, by, pixel_ratio) : -1;
+                    if (row < 0) break;
+                    find_select_row(find, row, p->rect, pixel_ratio);
+                    SDL_Keymod mod = SDL_GetModState();
+                    if (right) {
+                        const char *path;
+                        FindHit hit;
+                        if (!find_selected(find, &path, &hit)) break;
+                        int to_tab;
+                        Pane *to_pane;
+                        enum find_dest dest = find_destination(find, path, &to_tab, &to_pane);
+                        menu_open_match(&menu, bx, by, dest == FIND_DEST_OPEN   ? "Go to where it's open"
+                                                     : dest == FIND_DEST_FOLDER ? "Open in the folder's tab" : nullptr,
+                                        tab_count < MAX_TABS, pane_can_split(p, SPLIT_V, divider, pane_min),
+                                        pane_can_split(p, SPLIT_H, divider, pane_min));
+                    } else if (find->sel_hit < 0) {
+                        find_collapse(find, !find->job->docs[find->sel_doc].collapsed);
+                    } else {
+                        cmd = CMD_OPEN_MATCH;
+                        match_where = (mod & SDL_KMOD_CTRL) ? open_where_for(mod) : OPEN_HERE;
+                    }
+                    break;
                 }
 
                 float side_edge = (float)(p->rect.x + fg.side_w);
@@ -3217,6 +3324,10 @@ int main(int argc, char **argv) {
                     tree_dragging = tree_sb_dragging = false;
                     SDL_CaptureMouse(false);
                 }
+                if (e.button.button == SDL_BUTTON_LEFT && find_sb_dragging) {
+                    find_sb_dragging = false;
+                    SDL_CaptureMouse(false);
+                }
                 if (e.button.button == SDL_BUTTON_LEFT && side_sb_dragging) {
                     side_sb_dragging = false;
                     SDL_CaptureMouse(false);
@@ -3281,14 +3392,18 @@ int main(int argc, char **argv) {
                     case SDLK_C: cmd = shift ? CMD_COPY_RAW : CMD_COPY; break;
                     case SDLK_O: cmd = CMD_OPEN; break;
                     case SDLK_G: cmd = shift ? CMD_FIND_PREV : CMD_FIND_NEXT; break;
-                    case SDLK_F: cmd = CMD_FIND; break;
+                    case SDLK_F: cmd = !shift || reader->find ? CMD_FIND : folder ? CMD_SEARCH_FOLDER : CMD_SEARCH_OPEN; break;
                     case SDLK_D: cmd = CMD_PROPERTIES; break;
                     case SDLK_R: cmd = CMD_RELOAD; break;
                     case SDLK_T: cmd = shift ? CMD_REOPEN_CLOSED : CMD_NEW_TAB; break;
                     case SDLK_K: cmd = CMD_PALETTE; break;
                     case SDLK_P: cmd = shift ? CMD_PALETTE : CMD_QUICK_OPEN; break; // as in VS Code
                     // Split: Ctrl+Enter to the right, Ctrl+Shift+Enter below.
-                    case SDLK_RETURN: case SDLK_KP_ENTER: cmd = shift ? CMD_SPLIT_DOWN : CMD_SPLIT_RIGHT; break;
+                    // In a list of matches: the selected one, in the new pane.
+                    case SDLK_RETURN: case SDLK_KP_ENTER:
+                        cmd = reader->find ? CMD_OPEN_MATCH : shift ? CMD_SPLIT_DOWN : CMD_SPLIT_RIGHT;
+                        match_where = shift ? OPEN_IN_SPLIT_DOWN : OPEN_IN_SPLIT_RIGHT;
+                        break;
                     case SDLK_W:        cmd = CMD_CLOSE_PANE; break;
                     case SDLK_TAB:      if (!shift) tabs_cycle(); break;
                     case SDLK_PAGEDOWN: cmd = CMD_NEXT_TAB; break;
@@ -3313,6 +3428,28 @@ int main(int argc, char **argv) {
                     if (key == SDLK_RIGHT) cmd = CMD_FORWARD;
                     if (key == SDLK_X)     cmd = CMD_PALETTE; // as Emacs's M-x
                     break;
+                }
+                if (reader->find) {
+                    // A list of matches: move in it, collapse and expand, go to one.
+                    Find *find = reader->find;
+                    int row = find_selected_row(find), move = 0;
+                    int page = SDL_max(1, sidebar_rows_fit((float)find_list_rect(focus->rect, pixel_ratio).h, pixel_ratio) - 1);
+                    bool is_list_key = true;
+                    switch (key) {
+                    case SDLK_DOWN: case SDLK_J: move = 1; break;
+                    case SDLK_UP:   case SDLK_K: move = -1; break;
+                    case SDLK_PAGEDOWN: move = page; break;
+                    case SDLK_PAGEUP:   move = -page; break;
+                    case SDLK_SPACE: move = (e.key.mod & SDL_KMOD_SHIFT) ? -page : page; break;
+                    case SDLK_HOME: move = -row; break;
+                    case SDLK_END:  move = find->row_count; break;
+                    case SDLK_LEFT:  case SDLK_H: find_collapse(find, true); break;
+                    case SDLK_RIGHT: case SDLK_L: if (find->sel_hit < 0) find_collapse(find, false); break;
+                    case SDLK_RETURN: case SDLK_KP_ENTER: if (row >= 0) cmd = CMD_OPEN_MATCH; break;
+                    default: is_list_key = false; break; // the rest are as anywhere
+                    }
+                    if (move != 0) find_select_row(find, row + move, focus->rect, pixel_ratio);
+                    if (is_list_key) break;
                 }
                 switch (key) {
                 case SDLK_F3: cmd = (e.key.mod & SDL_KMOD_SHIFT) ? CMD_FIND_PREV : CMD_FIND_NEXT; break;
@@ -3373,7 +3510,7 @@ int main(int argc, char **argv) {
             case CMD_OPEN_RECENT_FOLDER: tabs_open_folder(window, palette.result.path); break;
             case CMD_FIND_IN_FOLDER: {
                 if (!folder) break;
-                FolderFiles files = folder_files(folder);
+                FolderFiles files = folder_files(ui.ctx, folder);
                 open_dialog_begin_in_folder(&open_dialog, reader->path, folder_name(folder), files.partial,
                                             (const char **)files.paths.base, (const char **)files.shown.base, files.count);
                 arena_release(&files.paths);
@@ -3389,6 +3526,32 @@ int main(int argc, char **argv) {
                 } else {
                     fprintf(stderr, "error: could not open '%s': %s\n", tree_file, err);
                     snprintf(notice_text, sizeof(notice_text), "Could not open %.45s", strrchr(tree_file, '/') + 1);
+                    notice_until = SDL_GetTicks() + NOTICE_MS;
+                }
+            } break;
+            case CMD_SEARCH_FOLDER: case CMD_SEARCH_OPEN: {
+                if (cmd == CMD_SEARCH_FOLDER && !folder) break;
+                int i = find_add_tab(reader, cmd == CMD_SEARCH_FOLDER ? folder->path : "");
+                if (i < 0) {
+                    snprintf(notice_text, sizeof(notice_text), "Too many tabs to open another");
+                    notice_until = SDL_GetTicks() + NOTICE_MS;
+                    break;
+                }
+                tabs_activate(i);
+                edit_search = true;
+            } break;
+            case CMD_OPEN_MATCH: {
+                const char *path;
+                FindHit hit;
+                if (!reader->find || !find_selected(reader->find, &path, &hit)) break;
+                char err[512] = "";
+                if (find_open_selected(reader, match_where, divider, pane_min, err, sizeof(err))) {
+                    toolbar.drawn[0] = 0; // its key has the document's address, which may be reused
+                    described_link = nullptr;
+                    tab_bar.dirty = true;
+                } else {
+                    fprintf(stderr, "error: could not open '%s': %s\n", path, err);
+                    snprintf(notice_text, sizeof(notice_text), "Could not open %.45s", strrchr(path, '/') + 1);
                     notice_until = SDL_GetTicks() + NOTICE_MS;
                 }
             } break;
@@ -3409,13 +3572,18 @@ int main(int argc, char **argv) {
                     notice_until = SDL_GetTicks() + NOTICE_MS;
                 }
             } break;
-            case CMD_FIND:      if (reader->doc) toolbar_begin_search_edit(&toolbar, reader); break;
-            case CMD_FIND_NEXT: search_move(reader, 1); break;
-            case CMD_FIND_PREV: search_move(reader, -1); break;
+            case CMD_FIND:      if (reader->doc || reader->find) toolbar_begin_search_edit(&toolbar, reader); break;
+            case CMD_FIND_NEXT: case CMD_FIND_PREV: {
+                int dir = cmd == CMD_FIND_NEXT ? 1 : -1;
+                if (reader->find) find_step(reader->find, dir, focus->rect, pixel_ratio);
+                else search_move(reader, dir);
+            } break;
             case CMD_PROPERTIES: if (reader->doc) props_begin(&props, reader); break;
             case CMD_ABOUT:      about_begin(&props, renderer); break;
             case CMD_RELOAD:
-                if (reader->doc) {
+                if (reader->find) {
+                    find_again(reader);
+                } else if (reader->doc) {
                     char err[512] = "";
                     bool ok = reload_document(reader->path, err, sizeof(err));
                     toolbar.drawn[0] = 0; // its key has the document's address, which may be reused
@@ -3479,7 +3647,7 @@ int main(int argc, char **argv) {
             case CMD_GOTO_PAGE_N:
                 if (reader->doc) reader_jump(reader, reader->page_top[SDL_clamp(palette.result.page, 0, reader->page_count - 1)]);
                 break;
-            case CMD_SIDEBAR: reader->sidebar_open = !reader->sidebar_open; break;
+            case CMD_SIDEBAR: if (!reader->find) reader->sidebar_open = !reader->sidebar_open; break;
             case CMD_DOC_THEME_TOGGLE: case CMD_DOC_THEME_AUTO: case CMD_DOC_THEME_LIGHT: case CMD_DOC_THEME_DARK:
                 // I: light <-> dark (from Auto, the opposite of what it shows).
                 theme_doc_mode = cmd != CMD_DOC_THEME_TOGGLE ? (enum theme_mode)(cmd - CMD_DOC_THEME_AUTO)
@@ -3521,6 +3689,7 @@ int main(int argc, char **argv) {
                 sb_dragging = false;
                 hb_dragging = false;
                 side_sb_dragging = false;
+                find_sb_dragging = false;
                 side_dragging = false;
                 tree_sb_dragging = false;
                 tree_dragging = false;
@@ -3532,6 +3701,7 @@ int main(int argc, char **argv) {
                 if (!menu.for_toolbar) menu.open = false; // it was about what was there
                 palette_end(&palette); // so was this
             }
+            if (edit_search) toolbar_begin_search_edit(&toolbar, tabs[active_tab].focus->reader);
         } while (SDL_PollEvent(&e));
 
         // A theme setting or the desktop's preference changed: whatever was
@@ -3562,6 +3732,7 @@ int main(int argc, char **argv) {
         }
     }
 
+    find_quit();
     single_instance_stop(); // new launches start their own reader from now on
     session_save(win);
     for (int i = 0; i < tab_count; i++) {

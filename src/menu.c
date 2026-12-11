@@ -1,5 +1,6 @@
 // Menus: the toolbar's (the ≡ button at its right end), the document's
-// right-click menu, and that of a document in a folder's tree. #included from main.c (after toolbar.c).
+// right-click menu, and those of a document in a folder's tree and of a
+// match in a list of them. #included from main.c (after toolbar.c).
 //
 // One menu is open at a time. Click an entry to run it; Esc, any other
 // key or a click anywhere else closes it (a right click elsewhere in a
@@ -21,7 +22,8 @@
 //
 // Right-clicking a document in a folder's tree (folder.c) offers the ways
 // to open it: in the focused pane (as a click does), in a new tab, or in a
-// new split.
+// new split. Right-clicking a match in a list of them (find.c) offers the
+// same for it; what a click does there depends on where its document is open.
 
 constexpr float MENU_FONT_PX = 13.0f; // logical pixels
 constexpr float MENU_ROW_PX  = 28.0f; // logical pixels
@@ -40,6 +42,8 @@ enum menu_item : int {
     MENU_ABOUT,
     // A folder tree's right-click menu.
     MENU_FILE_OPEN, MENU_FILE_TAB, MENU_FILE_SPLIT_V, MENU_FILE_SPLIT_H,
+    // That of a list of matches, about the selected one. In the same order.
+    MENU_MATCH_OPEN, MENU_MATCH_TAB, MENU_MATCH_SPLIT_V, MENU_MATCH_SPLIT_H,
     // Right-click menu. (Entries from here on are about Menu.reader.)
     MENU_COPY_CLEAN, MENU_COPY_RAW, MENU_SEARCH_SELECTION,
     MENU_LINK_OPEN, MENU_LINK_SPLIT_V, MENU_LINK_SPLIT_H, MENU_LINK_COPY,
@@ -190,6 +194,25 @@ static void menu_open_file(Menu *m, float x, float y, const char *path, bool her
     menu_add(m, MENU_ROW_ITEM, MENU_FILE_SPLIT_V, "Open in split to the right", "Ctrl+click",       !split_v);
     menu_add(m, MENU_ROW_ITEM, MENU_FILE_SPLIT_H, "Open in split below",        "Ctrl+Shift+click", !split_h);
     snprintf(m->file, sizeof(m->file), "%s", path);
+    m->for_toolbar = false;
+    m->x = x;
+    m->y = y;
+    m->reader = nullptr;
+    m->doc = nullptr;
+    m->link = nullptr;
+    m->open = true;
+    m->version++;
+}
+
+// Open the right-click menu at (x, y) for the match selected in a list of
+// them. `open`: what a click does, or nullptr if that's opening it in a new
+// tab; tab, split_v, split_h: there's room for that.
+static void menu_open_match(Menu *m, float x, float y, const char *open, bool tab, bool split_v, bool split_h) {
+    m->row_count = 0;
+    if (open) menu_add(m, MENU_ROW_ITEM, MENU_MATCH_OPEN, open, "Click", false);
+    menu_add(m, MENU_ROW_ITEM, MENU_MATCH_TAB,     "Open in new tab",            open ? "" : "Click", !tab);
+    menu_add(m, MENU_ROW_ITEM, MENU_MATCH_SPLIT_V, "Open in split to the right", "Ctrl+click",        !split_v);
+    menu_add(m, MENU_ROW_ITEM, MENU_MATCH_SPLIT_H, "Open in split below",        "Ctrl+Shift+click",  !split_h);
     m->for_toolbar = false;
     m->x = x;
     m->y = y;

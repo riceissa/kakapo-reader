@@ -26,7 +26,8 @@
 // found as you type. Enter / Shift+Enter in the box, Ctrl+G / Ctrl+Shift+G
 // and F3 / Shift+F3 anywhere, N / Shift+N outside the box, or the up /
 // down buttons right of the box go to the next / previous match. Esc
-// leaves the box and hides the highlights.
+// leaves the box and hides the highlights. In a list of matches from many
+// documents (find.c) it's the only box, and Enter starts the search.
 //
 // Far right: the menu button (see menu.c).
 //
@@ -158,6 +159,10 @@ static void toolbar_begin_search_edit(Toolbar *t, Reader *r) {
 // the top of the view), so the view only moves if it has to.
 static void toolbar_search_changed(Reader *r, const char *query) {
     Search *s = &r->search;
+    if (r->find) { // not searched until Enter
+        snprintf(s->query, sizeof(s->query), "%s", query);
+        return;
+    }
     float from = (s->current >= 0 && s->current < s->hit_count) ? s->hits[s->current].y : r->scroll_y;
     search_set_query(r, query, from);
 }
@@ -180,8 +185,8 @@ static void toolbar_search_insert(Toolbar *t, Reader *r, const char *text) {
 // field, so the caller handles it as usual. view_h: the document view's
 // height (zooming keeps its middle in place).
 static bool toolbar_handle_event(Toolbar *t, Reader *r, const SDL_Event *e, int view_h) {
-    if (!r->doc) { toolbar_end_edit(t); return false; }
     bool search = t->focus == TOOLBAR_FIELD_SEARCH;
+    if (!r->doc && !(r->find && search)) { toolbar_end_edit(t); return false; }
 
     if (e->type == SDL_EVENT_TEXT_INPUT) {
         if (search) {
@@ -252,7 +257,9 @@ static bool toolbar_handle_event(Toolbar *t, Reader *r, const SDL_Event *e, int 
         toolbar_end_edit(t);
         break;
     case SDLK_RETURN: case SDLK_KP_ENTER: case SDLK_F3:
-        if (search) {
+        if (search && r->find) {
+            if (find_start(r)) toolbar_end_edit(t); // the keys are the list's now
+        } else if (search) {
             search_move(r, shift ? -1 : 1);
             t->replace_on_type = false;
         } else if (t->focus == TOOLBAR_FIELD_BOOK) {
@@ -297,6 +304,10 @@ static bool toolbar_handle_event(Toolbar *t, Reader *r, const SDL_Event *e, int 
     case SDLK_LEFT: case SDLK_RIGHT: case SDLK_HOME: case SDLK_END:
         t->replace_on_type = false; // "deselect"; the caret always sits at the end
         break;
+    case SDLK_DOWN: case SDLK_UP: case SDLK_PAGEDOWN: case SDLK_PAGEUP:
+        if (!r->find) break;
+        toolbar_end_edit(t); // into the list
+        return false;
     }
     return true; // everything else is swallowed while a field has focus
 }
@@ -342,6 +353,7 @@ static void toolbar_render(Toolbar *t, SDL_Renderer *renderer, int w, int h, flo
     float baseline = l.page_box.y + l.page_box.h * 0.5f + size * 0.35f;
     float sel_y = l.page_box.y + l.page_box.h * 0.2f, sel_h = l.page_box.h * 0.6f;
     bool has_doc = r->doc != nullptr;
+    bool can_search = has_doc || r->find;
     const Search *s = &r->search;
 
     // Page and zoom box text, right-aligned like number fields; the zoom
@@ -470,7 +482,8 @@ static void toolbar_render(Toolbar *t, SDL_Renderer *renderer, int w, int h, flo
             if (zoom_focus && show_caret) {
                 pixmap_fill_rect(pix, (int)(zoom_x + zoom_w - ime_after_w), (int)sel_y, line, (int)sel_h, theme.text);
             }
-
+        }
+        if (can_search) {
             bool search_focus = t->focus == TOOLBAR_FIELD_SEARCH;
             draw_field_frame(pix, l.search_box, search_focus, line);
             if (search_focus && selected && query[0]) {
@@ -483,7 +496,7 @@ static void toolbar_render(Toolbar *t, SDL_Renderer *renderer, int w, int h, flo
         // The focused box, for the IME (the caret is always at the end).
         SDL_FRect ime_box = {};
         float text_x0 = 0.0f, text_x1 = 0.0f; // where the box's text is
-        if (has_doc) switch (t->focus) {
+        if (can_search) switch (t->focus) {
         case TOOLBAR_FIELD_NONE: break;
         case TOOLBAR_FIELD_BOOK:   ime_box = l.book_box;   text_x0 = book_x;   text_x1 = book_x + book_w;     break;
         case TOOLBAR_FIELD_PAGE:   ime_box = l.page_box;   text_x0 = number_x; text_x1 = number_x + number_w; break;
@@ -580,7 +593,8 @@ static void toolbar_render(Toolbar *t, SDL_Renderer *renderer, int w, int h, flo
             ui_stroke(dev, (fz_point[]){ { ocx - arm, cy }, { ocx + arm, cy } }, 2, stroke, out_color);
             ui_stroke(dev, (fz_point[]){ { icx - arm, cy }, { icx + arm, cy } }, 2, stroke, in_color);
             ui_stroke(dev, (fz_point[]){ { icx, cy - arm }, { icx, cy + arm } }, 2, stroke, in_color);
-
+        }
+        if (can_search) {
             if (query[0]) {
                 ui_draw_text(dev, query, -1, query_x, baseline, size, theme.text);
             } else if (t->focus != TOOLBAR_FIELD_SEARCH) {
@@ -591,6 +605,8 @@ static void toolbar_render(Toolbar *t, SDL_Renderer *renderer, int w, int h, flo
                 // box's text is cut short at the front).
                 ui_ime_underline(dev, SDL_max(text_x0, text_x1 - ime_w), text_x1, baseline, size, pr);
             }
+        }
+        if (has_doc) {
             if (status[0]) {
                 float status_w = ui_text_width(status, -1, size);
                 ui_draw_text(dev, status, -1, l.search_box.x - SDL_roundf(10.0f * pr) - status_w, baseline, size, status_color);
@@ -599,7 +615,7 @@ static void toolbar_render(Toolbar *t, SDL_Renderer *renderer, int w, int h, flo
             // Previous / next match: chevrons pointing up / down, dim
             // while there's nothing to search for.
             uint32_t color = s->query[0] ? theme.text : theme.dim;
-            arm = SDL_roundf(4.0f * pr);
+            float arm = SDL_roundf(4.0f * pr), stroke = 1.5f * pr;
             float rise = SDL_roundf(2.0f * pr);
             for (int k = 0; k < 2; k++) {
                 SDL_FRect b = k == 0 ? l.search_prev : l.search_next;
@@ -630,7 +646,7 @@ static void toolbar_draw(Toolbar *t, SDL_Renderer *renderer, int out_w, int y, f
     const Search *s = &r->search;
     bool can_back = reader_history_peek(r, -1), can_forward = reader_history_peek(r, +1);
     char key[sizeof(t->drawn)];
-    snprintf(key, sizeof(key), "%d %d %p %d %d %d %d %.3f %d %d %d %d %d %s %d %d|%d %d %d %d %d %d %s|%d %s", can_back, can_forward, (void *)r->doc, (int)t->hover + 100 * t->menu_open, sidebar_open, out_w, h, pr,
+    snprintf(key, sizeof(key), "%d %d %p %d %d %d %d %.3f %d %d %d %d %d %s %d %d|%d %d %d %d %d %d %s|%d %s", can_back, can_forward, r->doc ? (void *)r->doc : (void *)r->find, (int)t->hover + 100 * t->menu_open, sidebar_open, out_w, h, pr,
              r->doc ? reader_current_page(r) : -1, r->page_count, zoom_percent(r->zoom), (int)t->focus,
              t->replace_on_type, t->number_text, r->has_book_offset, r->book_offset,
              s->visible, s->scanned, s->hit_count, s->current, r->page_count ? s->scanned * 100 / r->page_count : 0,

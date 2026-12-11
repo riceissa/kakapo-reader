@@ -40,6 +40,7 @@
 #include <SDL3/SDL.h>
 #include <mupdf/fitz.h>
 #include <mupdf/pdf.h>
+#include <dirent.h>
 #include <errno.h>
 #include <ftw.h>
 #include <limits.h>
@@ -69,6 +70,7 @@ static void        test_ShowOpenFileDialog(SDL_DialogFileCallback callback, void
 static void        test_run_display_list(fz_context *ctx, fz_display_list *list, fz_device *dev, fz_matrix ctm,
                                          fz_rect scissor, fz_cookie *cookie);
 static fz_page    *test_load_page(fz_context *ctx, fz_document *doc, int number);
+static DIR        *test_opendir(const char *path);
 
 // Every MuPDF context (the reader's, the documents', the tests') gets an
 // allocator that fills memory with 0x41 before freeing it, so code that
@@ -116,6 +118,7 @@ static fz_alloc_context test_fz_alloc = { nullptr, test_fz_malloc, test_fz_reall
 #define SDL_ShowSimpleMessageBox test_ShowSimpleMessageBox
 #define fz_run_display_list    test_run_display_list
 #define fz_load_page           test_load_page
+#define opendir                test_opendir
 #undef _DEFAULT_SOURCE // main.c defines it again
 #define main reader_main
 #include "../src/main.c"
@@ -131,6 +134,7 @@ static fz_alloc_context test_fz_alloc = { nullptr, test_fz_malloc, test_fz_reall
 #undef SDL_ShowSimpleMessageBox
 #undef fz_run_display_list
 #undef fz_load_page
+#undef opendir
 
 #include "make_docs.c"
 
@@ -187,6 +191,8 @@ static struct {
     // a step doesn't wait for the pages in view to be rendered.
     SDL_AtomicInt renders_held;
     bool ignore_renders;
+    SDL_AtomicInt folders_held; // while set, reading a folder off the main thread waits, as on a slow disk
+    bool ignore_finds; // a step doesn't wait for a search of many documents (find.c)
     SDL_AtomicInt pages_loaded; // how many times the reader loaded a page (any thread)
 
     int failures;
@@ -259,17 +265,34 @@ static void test_run_display_list(fz_context *ctx, fz_display_list *list, fz_dev
     fz_run_display_list(ctx, list, dev, ctm, scissor, cookie);
 }
 
+// Reading a folder: on a thread, not while the test holds that back.
+static DIR *test_opendir(const char *path) {
+    while (!SDL_IsMainThread() && SDL_GetAtomicInt(&T.folders_held)) SDL_Delay(1);
+    return opendir(path);
+}
+
 // Loading a page (to measure it, render it, read its text or links): counted.
 static fz_page *test_load_page(fz_context *ctx, fz_document *doc, int number) {
     SDL_AddAtomicInt(&T.pages_loaded, 1);
     return fz_load_page(ctx, doc, number);
 }
 
+// Whether r's search of many documents is still going on, or has found
+// something since the list was last drawn.
+static bool find_running(const Reader *r) {
+    if (!r->find || !r->find->job) return false;
+    SDL_LockMutex(find_lock);
+    const FindJob *job = r->find->job;
+    bool running = (job->threads > 0 && !job->cancelled) || r->find->seen_version != job->version; // or not all listed yet
+    SDL_UnlockMutex(find_lock);
+    return running;
+}
+
 // Whether the reader has more to do before what it shows is final.
 static bool reader_busy(void) {
     if (tab_count == 0) return false;
     for (Pane *p = pane_first_leaf(tabs[active_tab].root); p; p = pane_next_leaf(p)) {
-        if (search_scanning(p->reader)) return true;
+        if (search_scanning(p->reader) || (find_running(p->reader) && !T.ignore_finds)) return true;
         if (p->reader->pages_missing > 0 && !T.ignore_renders) return true; // pages still rendering
     }
     return false;
@@ -4584,7 +4607,7 @@ TEST(find_file_in_folder_lists_all_its_documents) {
     CHECK_INT(palette_find("Find file in folder…"), -1); // not in a folder's tab
     key(SDL_SCANCODE_ESCAPE, 0);
     open_folder(books);
-    FolderFiles files = folder_files(folder()); // (the reader is parked: ui.ctx is free)
+    FolderFiles files = folder_files(ui.ctx, folder()); // (the reader is parked: ui.ctx is free)
     CHECK_INT(files.count, 5);
     CHECK_STR(((const char **)files.shown.base)[0], "My Books/papers/old/toc.pdf");
     CHECK(!files.partial);
@@ -4781,6 +4804,475 @@ TEST(a_portal_folder_is_listed_by_its_real_path) {
     open_folder("");
     snprintf(want, sizeof(want), "%s/", host);
     CHECK_STR(T.picker_folder, want);
+}
+
+// --- Searching many documents (find.c) ------------------------------------------------
+
+static Find *matches(void) { return reader()->find; }
+
+// The rows of the list of matches: "Sample.pdf 3| 2 …before[match]after|",
+// each match's text cut to a few characters around it, the selected row with a '>'.
+static const char *matches_text(void) {
+    static char out[8192];
+    size_t n = 0;
+    out[0] = 0;
+    const Find *f = matches();
+    for (int row = 0; f && row < f->row_count && n < sizeof(out) - 256; row++) {
+        int d = 0, h = 0;
+        if (!find_at_row(f->job, row, &d, &h)) break;
+        const FindDoc *found = &f->job->docs[d];
+        const char *mark = d == f->sel_doc && h == f->sel_hit ? ">" : "";
+        if (h < 0) {
+            n += (size_t)snprintf(out + n, sizeof(out) - n, "%s%s %d|", mark, found->name, found->listed);
+        } else {
+            const FindHit *hit = &found->hits[h];
+            size_t len = strlen(hit->before);
+            n += (size_t)snprintf(out + n, sizeof(out) - n, "%s %d %s[%s]%.6s|", mark, hit->page + 1,
+                                  hit->before + (len > 5 ? len - 5 : 0), hit->match, hit->after);
+        }
+    }
+    return out;
+}
+
+static const char *matches_status(void) {
+    static char title[PATH_MAX + 300], status[300];
+    find_status(matches(), title, sizeof(title), status, sizeof(status));
+    return status;
+}
+
+// Where row `row` of the list is, for a click on it.
+static SDL_FPoint match_row(int row) {
+    SDL_Rect l = find_list_rect(tab()->focus->rect, 1.0f);
+    return (SDL_FPoint){ (float)l.x + 120.0f, (float)l.y + ((float)row - matches()->scroll + 0.5f) * SIDEBAR_ROW_PX };
+}
+
+// Pick `item` in the menu a right click on row `row` opens (built here as
+// main() does: `open` is what a click does, or nullptr).
+#define match_menu(row, item, open) match_menu_at(__FILE__, __LINE__, row, item, open)
+static void match_menu_at(const char *file, int line, int row, enum menu_item item, const char *open) {
+    SDL_FPoint p = match_row(row);
+    right_click(p.x, p.y);
+    Menu m = {};
+    menu_open_match(&m, p.x, p.y, open, true, true, true);
+    menu_pick_in(file, line, &m, item);
+}
+
+// Whether the view shows the current match of `query`, which is number
+// `nth` (from 0) in the document.
+#define CHECK_AT_MATCH(query_, nth) \
+    do { const Search *s_ = &reader()->search; \
+         CHECK_STR(s_->query, query_); \
+         CHECK_INT(s_->current, nth); \
+         CHECK(s_->visible); \
+         if (s_->current >= 0) { \
+             float down_ = (s_->hits[s_->current].y - reader()->scroll_y) / view_h_pt(); \
+             CHECK(down_ > 0.0f && down_ < 1.0f); \
+         } } while (0)
+
+// Ctrl+Shift+F in a folder's tab searches all its documents when Enter is
+// pressed, into a new tab. A click on a match opens it in the folder's tab.
+TEST(search_folder_lists_matches_and_opens_them_in_the_folders_tab) {
+    const char *books = make_books();
+    make_link(out_file("home/My Books/papers/book.epub"), doc("book.epub"));
+    launch(doc("labels.pdf"));
+    open_folder(books);
+    click_at(tree_row("wide.pdf"));
+    ctrl_shift(SDL_SCANCODE_F);
+    CHECK_INT(tab_count, 3);
+    CHECK_INT(active_tab, 2);
+    REQUIRE(matches());
+    CHECK_STR(matches()->folder, books);
+    CHECK_STR(bar_label(2), "Search");
+    CHECK_STR(window_title(), "Search");
+    CHECK_CONTAINS(matches_status(), "press Enter");
+    screenshot("empty");
+    type("zebra"); // into the box, which has focus
+    CHECK_STR(reader()->search.query, "zebra");
+    CHECK(!matches()->job); // not before Enter
+    SDL_FPoint named = tab_point(2);
+    Patch name = patch_take((SDL_FRect){ named.x - 40.0f, named.y - 8.0f, 60.0f, 16.0f });
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_STR(matches_text(), "Sample.pdf 3|> 2 e. a [zebra] was s| 5 e. a [zebra] was s| 9 e. a [zebra] was s|");
+    CHECK_STR(matches_status(), "3 matches in 1 document; searched 6 documents (1 couldn't be read)");
+    CHECK_STR(bar_label(2), "Search: zebra");
+    CHECK(patch_changed(name) > 10); // and the tab bar shows it
+    CHECK_COLOR(3.0f, match_row(1).y, theme.selected);
+    mouse_move(match_row(2).x, match_row(2).y);
+    CHECK_INT(T.cursor, SDL_SYSTEM_CURSOR_POINTER);
+    screenshot("zebra");
+
+    // Into the folder's tab, in place of wide.pdf. The other tabs stay.
+    click_at(match_row(2));
+    CHECK_INT(tab_count, 3);
+    CHECK_INT(active_tab, 1);
+    CHECK_STR(bar_label(1), "My Books: Sample.pdf");
+    CHECK_AT_MATCH("zebra", 1);
+    key(SDL_SCANCODE_N, 0); // on to the next one in it
+    CHECK_AT_MATCH("zebra", 2);
+    alt(SDL_SCANCODE_LEFT); // back before that, then to where it was opened, then to the other document
+    for (int i = 0; i < 4 && strcmp(tab_name(1), "wide.pdf") != 0; i++) alt(SDL_SCANCODE_LEFT);
+    CHECK_STR(bar_label(1), "My Books: wide.pdf");
+
+    // The list is as it was. A subfolder's document, with a line break in a match.
+    alt(SDL_SCANCODE_3);
+    CHECK_INT(matches()->sel_hit, 1);
+    ctrl(SDL_SCANCODE_F);
+    type("the target");
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_CONTAINS(matches_text(), "book.epub 2|> 1 k to [the target] pleas|");
+    CHECK_STR(matches()->job->docs[matches()->sel_doc].folder, "My Books/papers");
+    key(SDL_SCANCODE_DOWN, 0);
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_STR(bar_label(1), "My Books: book.epub");
+    CHECK_AT_MATCH("the target", 1);
+
+    // Without its tab, the folder's documents open in a new one.
+    click_rect(tab_close_button(1));
+    CHECK_INT(tab_count, 2);
+    alt(SDL_SCANCODE_2);
+    REQUIRE(matches());
+    click_at(match_row(1));
+    CHECK_INT(tab_count, 3);
+    CHECK(!folder());
+    CHECK_STR(tab_name(active_tab), "book.epub");
+    CHECK_AT_MATCH("the target", 0);
+}
+
+// "Search all open documents…" searches every tab and pane, also those the
+// session brought back that haven't been looked at, without opening them.
+// A click goes to where the document is open.
+TEST(search_all_open_documents_finds_them_in_any_tab_or_pane) {
+    if (T.phase == 0) {
+        launch(doc("labels.pdf"), doc("sample.pdf"), doc("book.epub"));
+        ctrl(SDL_SCANCODE_RETURN); // book.epub twice
+        alt(SDL_SCANCODE_1);
+        next_phase();
+    }
+    launch();
+    CHECK_INT(tab_count, 3);
+    CHECK(!tabs[1].focus->reader->doc);
+    ctrl_shift(SDL_SCANCODE_F);
+    REQUIRE(matches());
+    CHECK_STR(matches()->folder, "");
+    type("parrot");
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_STR(matches_text(), "sample.pdf 1|> 3 rnal [parrot] of Ne|");
+    CHECK_STR(matches_status(), "1 match in 1 document; searched 3 documents"); // each once
+    CHECK(tabs[1].focus->reader->untried);
+    CHECK(tabs[2].focus->reader->untried);
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_INT(tab_count, 4);
+    CHECK_INT(active_tab, 1);
+    CHECK(reader()->doc);
+    CHECK_AT_MATCH("parrot", 0);
+
+    // From a document, the list starts with what it's searched for.
+    ctrl_shift(SDL_SCANCODE_F);
+    CHECK_INT(tab_count, 5);
+    CHECK_STR(matches()->job->query, "parrot");
+    CHECK_INT(matches()->row_count, 2);
+    type("trees with"); // replaces it
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_CONTAINS(matches_text(), "book.epub 22|> 1 bing [trees with] its b|");
+    // Open in two panes: the focused one goes there.
+    const Reader *focused = tabs[2].focus->reader;
+    const Reader *other = tabs[2].root->child[focused == tabs[2].root->child[0]->reader]->reader;
+    click_at(match_row(4));
+    CHECK_INT(active_tab, 2);
+    CHECK(reader() == focused);
+    CHECK_AT_MATCH("trees with", 3);
+    CHECK_STR(other->search.query, "");
+    // The very match, not just the first on its line or page.
+    ctrl_shift(SDL_SCANCODE_F);
+    type("e");
+    key(SDL_SCANCODE_RETURN, 0);
+    const Find *f = matches();
+    int book = find_row_of(f->job, 2, -1);
+    CHECK_STR(f->job->docs[2].name, "book.epub");
+    f->job->docs[0].collapsed = f->job->docs[1].collapsed = true;
+    step();
+    book = find_row_of(f->job, 2, -1);
+    click_at(match_row(book + 1 + 13));
+    CHECK_AT_MATCH("e", 13);
+}
+
+// The right-click menu on a match, and Ctrl+click: beside the list, below
+// it, or in a new tab. Once it's open beside the list, clicks go there.
+TEST(matches_open_beside_the_list_or_in_a_new_tab) {
+    const char *books = make_books();
+    launch(doc("labels.pdf"));
+    open_folder(books);
+    ctrl_shift(SDL_SCANCODE_F);
+    type("zebra");
+    key(SDL_SCANCODE_RETURN, 0);
+    match_menu(2, MENU_MATCH_TAB, "Open in the folder's tab");
+    CHECK_INT(tab_count, 4);
+    CHECK_INT(active_tab, 3);
+    CHECK_STR(bar_label(3), "Sample.pdf");
+    CHECK_AT_MATCH("zebra", 1);
+    ctrl(SDL_SCANCODE_W);
+    alt(SDL_SCANCODE_3);
+    REQUIRE(matches());
+
+    right_click(match_row(3).x, match_row(3).y);
+    screenshot("menu");
+    key(SDL_SCANCODE_ESCAPE, 0);
+    match_menu(3, MENU_MATCH_SPLIT_V, "Open in the folder's tab");
+    CHECK_INT(tab_count, 3);
+    CHECK_INT(active_tab, 2);
+    REQUIRE(tab()->root->split == SPLIT_V);
+    CHECK(tab()->root->child[0]->reader->find);
+    CHECK_STR(reader()->path, out_file("home/My Books/Sample.pdf"));
+    CHECK_AT_MATCH("zebra", 2);
+    screenshot("split");
+    // Now it's open here.
+    tab()->focus = tab()->root->child[0];
+    step();
+    match_menu(1, MENU_MATCH_OPEN, "Go to where it's open");
+    CHECK_INT(active_tab, 2);
+    CHECK_INT(pane_count(tab()->root), 2);
+    CHECK(tab()->focus == tab()->root->child[1]);
+    CHECK_AT_MATCH("zebra", 0);
+    ctrl(SDL_SCANCODE_W);
+    REQUIRE(matches());
+
+    T.mods = SDL_KMOD_LCTRL | SDL_KMOD_LSHIFT;
+    click_at(match_row(1));
+    T.mods = 0;
+    CHECK_INT(tab()->root->split, SPLIT_H);
+    CHECK_AT_MATCH("zebra", 0);
+    ctrl(SDL_SCANCODE_W);
+    ctrl(SDL_SCANCODE_RETURN);
+    CHECK_INT(tab()->root->split, SPLIT_V);
+    CHECK_AT_MATCH("zebra", 0);
+    CHECK_STR(bar_label(1), "My Books"); // the folder's tab is as it was
+}
+
+// Moving in the list with the keys, the wheel and the scrollbar, and
+// collapsing a document's matches.
+TEST(a_list_of_matches_scrolls_and_collapses) {
+    launch(doc("sample.pdf"), doc("toc.pdf"));
+    ctrl_shift(SDL_SCANCODE_F);
+    type("page");
+    key(SDL_SCANCODE_RETURN, 0);
+    Find *f = matches();
+    REQUIRE(f);
+    CHECK_INT(f->job->docs[1].listed, 60);
+    int first_doc = f->job->docs[0].listed;
+    CHECK_INT(f->row_count, 2 + first_doc + 60);
+    screenshot("long");
+    key(SDL_SCANCODE_END, 0);
+    CHECK_INT(find_selected_row(f), f->row_count - 1);
+    SDL_FPoint last = match_row(f->row_count - 1);
+    CHECK(last.y < (float)WINDOW_H);
+    CHECK_COLOR(3.0f, last.y, theme.selected);
+    key(SDL_SCANCODE_PAGEUP, 0);
+    CHECK(find_selected_row(f) < f->row_count - 10);
+    key(SDL_SCANCODE_HOME, 0);
+    CHECK_INT(find_selected_row(f), 0);
+    CHECK_NEAR(f->scroll, 0.0f, 0.0f);
+    shift(SDL_SCANCODE_N); // around to the last match, and on to the first
+    CHECK_INT(find_selected_row(f), f->row_count - 1);
+    key(SDL_SCANCODE_N, 0);
+    CHECK_INT(find_selected_row(f), 1);
+    CHECK_NEAR(f->scroll, 0.0f, 0.0f);
+
+    wheel(300, 400, 0, -2);
+    CHECK_NEAR(f->scroll, 6.0f, 0.01f);
+    SDL_FRect strip;
+    ScrollbarGeometry g = find_scrollbar(f, tab()->focus->rect, 1.0f, &strip);
+    REQUIRE(g.scrollable);
+    float x = strip.x + strip.w / 2.0f;
+    drag((SDL_FPoint){ x, g.thumb_pos + 5.0f }, (SDL_FPoint){ x, (float)WINDOW_H });
+    CHECK_NEAR(f->scroll, (float)(f->row_count - sidebar_rows_fit((float)find_list_rect(tab()->focus->rect, 1.0f).h, 1.0f)), 0.1f);
+    CHECK_INT(tab_count, 3); // the drag opened nothing
+
+    // A click on a heading; Left and Right.
+    key(SDL_SCANCODE_HOME, 0);
+    click_at(match_row(0));
+    CHECK_INT(f->row_count, 2 + 60);
+    CHECK_CONTAINS(matches_text(), "|toc.pdf 60|");
+    click_at(match_row(0));
+    CHECK_INT(f->row_count, 2 + first_doc + 60);
+    key(SDL_SCANCODE_DOWN, 0);
+    key(SDL_SCANCODE_DOWN, 0);
+    key(SDL_SCANCODE_LEFT, 0);
+    CHECK_INT(f->row_count, 2 + 60);
+    CHECK_INT(find_selected_row(f), 0);
+    key(SDL_SCANCODE_RIGHT, 0);
+    CHECK_INT(f->row_count, 2 + first_doc + 60);
+    CHECK_INT(active_tab, 2);
+}
+
+// A list of matches closes, reopens and searches again like a document
+// reloads; opening a document doesn't replace it; it isn't in the session.
+TEST(a_list_of_matches_is_a_pane_like_others_but_not_saved) {
+    if (T.phase == 0) {
+        launch(doc("sample.pdf"));
+        ctrl_shift(SDL_SCANCODE_F);
+        key(SDL_SCANCODE_RETURN, 0); // nothing typed: nothing to look for
+        CHECK(!matches()->job);
+        type("zebra");
+        key(SDL_SCANCODE_RETURN, 0);
+        CHECK_INT(matches()->row_count, 4);
+        ctrl(SDL_SCANCODE_W);
+        CHECK_INT(tab_count, 1);
+        ctrl_shift(SDL_SCANCODE_T);
+        REQUIRE(matches());
+        CHECK_INT(matches()->row_count, 4);
+        CHECK_STR(bar_label(1), "Search: zebra");
+
+        // The open dialog: Esc leaves the list alone, Shift+Enter ("in this pane") doesn't replace it.
+        ctrl(SDL_SCANCODE_O);
+        key(SDL_SCANCODE_ESCAPE, 0);
+        CHECK_INT(tab_count, 2);
+        ctrl(SDL_SCANCODE_P);
+        type("sample");
+        shift(SDL_SCANCODE_RETURN);
+        CHECK_INT(tab_count, 3);
+        CHECK(tabs[1].focus->reader->find);
+        ctrl(SDL_SCANCODE_W);
+
+        // Open documents have changed: F5 looks again, for the same.
+        alt(SDL_SCANCODE_1);
+        ctrl(SDL_SCANCODE_W);
+        REQUIRE(matches());
+        key(SDL_SCANCODE_F5, 0);
+        CHECK_INT(matches()->row_count, 0);
+        CHECK_STR(matches_status(), "No matches; searched 0 documents");
+        key(SDL_SCANCODE_RETURN, 0); // nothing to go to
+        key(SDL_SCANCODE_DOWN, 0);
+        key(SDL_SCANCODE_F12, 0); // no table of contents
+        CHECK(!reader()->sidebar_open);
+        ctrl(SDL_SCANCODE_P);
+        type("sample");
+        ctrl(SDL_SCANCODE_RETURN); // beside it
+        CHECK_INT(pane_count(tab()->root), 2);
+        CHECK_STR(tab_name(0), "sample.pdf");
+        next_phase();
+    }
+    launch();
+    CHECK_INT(tab_count, 1);
+    CHECK_INT(pane_count(tab()->root), 1);
+    CHECK_STR(tab_name(0), "sample.pdf");
+    CHECK(reader()->doc);
+}
+
+// The search goes on while other things happen: another search, the tab
+// closing, the reader quitting.
+TEST(searching_many_documents_can_be_interrupted) {
+    for (int i = 0; i < 60; i++) {
+        char name[64];
+        snprintf(name, sizeof(name), "home/Many/doc %02d.pdf", i);
+        make_link(out_file(name), doc(i % 2 ? "toc.pdf" : "sample.pdf"));
+    }
+    launch(doc("labels.pdf"));
+    open_folder(out_file("home/Many"));
+    ctrl_shift(SDL_SCANCODE_F);
+    T.ignore_finds = true;
+    type("page");
+    // Enter twice before the next frame: the second has nothing to go to yet.
+    key_events(SDL_SCANCODE_RETURN, 0);
+    key_events(SDL_SCANCODE_RETURN, 0);
+    step();
+    REQUIRE(matches());
+    ctrl(SDL_SCANCODE_F);
+    type("zebra");
+    key(SDL_SCANCODE_RETURN, 0); // another one instead
+    ctrl(SDL_SCANCODE_W);        // closed: it stops, and says so when it's back
+    ctrl_shift(SDL_SCANCODE_T);
+    REQUIRE(matches());
+    CHECK(!find_running(reader()));
+    CHECK(matches()->job->threads == 0 || strstr(matches_status(), "F5 searches again"));
+    T.ignore_finds = false;
+    key(SDL_SCANCODE_F5, 0);
+    CHECK_STR(matches_status(), "90 matches in 30 documents; searched 60 documents");
+    // In the folder's order, whichever was searched first.
+    CHECK_INT(find_row_of(matches()->job, 2, -1), 4);
+    CHECK_CONTAINS(matches_text(), "doc 00.pdf 3|> 2 e. a [zebra] was s| 5 e. a [zebra] was s| 9 e. a [zebra] was s|doc 02.pdf 3|");
+
+    // While matches come in above it, what's in view stays there.
+    T.ignore_finds = true;
+    Find *f = matches();
+    key(SDL_SCANCODE_END, 0);
+    int d = f->top_doc, h = f->top_hit;
+    SDL_LockMutex(find_lock);
+    FindDoc *first = &f->job->docs[0];
+    first->hits = realloc(first->hits, 8 * sizeof(*first->hits));
+    for (int i = 3; i < 8; i++) first->hits[i] = first->hits[0];
+    first->hit_count = first->hit_cap = 8;
+    find_notify(f->job);
+    SDL_UnlockMutex(find_lock);
+    key(SDL_SCANCODE_LSHIFT, 0);
+    CHECK_INT(f->row_count, 30 + 90 + 5);
+    CHECK_INT(f->top_doc, d);
+    CHECK_INT(f->top_hit, h);
+
+    ctrl(SDL_SCANCODE_F);
+    type("page");
+    key(SDL_SCANCODE_RETURN, 0);
+    quit(); // in the middle of it
+}
+
+// Listing a folder can take seconds (one from the portal, in a Flatpak).
+// Enter shows that the search is on right away all the same.
+TEST(searching_a_slow_folder_shows_at_once_that_it_is_searching) {
+    const char *books = make_books();
+    launch(doc("labels.pdf"));
+    open_folder(books);
+    ctrl_shift(SDL_SCANCODE_F);
+    type("zebra");
+    Patch top = patch_take((SDL_FRect){ 0, (float)geometry().view.y, 400, FIND_HEAD_PX });
+    T.ignore_finds = true;
+    SDL_SetAtomicInt(&T.folders_held, 1);
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_STR(matches_status(), "Looking for documents in the folder…");
+    CHECK_STR(bar_label(2), "Search: zebra");
+    CHECK(patch_changed(top) > 100);
+    screenshot("looking");
+    // The reader goes on meanwhile: other tabs, and stopping it.
+    alt(SDL_SCANCODE_1);
+    CHECK_STR(window_title(), "labels.pdf");
+    alt(SDL_SCANCODE_3);
+    key(SDL_SCANCODE_DOWN, 0);
+    ctrl(SDL_SCANCODE_W);
+    ctrl_shift(SDL_SCANCODE_T);
+    CHECK_STR(matches_status(), "Stopped. F5 searches again");
+    key(SDL_SCANCODE_F5, 0);
+    CHECK_STR(matches_status(), "Looking for documents in the folder…");
+    SDL_SetAtomicInt(&T.folders_held, 0);
+    T.ignore_finds = false;
+    step();
+    CHECK_STR(matches_status(), "3 matches in 1 document; searched 5 documents (1 couldn't be read)");
+}
+
+// The palette offers each search where it makes sense.
+TEST(palette_offers_searching_many_documents) {
+    const char *books = make_books();
+    launch(doc("sample.pdf"));
+    ctrl(SDL_SCANCODE_K);
+    CHECK_INT(palette_find("Search folder…"), -1);
+    CHECK(palette_find("Search all open documents…") >= 0);
+    key(SDL_SCANCODE_ESCAPE, 0);
+    open_folder(books);
+    palette_run("search folder");
+    REQUIRE(matches());
+    CHECK_STR(matches()->folder, books);
+    type("zebra");
+    key(SDL_SCANCODE_RETURN, 0);
+    palette_run("search again");
+    CHECK_INT(matches()->row_count, 4);
+    alt(SDL_SCANCODE_2);
+    palette_run("search all open"); // in a folder's tab too
+    REQUIRE(matches());
+    CHECK_STR(matches()->folder, "");
+    // In dark, and in a narrow pane.
+    toolbar_menu(MENU_UI_DARK);
+    ctrl(SDL_SCANCODE_F);
+    type("kakapo");
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_INT(matches()->row_count, 3);
+    screenshot("dark");
 }
 
 // The system picker (the Flatpak's): the file picked opens in a new tab,
@@ -5305,6 +5797,14 @@ static const Test TESTS[] = {
     T_(folders_are_remembered_and_their_tabs_restored),
     T_(a_folder_tree_follows_the_folder_and_scrolls),
     T_(a_portal_folder_is_listed_by_its_real_path),
+    T_(search_folder_lists_matches_and_opens_them_in_the_folders_tab),
+    T_(search_all_open_documents_finds_them_in_any_tab_or_pane),
+    T_(matches_open_beside_the_list_or_in_a_new_tab),
+    T_(a_list_of_matches_scrolls_and_collapses),
+    T_(a_list_of_matches_is_a_pane_like_others_but_not_saved),
+    T_(searching_many_documents_can_be_interrupted),
+    T_(searching_a_slow_folder_shows_at_once_that_it_is_searching),
+    T_(palette_offers_searching_many_documents),
     T_(palette_puts_recently_used_commands_first),
     T_(palette_works_with_the_mouse),
 };

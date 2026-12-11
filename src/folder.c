@@ -99,8 +99,9 @@ static int compare_nodes(const void *a, const void *b) {
 //
 // With `budget`, reads every subfolder instead (but follows no symlinks to
 // folders, which could go round in circles), until it has seen *budget
-// names. Returns false if the folder can't be read.
-static bool folder_read(Arena *a, TreeNode *dir, const char *path, const TreeNode *old, int *budget) {
+// names. Returns false if the folder can't be read. ctx tells documents
+// from other files: ui.ctx, or a thread's own.
+static bool folder_read(fz_context *ctx, Arena *a, TreeNode *dir, const char *path, const TreeNode *old, int *budget) {
     dir->child = nullptr;
     DIR *dp = opendir(path);
     if (!dp) return false;
@@ -118,7 +119,7 @@ static bool folder_read(Arena *a, TreeNode *dir, const char *path, const TreeNod
             char full[PATH_MAX];
             is_dir = path_join(full, sizeof(full), path, de->d_name) && path_is_dir(full);
         }
-        if (!is_dir && !fz_recognize_document(ui.ctx, de->d_name)) continue;
+        if (!is_dir && !fz_recognize_document(ctx, de->d_name)) continue;
 
         TreeNode *node = arena_push(a, sizeof(*node));
         *node = (TreeNode){ .name = arena_strdup(a, de->d_name), .parent = dir, .depth = dir->parent ? dir->depth + 1 : 0,
@@ -140,7 +141,7 @@ static bool folder_read(Arena *a, TreeNode *dir, const char *path, const TreeNod
         while (was && !(was->open && strcmp(was->name, node->name) == 0)) was = was->next;
         bool open = budget ? !node->is_link && *budget > 0 : was != nullptr;
         char full[PATH_MAX];
-        if (open && path_join(full, sizeof(full), path, node->name)) node->open = folder_read(a, node, full, was, budget);
+        if (open && path_join(full, sizeof(full), path, node->name)) node->open = folder_read(ctx, a, node, full, was, budget);
     }
     return true;
 }
@@ -167,7 +168,7 @@ static void folder_rescan(Folder *f) {
     TreeNode *root = arena_push(a, sizeof(*root));
     root->name   = "";
     root->is_dir = root->open = true;
-    f->unreadable = !folder_read(a, root, f->path, f->root, nullptr);
+    f->unreadable = !folder_read(ui.ctx, a, root, f->path, f->root, nullptr);
     f->root  = root;
     f->arena = !f->arena;
     folder_update_visible(f);
@@ -176,7 +177,7 @@ static void folder_rescan(Folder *f) {
 static void folder_toggle(Folder *f, TreeNode *node) {
     char path[PATH_MAX];
     node->open = !node->open && folder_node_path(f, node, path, sizeof(path)) &&
-                 folder_read(&f->arenas[f->arena], node, path, nullptr, nullptr);
+                 folder_read(ui.ctx, &f->arenas[f->arena], node, path, nullptr, nullptr);
     folder_update_visible(f);
 }
 
@@ -265,13 +266,14 @@ static void folder_append_files(FolderFiles *files, const TreeNode *dir, const c
 }
 
 // Every document in f and its subfolders, in the tree's order. The paths
-// are shown from the folder's name on. Release the arenas after.
-static FolderFiles folder_files(const Folder *f) {
+// are shown from the folder's name on. Release the arenas after. This can
+// take seconds: in a Flatpak, a folder is read through the portal, slowly.
+static FolderFiles folder_files(fz_context *ctx, const Folder *f) {
     FolderFiles files = {};
     Arena a = {};
     TreeNode root = { .name = "", .is_dir = true };
     int budget = FOLDER_FIND_BUDGET;
-    folder_read(&a, &root, f->path, nullptr, &budget);
+    folder_read(ctx, &a, &root, f->path, nullptr, &budget);
     files.partial = budget <= 0;
     arena_append(&files.paths, 0);
     arena_append(&files.shown, 0);
