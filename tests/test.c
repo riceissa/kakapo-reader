@@ -977,7 +977,7 @@ TEST(opens_pdf_from_command_line) {
     CHECK(r->is_pdf);
     CHECK_INT(current_page(), 0);
     CHECK_INT(zoom_percent(r->zoom), 100);
-    CHECK_STR(window_title(), "sample.pdf  [1 / 12]  100%");
+    CHECK_STR(window_title(), "sample.pdf");
 
     // The page is drawn: white paper, dark text, the gray window around it.
     PaneGeometry g = geometry();
@@ -1092,7 +1092,7 @@ TEST(home_and_end_go_to_the_ends) {
     key(SDL_SCANCODE_END, 0);
     CHECK_NEAR(r->scroll_y, r->doc_h - view_h_pt(), 0.01);
     CHECK_INT(current_page(), 11);
-    CHECK_STR(window_title(), "sample.pdf  [12 / 12]  100%");
+    CHECK_STR(window_title(), "sample.pdf");
     key(SDL_SCANCODE_HOME, 0);
     CHECK_NEAR(r->scroll_y, 0, 0.01);
 }
@@ -1183,7 +1183,7 @@ TEST(plus_minus_and_ctrl_keys_zoom) {
     CHECK_INT(zoom_percent(r->zoom), 110);
     CHECK_NEAR(r->scale, PIXELS_PER_POINT * 1.1f, 0.001);
     CHECK_NEAR(r->scroll_y + view_h_pt() / 2.0f, middle, 0.5); // the middle stays put
-    CHECK_STR(window_title(), "sample.pdf  [4 / 12]  110%");
+    CHECK_STR(window_title(), "sample.pdf");
     type("-");
     CHECK_INT(zoom_percent(r->zoom), 100);
     type("-");
@@ -2666,10 +2666,10 @@ TEST(tabs_switch_with_keys) {
     launch(doc("sample.pdf"), doc("labels.pdf"), doc("wide.pdf"), doc("book.epub"));
     CHECK_INT(tab_count, 4);
     CHECK_INT(active_tab, 3); // the last one opened
-    CHECK_STR(window_title(), "book.epub  [1 / 4]  100%");
+    CHECK_STR(window_title(), "book.epub");
     ctrl(SDL_SCANCODE_PAGEDOWN);
     CHECK_INT(active_tab, 0);
-    CHECK_STR(window_title(), "sample.pdf  [1 / 12]  100%");
+    CHECK_STR(window_title(), "sample.pdf");
     ctrl(SDL_SCANCODE_PAGEUP);
     CHECK_INT(active_tab, 3);
     ctrl(SDL_SCANCODE_PAGEUP);
@@ -3629,7 +3629,7 @@ static void write_session_with_a_missing_tab(int active) {
         CHECK_INT(current_page(), 5); \
         CHECK_INT(zoom_percent(reader()->zoom), 150); \
         CHECK(reader()->sidebar_open); \
-        CHECK_CONTAINS(window_title(), "sample.pdf  [6 / "); \
+        CHECK_STR(window_title(), "sample.pdf"); \
     } while (0)
 
 TEST(a_file_missing_at_startup_keeps_its_tab_until_ctrl_r_opens_it) {
@@ -3843,7 +3843,7 @@ TEST(ctrl_r_and_f5_reload_a_changed_file_where_it_was) {
     CHECK(r->sidebar_open);
     CHECK_STR(r->search.query, "zebra");
     CHECK_INT(r->back_count, back);
-    CHECK_CONTAINS(window_title(), "rebuilt.pdf  [6 / 8]  125%");
+    CHECK_STR(window_title(), "rebuilt.pdf");
 
     // F5 too. The search runs again in the new text, without moving the view.
     rebuild_as("sample.pdf");

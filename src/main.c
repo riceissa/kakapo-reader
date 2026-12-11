@@ -2522,11 +2522,11 @@ int main(int argc, char **argv) {
             cursor_shown = want;
         }
 
-        // The window title follows the focused pane.
+        // The window title follows the focused pane. Just the name: the page
+        // and zoom are in the toolbar.
         char title[PATH_MAX + 64];
         if (reader->doc) {
-            snprintf(title, sizeof(title), "%s  [%d / %d]  %d%%", tab_title(reader), reader_current_page(reader) + 1,
-                     reader->page_count, zoom_percent(reader->zoom));
+            snprintf(title, sizeof(title), "%s", tab_title(reader));
         } else if (reader->missing) {
             tab_label(reader, title, sizeof(title));
         } else {
