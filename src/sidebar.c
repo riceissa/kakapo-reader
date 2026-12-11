@@ -234,7 +234,7 @@ static void sidebar_render(Sidebar *sb, SDL_Renderer *renderer, const SidebarRow
     fz_var(dev);
     fz_try(ctx) {
         pix = fz_new_pixmap(ctx, fz_device_rgb(ctx), w, h, nullptr, 0);
-        pixmap_fill_rect(pix, 0, 0, w, h, theme.panel);
+        pixmap_fill_rect(pix, 0, 0, w, h, theme.sidebar);
         // Divider; highlighted while being dragged.
         pixmap_fill_rect(pix, w - (dragging ? 2 * line : line), 0, dragging ? 2 * line : line, h,
                          dragging ? theme.accent : theme.border);

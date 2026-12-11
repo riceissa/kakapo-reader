@@ -49,9 +49,9 @@
 // built-in cursor. So in a Flatpak we read them from the portal and set
 // those before SDL_Init, which starts libdecor (theme_cursor_for_title_bar).
 //
-// Skins change how the interface looks in light and in dark: Default, or
-// Fairytale (fairytale.c). Never the pages: those look the same in every
-// skin.
+// Skins change how the interface looks in light and in dark: Default,
+// Fairytale (fairytale.c) or Tropical (tropical.c). Never the pages: those
+// look the same in every skin.
 //
 // In the dark document theme pages are recolored after rendering: white paper
 // becomes a soft near-black and black ink a soft off-white (not a plain
@@ -69,6 +69,7 @@
 enum skin : int {
     SKIN_DEFAULT,
     SKIN_FAIRYTALE, // pink and cream, clouds and rainbows; a night sky when dark
+    SKIN_TROPICAL,  // a sunny river in the jungle; sunset when dark
     SKIN_COUNT,
 };
 
@@ -76,7 +77,8 @@ typedef struct {
     bool     dark;
     enum skin skin;
     uint32_t window_bg;    // behind and between pages
-    uint32_t panel;        // toolbar, sidebar, active tab, dialogs
+    uint32_t panel;        // toolbar, active tab, dialogs
+    uint32_t sidebar;      // table of contents, folder tree
     uint32_t panel_dark;   // tab bar behind the tabs
     uint32_t field;        // inside text boxes
     uint32_t border;
@@ -96,6 +98,7 @@ static const Theme THEME_LIGHT = {
     .dark         = false,
     .window_bg    = 0xD4D4D4,
     .panel        = 0xF3F3F3,
+    .sidebar      = 0xF3F3F3,
     .panel_dark   = 0xE1E1E1,
     .field        = 0xFFFFFF,
     .border       = 0xC2C2C2,
@@ -116,6 +119,7 @@ static const Theme THEME_DARK = {
     .dark         = true,
     .window_bg    = 0x121212,
     .panel        = 0x2B2B2B,
+    .sidebar      = 0x2B2B2B,
     .panel_dark   = 0x1E1E1E,
     .field        = 0x1E1E1E,
     .border       = 0x4A4A4A,
@@ -139,6 +143,7 @@ static const Theme THEME_FAIRYTALE_LIGHT = {
     .skin         = SKIN_FAIRYTALE,
     .window_bg    = 0xF4E4EA, // pale rose
     .panel        = 0xFFF8EF, // cream
+    .sidebar      = 0xFFF8EF,
     .panel_dark   = 0xFCE4EE, // pink
     .field        = 0xFFFFFF,
     .border       = 0xEDC6D6,
@@ -160,6 +165,7 @@ static const Theme THEME_FAIRYTALE_DARK = {
     .skin         = SKIN_FAIRYTALE,
     .window_bg    = 0x1A1426, // night
     .panel        = 0x2A2040,
+    .sidebar      = 0x2A2040,
     .panel_dark   = 0x1E1731,
     .field        = 0x1A1426,
     .border       = 0x4A3A66,
@@ -172,6 +178,52 @@ static const Theme THEME_FAIRYTALE_DARK = {
     .scroll_thumb = 0x5A4878,
     .scroll_hover = 0x7D68A0,
     .scroll_drag  = 0xA690C8,
+    .text_selection       = 0x4B64A5,
+    .text_selection_alpha = 255,
+    .paper        = 0x1E1E1E,
+    .ink          = 0xD2D0CC,
+};
+
+static const Theme THEME_TROPICAL_LIGHT = {
+    .dark         = false,
+    .skin         = SKIN_TROPICAL,
+    .window_bg    = 0xD2EBE4, // shallow water
+    .panel        = 0xFFFAE6, // sunlit sand
+    .sidebar      = 0xE6F5DC, // light green
+    .panel_dark   = 0xDFF2D2, // young leaves
+    .field        = 0xFFFFFF,
+    .border       = 0xA8D0AC,
+    .text         = 0x17392B, // deep jungle
+    .dim          = 0x527264,
+    .invalid      = 0xC4321C,
+    .accent       = 0x0B7C84, // river
+    .selected     = 0xFFE48F, // sunshine
+    .scroll_track = 0xE4F3E2,
+    .scroll_thumb = 0x9CCCA4,
+    .scroll_hover = 0x6FB27F,
+    .scroll_drag  = 0x4A9562,
+    .text_selection       = 0x286EFF,
+    .text_selection_alpha = 80,
+};
+
+static const Theme THEME_TROPICAL_DARK = {
+    .dark         = true,
+    .skin         = SKIN_TROPICAL,
+    .window_bg    = 0x0A1916, // the jungle after sunset
+    .panel        = 0x15302A,
+    .sidebar      = 0x15302A,
+    .panel_dark   = 0x0E231E,
+    .field        = 0x0A1916,
+    .border       = 0x2D5547,
+    .text         = 0xEBF3E1,
+    .dim          = 0x92B5A3,
+    .invalid      = 0xFF8468,
+    .accent       = 0xFFB84D, // the last of the sun
+    .selected     = 0x1D5A5C, // river
+    .scroll_track = 0x0E231E,
+    .scroll_thumb = 0x356454,
+    .scroll_hover = 0x4F8A74,
+    .scroll_drag  = 0x74B197,
     .text_selection       = 0x4B64A5,
     .text_selection_alpha = 255,
     .paper        = 0x1E1E1E,
@@ -215,8 +267,9 @@ static ThemeChange theme_update(void) {
     bool ui  = theme_ui_mode  == THEME_MODE_AUTO ? system : theme_ui_mode  == THEME_MODE_DARK;
     bool doc = theme_doc_mode == THEME_MODE_AUTO ? system : theme_doc_mode == THEME_MODE_DARK;
     ThemeChange c = { .ui = ui != theme.dark || theme_skin != theme.skin, .doc = doc != doc_theme.dark };
-    if (theme_skin == SKIN_FAIRYTALE) theme = ui ? THEME_FAIRYTALE_DARK : THEME_FAIRYTALE_LIGHT;
-    else                              theme = ui ? THEME_DARK : THEME_LIGHT;
+    if (theme_skin == SKIN_FAIRYTALE)     theme = ui ? THEME_FAIRYTALE_DARK : THEME_FAIRYTALE_LIGHT;
+    else if (theme_skin == SKIN_TROPICAL) theme = ui ? THEME_TROPICAL_DARK : THEME_TROPICAL_LIGHT;
+    else                                  theme = ui ? THEME_DARK : THEME_LIGHT;
     doc_theme = doc ? THEME_DARK : THEME_LIGHT;
     return c;
 }

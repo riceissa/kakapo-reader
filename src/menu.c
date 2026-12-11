@@ -36,7 +36,7 @@ enum menu_item : int {
     MENU_PROPERTIES,
     MENU_UI_AUTO, MENU_UI_LIGHT, MENU_UI_DARK,    // in theme_mode order
     MENU_DOC_AUTO, MENU_DOC_LIGHT, MENU_DOC_DARK, // same
-    MENU_SKIN_DEFAULT, MENU_SKIN_FAIRYTALE,       // in enum skin order
+    MENU_SKIN_DEFAULT, MENU_SKIN_FAIRYTALE, MENU_SKIN_TROPICAL, // in enum skin order
     MENU_ABOUT,
     // A folder tree's right-click menu.
     MENU_FILE_OPEN, MENU_FILE_TAB, MENU_FILE_SPLIT_V, MENU_FILE_SPLIT_H,
@@ -112,6 +112,7 @@ static void menu_open_toolbar(Menu *m, bool has_doc) {
     menu_add(m, MENU_ROW_HEADING, MENU_NONE,       "Skin",                "",       false);
     menu_add(m, MENU_ROW_RADIO,   MENU_SKIN_DEFAULT,   "Default",         "",       false);
     menu_add(m, MENU_ROW_RADIO,   MENU_SKIN_FAIRYTALE, "Fairytale",       "",       false);
+    menu_add(m, MENU_ROW_RADIO,   MENU_SKIN_TROPICAL,  "Tropical",        "",       false);
     menu_add_separator(m);
     menu_add(m, MENU_ROW_ITEM,    MENU_ABOUT,      "About Kakapo Reader", "",       false);
     m->for_toolbar = true;
@@ -212,7 +213,7 @@ static bool menu_item_enabled(const Menu *m, enum menu_item item) {
 static bool menu_item_checked(enum menu_item item) {
     if (item >= MENU_UI_AUTO && item <= MENU_UI_DARK)   return theme_ui_mode  == (enum theme_mode)(item - MENU_UI_AUTO);
     if (item >= MENU_DOC_AUTO && item <= MENU_DOC_DARK) return theme_doc_mode == (enum theme_mode)(item - MENU_DOC_AUTO);
-    if (item >= MENU_SKIN_DEFAULT && item <= MENU_SKIN_FAIRYTALE) return theme_skin == (enum skin)(item - MENU_SKIN_DEFAULT);
+    if (item >= MENU_SKIN_DEFAULT && item <= MENU_SKIN_TROPICAL) return theme_skin == (enum skin)(item - MENU_SKIN_DEFAULT);
     return false;
 }
 

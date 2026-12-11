@@ -7,7 +7,7 @@
 //
 //   interface_theme <auto|light|dark>   see theme.c
 //   document_theme <auto|light|dark>
-//   skin <default|fairytale>             see theme.c
+//   skin <default|fairytale|tropical>    see theme.c
 
 static const char *const THEME_MODE_NAMES[] = {
     [THEME_MODE_AUTO]  = "auto",
@@ -18,6 +18,7 @@ static const char *const THEME_MODE_NAMES[] = {
 static const char *const SKIN_NAMES[] = {
     [SKIN_DEFAULT]   = "default",
     [SKIN_FAIRYTALE] = "fairytale",
+    [SKIN_TROPICAL]  = "tropical",
 };
 
 static bool settings_path(char *out, size_t size, bool create) {

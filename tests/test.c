@@ -2537,7 +2537,7 @@ TEST(sidebar_shows_the_table_of_contents) {
     CHECK_INT(r->outline_count, 6);
     PaneGeometry g = geometry();
     CHECK_INT(g.side_w, (int)SIDEBAR_W_PX);
-    CHECK_COLOR(10, g.view.y + g.view.h - 10, THEME_LIGHT.panel);
+    CHECK_COLOR(10, g.view.y + g.view.h - 10, THEME_LIGHT.sidebar);
     // The view moved over to make room, and the page no longer fits across.
     CHECK_INT(g.view.x, (int)SIDEBAR_W_PX);
     CHECK(g.hb_h > 0);
@@ -2562,7 +2562,7 @@ TEST(sidebar_shows_the_table_of_contents) {
     CHECK_INT(geometry().side_w, 0);
 }
 
-static bool is_not_panel(uint32_t c) { return !color_near(c, THEME_LIGHT.panel, 8); }
+static bool is_not_panel(uint32_t c) { return !color_near(c, THEME_LIGHT.sidebar, 8); }
 
 TEST(sidebar_says_when_there_is_no_table_of_contents) {
     launch(doc("labels.pdf"));
@@ -2657,7 +2657,7 @@ TEST(sidebar_scrollbar_when_the_contents_do_not_fit) {
     key(SDL_SCANCODE_F12, 0);
     CHECK_INT(reader()->outline_count, 6);
     CHECK(!sidebar_bar(&strip).scrollable);
-    CHECK_COLOR(strip.x + strip.w / 2.0f, strip.y + strip.h - 30.0f, THEME_LIGHT.panel);
+    CHECK_COLOR(strip.x + strip.w / 2.0f, strip.y + strip.h - 30.0f, THEME_LIGHT.sidebar);
 }
 
 // --- Tabs ------------------------------------------------------------------------------
@@ -4430,7 +4430,7 @@ TEST(a_folder_opens_in_one_tab_with_its_tree) {
     // It's drawn, left of the pane.
     CHECK_INT(tab()->focus->rect.x, (int)SIDEBAR_W_PX);
     SDL_FPoint below = tree_row("wide.pdf");
-    CHECK_COLOR(below.x, below.y + 3 * SIDEBAR_ROW_PX, theme.panel);
+    CHECK_COLOR(below.x, below.y + 3 * SIDEBAR_ROW_PX, theme.sidebar);
 
     // A folder expands and collapses.
     click_at(tree_row("papers"));
@@ -5009,10 +5009,11 @@ TEST(palette_sets_the_skin_and_the_settings_file_keeps_it) {
     launch(doc("sample.pdf"));
     CHECK_INT(theme.skin, SKIN_FAIRYTALE);
     CHECK_UI_COLORS(&THEME_FAIRYTALE_LIGHT);
-    // Only the other skin is offered.
+    // Only the other skins are offered.
     ctrl(SDL_SCANCODE_K);
     type("skin");
     CHECK(palette_find("Skin: Default") >= 0);
+    CHECK(palette_find("Skin: Tropical") >= 0);
     CHECK_INT(palette_find("Skin: Fairytale"), -1);
     key(SDL_SCANCODE_ESCAPE, 0);
     palette_run("skin default");
@@ -5021,6 +5022,66 @@ TEST(palette_sets_the_skin_and_the_settings_file_keeps_it) {
     palette_run("pink");
     CHECK_INT(theme.skin, SKIN_FAIRYTALE);
     CHECK_CONTAINS(read_file(settings_file()), "skin fairytale\n");
+}
+
+static bool is_tropical_river(uint32_t c) { return color_near(c, theme.dark ? 0x1F7F86 : 0x35B3BF, 4); }
+static bool is_alligator(uint32_t c)      { return color_near(c, theme.dark ? 0x4C8A4A : 0x5FA552, 4); }
+static bool is_tropical_sun(uint32_t c)   { return color_near(c, theme.dark ? 0xFFB347 : 0xFFD34D, 4); }
+
+// The Tropical skin's pictures in the tab bar and toolbar: the river all
+// along the bottom of the toolbar, the alligator, the sun. Or none of them.
+static void check_tropical_pictures(const char *file, int line, bool there) {
+    int w, h;
+    output_size(&w, &h);
+    float tabs_h = (float)tab_bar_height(1.0f), bar_h = (float)toolbar_height(1.0f);
+    int river = count_pixels((SDL_FRect){ 0, tabs_h + bar_h - 1, (float)w, 1 }, is_tropical_river);
+    int gator = count_pixels((SDL_FRect){ 0, tabs_h, (float)w, bar_h }, is_alligator);
+    int sun   = count_pixels((SDL_FRect){ (float)w - 200, 0, 200, tabs_h }, is_tropical_sun);
+    if (there ? river != w || gator < 100 || sun < 50 : river + gator + sun > 0) {
+        fail(file, line, "river %d of %d, alligator %d, sun %d pixels", river, w, gator, sun);
+    }
+}
+#define CHECK_TROPICAL_PICTURES(there) check_tropical_pictures(__FILE__, __LINE__, there)
+
+TEST(the_tropical_skin_has_a_river_light_and_dark) {
+    launch(doc("sample.pdf"));
+    CHECK_TROPICAL_PICTURES(false);
+    toolbar_menu(MENU_SKIN_TROPICAL);
+    CHECK_INT(theme.skin, SKIN_TROPICAL);
+    CHECK_UI_COLORS(&THEME_TROPICAL_LIGHT);
+    CHECK_COLOR_NEAR_PAPER(0xFFFFFF);
+    CHECK_TROPICAL_PICTURES(true);
+    CHECK_CONTAINS(read_file(settings_file()), "skin tropical\n");
+    toolbar_menu(MENU_UI_DARK);
+    CHECK_UI_COLORS(&THEME_TROPICAL_DARK);
+    CHECK_COLOR_NEAR_PAPER(0xFFFFFF); // the pages are the document theme's
+    CHECK_TROPICAL_PICTURES(true);
+    toolbar_menu(MENU_DOC_DARK);
+    CHECK_COLOR_NEAR_PAPER(THEME_DARK.paper);
+    // Straight to another skin and back, from the palette.
+    palette_run("skin fairytale");
+    CHECK_UI_COLORS(&THEME_FAIRYTALE_DARK);
+    CHECK_TROPICAL_PICTURES(false);
+    palette_run("jungle");
+    CHECK_INT(theme.skin, SKIN_TROPICAL);
+    CHECK_UI_COLORS(&THEME_TROPICAL_DARK);
+}
+
+TEST(the_tropical_skin_is_read_from_the_settings_file) {
+    write_file(settings_file(), "skin tropical\n");
+    launch(doc("sample.pdf"));
+    CHECK_UI_COLORS(&THEME_TROPICAL_LIGHT);
+    CHECK_TROPICAL_PICTURES(true);
+    ctrl(SDL_SCANCODE_K);
+    type("skin");
+    CHECK_INT(palette_find("Skin: Tropical"), -1); // what it is now
+    CHECK(palette_find("Skin: Default") >= 0);
+    CHECK(palette_find("Skin: Fairytale") >= 0);
+    key(SDL_SCANCODE_ESCAPE, 0);
+    // The sidebar is light green, not the toolbar's sand.
+    key(SDL_SCANCODE_F12, 0);
+    PaneGeometry g = geometry();
+    CHECK_COLOR(10, g.view.y + g.view.h - 10, 0xE6F5DC);
 }
 
 // Whether the goose's pink bow shows anywhere along the bottom of the window.
@@ -5168,6 +5229,8 @@ static const Test TESTS[] = {
     T_(toolbar_menu_sets_both_themes),
     T_(toolbar_menu_sets_the_skin_which_leaves_the_pages_alone),
     T_(palette_sets_the_skin_and_the_settings_file_keeps_it),
+    T_(the_tropical_skin_has_a_river_light_and_dark),
+    T_(the_tropical_skin_is_read_from_the_settings_file),
     T_(honk_calls_the_goose_only_in_the_fairytale_skin),
     T_(auto_themes_follow_the_desktop_live),
     T_(themes_are_read_from_the_settings_file),

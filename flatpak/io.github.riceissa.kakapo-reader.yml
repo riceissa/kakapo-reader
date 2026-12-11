@@ -30,7 +30,7 @@ modules:
   # Office (docx/xlsx/pptx) and plain-text document handlers, and the
   # DOCX/ODT/OCR output code (extract). The FZ_ENABLE_* switches are in
   # MuPDF's include/mupdf/fitz/config.h; none of them changes its headers.
-  # Keep SVG: the Fairytale skin draws with it. The test
+  # Keep SVG: the skins' pictures are drawn with it. The test
   # flatpak_mupdf_leaves_out_what_a_reader_never_uses checks this.
   - name: mupdf
     buildsystem: simple

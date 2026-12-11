@@ -1206,6 +1206,7 @@ static void book_offset_changed(const Reader *r); // after the tabs
 
 #include "ui.c"
 #include "fairytale.c"
+#include "tropical.c"
 #include "open_dialog.c"
 #include "tab_bar.c"
 #include "scrollbar.c"
@@ -2895,7 +2896,7 @@ int main(int argc, char **argv) {
                         case MENU_DOC_AUTO: case MENU_DOC_LIGHT: case MENU_DOC_DARK:
                             cmd = (enum command)(CMD_DOC_THEME_AUTO + (item - MENU_DOC_AUTO));
                             break;
-                        case MENU_SKIN_DEFAULT: case MENU_SKIN_FAIRYTALE:
+                        case MENU_SKIN_DEFAULT: case MENU_SKIN_FAIRYTALE: case MENU_SKIN_TROPICAL:
                             cmd = (enum command)(CMD_SKIN_DEFAULT + (item - MENU_SKIN_DEFAULT));
                             break;
                         case MENU_FILE_OPEN: case MENU_FILE_TAB: case MENU_FILE_SPLIT_V: case MENU_FILE_SPLIT_H:
@@ -3496,7 +3497,7 @@ int main(int argc, char **argv) {
                 settings_save();
                 theme_check = true;
                 break;
-            case CMD_SKIN_DEFAULT: case CMD_SKIN_FAIRYTALE:
+            case CMD_SKIN_DEFAULT: case CMD_SKIN_FAIRYTALE: case CMD_SKIN_TROPICAL:
                 theme_skin = (enum skin)(cmd - CMD_SKIN_DEFAULT);
                 settings_save();
                 theme_check = true;

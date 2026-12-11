@@ -62,7 +62,7 @@ enum command : int {
     CMD_DOC_THEME_TOGGLE, // I
     CMD_DOC_THEME_AUTO, CMD_DOC_THEME_LIGHT, CMD_DOC_THEME_DARK, // in theme_mode order
     CMD_UI_THEME_AUTO,  CMD_UI_THEME_LIGHT,  CMD_UI_THEME_DARK,  // same
-    CMD_SKIN_DEFAULT, CMD_SKIN_FAIRYTALE, // in enum skin order
+    CMD_SKIN_DEFAULT, CMD_SKIN_FAIRYTALE, CMD_SKIN_TROPICAL, // in enum skin order
     CMD_ABOUT,
     CMD_HONK, // hidden: see palette_refresh
     CMD_QUIT,
@@ -168,6 +168,8 @@ static const CommandInfo COMMANDS[CMD_COUNT] = {
                                 "appearance, look, style, theme, plain, normal, standard, gray, grey" },
     [CMD_SKIN_FAIRYTALE]    = { "Skin: Fairytale",      "",
                                 "appearance, look, style, theme, pink, cream, cute, girly, pretty, clouds, rainbow, kawaii" },
+    [CMD_SKIN_TROPICAL]     = { "Skin: Tropical",       "",
+                                "appearance, look, style, theme, green, jungle, river, palm trees, penguins, alligators, sunshine, sunset, beach, summer" },
     [CMD_ABOUT]             = { "About Kakapo Reader",  "",
                                 "version, commit, build, flatpak, native, info, information, credits, license, bug report" },
     [CMD_HONK]              = { "Honk!",                "", "" },
@@ -774,6 +776,7 @@ static void palette_render(Palette *p, SDL_Renderer *renderer, PaletteLayout l, 
 
         dev = fz_new_draw_device(ctx, fz_identity, pix);
         if (theme.skin == SKIN_FAIRYTALE) fairytale_palette_goose(dev, fz_make_rect(0, l.list_y, (float)w, (float)h), pr);
+        if (theme.skin == SKIN_TROPICAL)  tropical_palette_island(dev, fz_make_rect(0, l.list_y, (float)w, (float)h), pr);
         float x = ui_draw_text(dev, p->query, p->caret, text_x0 - shift, pad + text_dy, size, theme.text);
         if (ui_ime_composing()) {
             x = ui_draw_ime_edit(dev, x, pad + text_dy, size, pr);

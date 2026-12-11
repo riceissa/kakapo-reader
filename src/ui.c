@@ -82,6 +82,36 @@ static void ui_stroke(fz_device *dev, const fz_point *pts, int n, float width, u
     fz_drop_path(ctx, path);
 }
 
+// Draw an SVG picture fitted into `r` (keeping its shape, at the top
+// left), `alpha` opaque. Straight through MuPDF's SVG parser, not its SVG
+// document handler: documents don't get that one (security audit F1).
+static void ui_draw_svg(fz_device *dev, const char *svg, fz_rect where, float alpha) {
+    fz_context *ctx = ui.ctx;
+    const fz_rect r = where;
+    fz_buffer       *buf  = nullptr;
+    fz_display_list *list = nullptr;
+    fz_var(buf);
+    fz_var(list);
+    fz_try(ctx) {
+        buf = fz_new_buffer_from_copied_data(ctx, (const unsigned char *)svg, strlen(svg)); // the parser terminates it
+        float w = 0, h = 0;
+        list = fz_new_display_list_from_svg(ctx, buf, nullptr, nullptr, &w, &h);
+        float s = SDL_min((r.x1 - r.x0) / w, (r.y1 - r.y0) / h);
+        fz_matrix m = fz_concat(fz_scale(s, s), fz_translate(r.x0, r.y0));
+        if (alpha < 1.0f) fz_begin_group(ctx, dev, r, nullptr, 0, 0, FZ_BLEND_NORMAL, alpha);
+        fz_run_display_list(ctx, list, dev, m, fz_infinite_rect, nullptr);
+        if (alpha < 1.0f) fz_end_group(ctx, dev);
+    }
+    fz_always(ctx) {
+        fz_drop_display_list(ctx, list);
+        fz_drop_buffer(ctx, buf);
+    }
+    fz_catch(ctx) {
+        fprintf(stderr, "error: could not draw a picture: %s\n", fz_caught_message(ctx));
+        fz_ignore_error(ctx);
+    }
+}
+
 // Where the focused text box is, so the input method (a Japanese IME, say)
 // puts its candidate window by it instead of at the window's corner. Each
 // frame starts with no box; the box with keyboard focus says where it is
