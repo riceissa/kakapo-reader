@@ -4514,6 +4514,67 @@ TEST(ctrl_click_in_a_folder_tree_splits) {
     CHECK_INT(pane_count(tab()->root), 2);
 }
 
+// Pick `item` in the menu a right click on row `name` of the tree opens
+// (built here as main() does; `here`, `splits`: what isn't dimmed).
+#define tree_menu(name, item, here, splits) tree_menu_at(__FILE__, __LINE__, name, item, here, splits)
+static void tree_menu_at(const char *file, int line, const char *name, enum menu_item item, bool here, bool splits) {
+    SDL_FPoint p = tree_row_at(file, line, name);
+    right_click(p.x, p.y);
+    Menu m = {};
+    menu_open_file(&m, p.x, p.y, "", here, true, splits, splits);
+    menu_pick_in(file, line, &m, item);
+}
+
+// A right click on a document in the tree: ways to open it.
+TEST(right_click_in_a_folder_tree_offers_ways_to_open) {
+    const char *books = make_books();
+    launch(doc("labels.pdf"));
+    open_folder(books);
+    // On a folder: no menu, and it isn't expanded. A left click after goes to the tree, not a menu.
+    SDL_FPoint p = tree_row("papers");
+    right_click(p.x, p.y);
+    CHECK_STR(tree_text(), "papers/|broken.pdf|Sample.pdf|wide.pdf|");
+    click_at(tree_row("papers"));
+    CHECK_CONTAINS(tree_text(), " labels.pdf|");
+    click_at(tree_row("papers"));
+
+    // Nothing open yet: a split is dimmed (picking it leaves the menu open), this pane isn't.
+    p = tree_row("Sample.pdf");
+    right_click(p.x, p.y);
+    CHECK(!reader()->doc); // the right click itself opens nothing
+    Menu m = {};
+    menu_open_file(&m, p.x, p.y, "", true, true, true, true);
+    menu_pick_in(__FILE__, __LINE__, &m, MENU_FILE_SPLIT_V);
+    CHECK_INT(pane_count(tab()->root), 1);
+    CHECK(!reader()->doc);
+    menu_pick_in(__FILE__, __LINE__, &m, MENU_FILE_OPEN);
+    CHECK_STR(bar_label(1), "My Books: Sample.pdf");
+
+    tree_menu("wide.pdf", MENU_FILE_SPLIT_V, true, true);
+    CHECK_INT(pane_count(tab()->root), 2);
+    CHECK_INT(tab()->root->split, SPLIT_V);
+    CHECK_STR(bar_label(1), "My Books: wide.pdf");
+    ctrl(SDL_SCANCODE_W);
+    tree_menu("wide.pdf", MENU_FILE_SPLIT_H, true, true);
+    CHECK_INT(pane_count(tab()->root), 2);
+    CHECK_INT(tab()->root->split, SPLIT_H);
+    ctrl(SDL_SCANCODE_W);
+    CHECK_STR(bar_label(1), "My Books: Sample.pdf");
+
+    // Esc closes it; a right click on another row moves it there.
+    p = tree_row("wide.pdf");
+    right_click(p.x, p.y);
+    key(SDL_SCANCODE_ESCAPE, 0);
+    CHECK_STR(bar_label(1), "My Books: Sample.pdf");
+    right_click(p.x, p.y);
+    tree_menu("Sample.pdf", MENU_FILE_TAB, false, true);
+    CHECK_INT(tab_count, 3);
+    CHECK_INT(active_tab, 2);
+    CHECK_STR(bar_label(2), "Sample.pdf");
+    CHECK(!folder());
+    CHECK_STR(bar_label(1), "My Books: Sample.pdf"); // as it was
+}
+
 // "Find file in folder…" lists every document in the folder, subfolders
 // too (but not round in circles through a link to a folder).
 TEST(find_file_in_folder_lists_all_its_documents) {
@@ -5176,6 +5237,7 @@ static const Test TESTS[] = {
     T_(a_portal_file_shows_its_real_path),
     T_(a_folder_opens_in_one_tab_with_its_tree),
     T_(ctrl_click_in_a_folder_tree_splits),
+    T_(right_click_in_a_folder_tree_offers_ways_to_open),
     T_(find_file_in_folder_lists_all_its_documents),
     T_(folders_are_remembered_and_their_tabs_restored),
     T_(a_folder_tree_follows_the_folder_and_scrolls),

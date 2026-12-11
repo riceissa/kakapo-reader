@@ -47,6 +47,7 @@ enum command : int {
     CMD_PALETTE,
     CMD_OPEN, CMD_OPEN_FOLDER, CMD_QUICK_OPEN, CMD_NEW_TAB,
     CMD_FIND_IN_FOLDER, CMD_FOLDER_TREE, // in a folder's tab
+    CMD_OPEN_TREE_FILE, // the tree's: not in the palette (see main's tree_file)
     CMD_CLOSE_PANE, // Ctrl+W: the pane, or with its tab's last pane the tab, or with the last tab, quit
     CMD_CLOSE_OTHER_PANES, CMD_CLOSE_TAB, CMD_REOPEN_CLOSED,
     CMD_SPLIT_RIGHT, CMD_SPLIT_DOWN,

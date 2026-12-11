@@ -1,5 +1,5 @@
-// Menus: the toolbar's (the ≡ button at its right end) and the document's
-// right-click menu. #included from main.c (after toolbar.c).
+// Menus: the toolbar's (the ≡ button at its right end), the document's
+// right-click menu, and that of a document in a folder's tree. #included from main.c (after toolbar.c).
 //
 // One menu is open at a time. Click an entry to run it; Esc, any other
 // key or a click anywhere else closes it (a right click elsewhere in a
@@ -18,6 +18,10 @@
 // address (web links). Then always: Back, Forward and Mark. Last, in a
 // tab split into panes: close this pane, or all the others. A right
 // click outside the selection clears it first, as in a browser.
+//
+// Right-clicking a document in a folder's tree (folder.c) offers the ways
+// to open it: in the focused pane (as a click does), in a new tab, or in a
+// new split.
 
 constexpr float MENU_FONT_PX = 13.0f; // logical pixels
 constexpr float MENU_ROW_PX  = 28.0f; // logical pixels
@@ -34,7 +38,9 @@ enum menu_item : int {
     MENU_DOC_AUTO, MENU_DOC_LIGHT, MENU_DOC_DARK, // same
     MENU_SKIN_DEFAULT, MENU_SKIN_FAIRYTALE,       // in enum skin order
     MENU_ABOUT,
-    // Right-click menu.
+    // A folder tree's right-click menu.
+    MENU_FILE_OPEN, MENU_FILE_TAB, MENU_FILE_SPLIT_V, MENU_FILE_SPLIT_H,
+    // Right-click menu. (Entries from here on are about Menu.reader.)
     MENU_COPY_CLEAN, MENU_COPY_RAW, MENU_SEARCH_SELECTION,
     MENU_LINK_OPEN, MENU_LINK_SPLIT_V, MENU_LINK_SPLIT_H, MENU_LINK_COPY,
     MENU_BACK, MENU_FORWARD, MENU_MARK,
@@ -58,8 +64,8 @@ typedef struct {
 
 typedef struct {
     bool open;
-    bool for_toolbar;     // the toolbar's menu (else the right-click menu)
-    float x, y;           // right-click menu: where it was opened, output pixels
+    bool for_toolbar;     // the toolbar's menu (else a right-click menu)
+    float x, y;           // right-click menus: where it was opened, output pixels
     MenuRow rows[MENU_MAX_ROWS];
     int row_count;
     unsigned version;     // bumped when rows change, so it's drawn again
@@ -72,6 +78,7 @@ typedef struct {
     const fz_document *doc;
     fz_link *link;
     char search_label[128];
+    char file[PATH_MAX];  // a folder tree's right-click menu: the document
 
     SDL_Texture *texture;
     int  tex_w, tex_h;
@@ -168,6 +175,26 @@ static void menu_open_context(Menu *m, float x, float y, Reader *r, const char *
     m->reader = r;
     m->doc = r->doc;
     m->link = link;
+    m->open = true;
+    m->version++;
+}
+
+// Open the right-click menu at (x, y) for document `path` in a folder's
+// tree. here: it can be opened in the focused pane (it isn't already);
+// tab, split_v, split_h: there's room for that.
+static void menu_open_file(Menu *m, float x, float y, const char *path, bool here, bool tab, bool split_v, bool split_h) {
+    m->row_count = 0;
+    menu_add(m, MENU_ROW_ITEM, MENU_FILE_OPEN,    "Open in this pane",          "Click",            !here);
+    menu_add(m, MENU_ROW_ITEM, MENU_FILE_TAB,     "Open in new tab",            "",                 !tab);
+    menu_add(m, MENU_ROW_ITEM, MENU_FILE_SPLIT_V, "Open in split to the right", "Ctrl+click",       !split_v);
+    menu_add(m, MENU_ROW_ITEM, MENU_FILE_SPLIT_H, "Open in split below",        "Ctrl+Shift+click", !split_h);
+    snprintf(m->file, sizeof(m->file), "%s", path);
+    m->for_toolbar = false;
+    m->x = x;
+    m->y = y;
+    m->reader = nullptr;
+    m->doc = nullptr;
+    m->link = nullptr;
     m->open = true;
     m->version++;
 }

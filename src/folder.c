@@ -5,7 +5,8 @@
 // The tree has the subfolders, and the documents the reader can open. A
 // click on a document opens it in the focused pane, replacing what's there
 // (Back returns to it); Ctrl+click opens it in a new pane to the right,
-// Ctrl+Shift+click below. A click on a folder expands or collapses it. So
+// Ctrl+Shift+click below; a right click offers these and a new tab (see
+// menu.c). A click on a folder expands or collapses it. So
 // only the documents in the tab's panes are open, however big the folder.
 //
 // A folder is read when it's expanded, and what's expanded is read again

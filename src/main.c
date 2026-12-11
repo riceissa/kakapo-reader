@@ -27,7 +27,8 @@
 //   Ctrl+C                    copy selected text, lines joined into paragraphs (see copy_text.c)
 //   Ctrl+Shift+C              copy selected text line for line, as on the page
 //   Right click               menu: copy or search for the selection, open or copy a link,
-//                             back / forward, mark, close this pane or the others (see menu.c)
+//                             back / forward, mark, close this pane or the others; on a
+//                             document in a folder's tree, ways to open it (see menu.c)
 //   Left/Right, H/L           previous/next page (snaps to the top of it); when the
 //                             pages are wider than the pane, scroll sideways instead
 //   PageDown/PageUp           scroll by a screenful (also Space / Shift+Space)
@@ -2673,6 +2674,8 @@ int main(int argc, char **argv) {
             float step   = (float)SCROLL_STEP_PX / reader->scale;
             float screen = 0.9f * (float)fg.view.h / reader->scale;
             enum command cmd = CMD_NONE; // a command to run (see below), from a key or the palette
+            static char tree_file[PATH_MAX]; // CMD_OPEN_TREE_FILE: the document to open,
+            enum open_where tree_where = OPEN_HERE; // and where
 
             // Releasing Ctrl ends a Ctrl+Tab cycle on the tab it landed on.
             if ((e.type == SDL_EVENT_KEY_UP && (event_key(&e) == SDLK_LCTRL || event_key(&e) == SDLK_RCTRL) &&
@@ -2895,6 +2898,13 @@ int main(int argc, char **argv) {
                         case MENU_SKIN_DEFAULT: case MENU_SKIN_FAIRYTALE:
                             cmd = (enum command)(CMD_SKIN_DEFAULT + (item - MENU_SKIN_DEFAULT));
                             break;
+                        case MENU_FILE_OPEN: case MENU_FILE_TAB: case MENU_FILE_SPLIT_V: case MENU_FILE_SPLIT_H:
+                            cmd = CMD_OPEN_TREE_FILE;
+                            snprintf(tree_file, sizeof(tree_file), "%s", menu.file);
+                            tree_where = item == MENU_FILE_OPEN    ? OPEN_HERE
+                                       : item == MENU_FILE_TAB     ? OPEN_IN_NEW_TAB
+                                       : item == MENU_FILE_SPLIT_V ? OPEN_IN_SPLIT_RIGHT : OPEN_IN_SPLIT_DOWN;
+                            break;
                         case MENU_COPY_CLEAN: cmd = CMD_COPY; break;
                         case MENU_COPY_RAW:   cmd = CMD_COPY_RAW; break;
                         case MENU_SEARCH_SELECTION: {
@@ -3044,27 +3054,25 @@ int main(int argc, char **argv) {
                         break;
                     }
                     if (bx < (float)tree_w) {
-                        TreeNode *node = e.button.button == SDL_BUTTON_LEFT && !on_bar
+                        bool left = e.button.button == SDL_BUTTON_LEFT, right = e.button.button == SDL_BUTTON_RIGHT;
+                        TreeNode *node = (left || right) && !on_bar
                                        ? folder_node_at(folder, by - (float)bar_h, pixel_ratio) : nullptr;
-                        char path[PATH_MAX];
-                        if (!node || !folder_node_path(folder, node, path, sizeof(path))) break;
+                        if (!node || !folder_node_path(folder, node, tree_file, sizeof(tree_file))) break;
                         if (node->is_dir) {
-                            folder_toggle(folder, node);
+                            if (left) folder_toggle(folder, node);
+                            break;
+                        }
+                        bool is_here = reader->doc && strcmp(reader->path, tree_file) == 0;
+                        if (right) {
+                            bool shown = reader_has_doc(reader); // (with nothing to split from, it would open here)
+                            menu_open_file(&menu, bx, by, tree_file, !is_here, tab_count < MAX_TABS,
+                                           shown && pane_can_split(focus, SPLIT_V, divider, pane_min),
+                                           shown && pane_can_split(focus, SPLIT_H, divider, pane_min));
                             break;
                         }
                         SDL_Keymod mod = SDL_GetModState();
-                        enum open_where where = (mod & SDL_KMOD_CTRL) ? open_where_for(mod) : OPEN_HERE;
-                        if (where == OPEN_HERE && reader->doc && strcmp(reader->path, path) == 0) break; // it's open here
-                        char err[512] = "";
-                        if (open_document(path, where, divider, pane_min, err, sizeof(err))) {
-                            toolbar.drawn[0] = 0; // its key has the document's address, which may be reused
-                            described_link = nullptr;
-                            tab_bar.dirty = true;
-                        } else {
-                            fprintf(stderr, "error: could not open '%s': %s\n", path, err);
-                            snprintf(notice_text, sizeof(notice_text), "Could not open %.45s", node->name);
-                            notice_until = SDL_GetTicks() + NOTICE_MS;
-                        }
+                        tree_where = (mod & SDL_KMOD_CTRL) ? open_where_for(mod) : OPEN_HERE;
+                        if (tree_where != OPEN_HERE || !is_here) cmd = CMD_OPEN_TREE_FILE;
                         break;
                     }
                 }
@@ -3370,6 +3378,18 @@ int main(int argc, char **argv) {
                 arena_release(&files.paths);
                 arena_release(&files.shown);
                 arena_release(&files.text);
+            } break;
+            case CMD_OPEN_TREE_FILE: {
+                char err[512] = "";
+                if (open_document(tree_file, tree_where, divider, pane_min, err, sizeof(err))) {
+                    toolbar.drawn[0] = 0; // its key has the document's address, which may be reused
+                    described_link = nullptr;
+                    tab_bar.dirty = true;
+                } else {
+                    fprintf(stderr, "error: could not open '%s': %s\n", tree_file, err);
+                    snprintf(notice_text, sizeof(notice_text), "Could not open %.45s", strrchr(tree_file, '/') + 1);
+                    notice_until = SDL_GetTicks() + NOTICE_MS;
+                }
             } break;
             case CMD_FOLDER_TREE: if (folder) folder->hidden = !folder->hidden; break;
             case CMD_QUICK_OPEN: {
