@@ -3524,6 +3524,174 @@ TEST(ctrl_p_quick_opens_recently_read_files) {
     CHECK_STR(tab_name(0), "labels.pdf");
 }
 
+// The middle of a row of the open dialog's list (0: the first shown).
+static SDL_FPoint open_dialog_row(int row) {
+    int w, h;
+    output_size(&w, &h);
+    OpenDialogLayout l = open_dialog_layout(w, h, 1.0f);
+    return (SDL_FPoint){ (float)l.panel.x + 60, (float)l.panel.y + l.list_y + ((float)row + 0.5f) * l.row_h };
+}
+
+TEST(open_dialog_works_with_the_mouse) {
+    launch(doc("sample.pdf"));
+    // Hovering shades the match, fainter than the selected one, but
+    // doesn't select it: Enter still opens the first.
+    ctrl(SDL_SCANCODE_O);
+    type(".pdf"); // broken images labels sample scans toc wide
+    SDL_FPoint p = open_dialog_row(2);
+    SDL_FPoint first = open_dialog_row(0);
+    CHECK(pixel(p.x + 400, p.y) == THEME_LIGHT.panel);
+    mouse_move(p.x, p.y);
+    CHECK(pixel(p.x + 400, p.y) != THEME_LIGHT.panel);
+    CHECK(pixel(p.x + 400, p.y) != THEME_LIGHT.selected);
+    CHECK(pixel(first.x + 400, first.y) == THEME_LIGHT.selected);
+    mouse_move(5, p.y);
+    CHECK(pixel(p.x + 400, p.y) == THEME_LIGHT.panel);
+    key(SDL_SCANCODE_ESCAPE, 0);
+    ctrl(SDL_SCANCODE_O);
+    type("a"); // images.epub images.pdf labels sample scans
+    p = open_dialog_row(4);
+    mouse_move(p.x, p.y);
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_INT(tab_count, 2);
+    CHECK(strncmp(tab_name(1), "images", 6) == 0);
+    // A click opens the file in a new tab, as Enter does...
+    ctrl(SDL_SCANCODE_O);
+    type("labels");
+    click_at(open_dialog_row(0));
+    CHECK_INT(tab_count, 3);
+    CHECK_STR(tab_name(2), "labels.pdf");
+    // ...and the same with Shift (this pane) and Ctrl (a split).
+    ctrl(SDL_SCANCODE_O);
+    type("wide");
+    T.mods = SDL_KMOD_LSHIFT;
+    click_at(open_dialog_row(0));
+    T.mods = 0;
+    CHECK_INT(tab_count, 3);
+    CHECK_STR(tab_name(2), "wide.pdf");
+    ctrl(SDL_SCANCODE_O);
+    type("toc");
+    T.mods = SDL_KMOD_LCTRL;
+    click_at(open_dialog_row(0));
+    T.mods = 0;
+    CHECK_INT(tab_count, 3);
+    CHECK_INT(pane_count(tab()->root), 2);
+    CHECK_STR(reader()->path, doc("toc.pdf"));
+    // Clicks in the dialog but off the matches, and other buttons, do
+    // nothing: the dialog stays.
+    ctrl(SDL_SCANCODE_O);
+    type("sample");
+    p = open_dialog_row(0);
+    click_at(open_dialog_row(1));
+    click_at(open_dialog_row(-1));
+    right_click(p.x, p.y);
+    middle_click(p.x, p.y);
+    CHECK_INT(tab_count, 3);
+    click_at(p);
+    CHECK_INT(tab_count, 4);
+    CHECK_STR(tab_name(3), "sample.pdf");
+    // A folder is gone into, once: a double click doesn't open what's then
+    // under the mouse.
+    ctrl(SDL_SCANCODE_O);
+    double_click(open_dialog_row(0)); // sub/
+    CHECK_INT(tab_count, 4);
+    click_at(open_dialog_row(0)); // its only document
+    CHECK_INT(tab_count, 5);
+    CHECK_STR(tab_name(4), "nested.pdf");
+    // In a scrolled list (12 rows fit), it's the file shown there that opens.
+    char dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s", out_file("long"));
+    REQUIRE(mkdir(dir, 0755) == 0);
+    for (int i = 0; i < 20; i++) {
+        char link[PATH_MAX + 16];
+        snprintf(link, sizeof(link), "%s/f%02d.pdf", dir, i);
+        make_link(link, doc("sample.pdf"));
+    }
+    ctrl(SDL_SCANCODE_O);
+    for (int i = 0; i < 64; i++) key_events(SDL_SCANCODE_BACKSPACE, SDL_KMOD_LCTRL);
+    step();
+    set_clipboard(dir);
+    ctrl(SDL_SCANCODE_V);
+    type("/");
+    key(SDL_SCANCODE_UP, 0); // the last, f19, at the bottom: f08 is at the top
+    click_at(open_dialog_row(1));
+    CHECK_INT(tab_count, 6);
+    CHECK_STR(tab_name(5), "f09.pdf");
+    // The wheel scrolls the list (3 rows a notch, also in small steps, as
+    // a touchpad's), not the document, and stops at the ends.
+    show(3, 0);
+    float y = reader()->scroll_y;
+    ctrl(SDL_SCANCODE_O); // in long/ still
+    p = open_dialog_row(1);
+    wheel(p.x, p.y, 0, -1);
+    for (int i = 0; i < 4; i++) wheel(p.x, p.y, 0, -0.25f);
+    CHECK_NEAR(reader()->scroll_y, y, 0.01);
+    click_at(p);
+    CHECK_INT(tab_count, 7);
+    CHECK_STR(tab_name(6), "f07.pdf");
+    ctrl(SDL_SCANCODE_O);
+    wheel(p.x, p.y, 0, -50);
+    wheel(p.x, p.y, 0, 1);
+    click_at(p); // f08 was at the top, then f05
+    CHECK_STR(tab_name(7), "f06.pdf");
+}
+
+TEST(a_click_outside_the_open_dialog_closes_it) {
+    launch(doc("sample.pdf"));
+    uint32_t before = window_bg_color();
+    PaneGeometry g = geometry();
+    SDL_FPoint outside = { (float)g.view.x + 20, (float)(g.view.y + g.view.h) - 20 };
+    ctrl(SDL_SCANCODE_O);
+    CHECK(window_bg_color() != before);
+    click_at(outside);
+    CHECK(window_bg_color() == before);
+    CHECK(!reader()->has_selection);
+    CHECK_INT(tab_count, 1);
+    key(SDL_SCANCODE_PAGEDOWN, 0); // the document has the keyboard again
+    CHECK(reader()->scroll_y > 0);
+    ctrl(SDL_SCANCODE_P);
+    CHECK(window_bg_color() != before);
+    click_at(outside);
+    CHECK(window_bg_color() == before);
+}
+
+// With no document behind it, there's nothing to go back to: a click
+// outside doesn't quit, as Esc does.
+TEST(a_click_outside_the_first_open_dialog_does_not_quit) {
+    launch(nullptr);
+    int w, h;
+    output_size(&w, &h);
+    click(20, (float)h - 20);
+    REQUIRE(tab_count == 1);
+    for (int i = 0; i < 64; i++) key_events(SDL_SCANCODE_BACKSPACE, SDL_KMOD_LCTRL);
+    step();
+    type(doc("sample.pdf")); // the dialog is still there
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_STR(tab_name(0), "sample.pdf");
+}
+
+TEST(quick_open_works_with_the_mouse) {
+    launch(doc("sample.pdf"));
+    ctrl(SDL_SCANCODE_O);
+    type("labels");
+    shift(SDL_SCANCODE_RETURN);
+    ctrl(SDL_SCANCODE_O);
+    type("wide");
+    shift(SDL_SCANCODE_RETURN);
+    // Newest first, without the document here: labels, sample.
+    ctrl(SDL_SCANCODE_P);
+    SDL_FPoint p = open_dialog_row(1);
+    mouse_move(p.x, p.y);
+    key(SDL_SCANCODE_RETURN, 0); // hovering sample didn't select it
+    CHECK_INT(tab_count, 2);
+    CHECK_STR(tab_name(1), "labels.pdf");
+    ctrl(SDL_SCANCODE_W);
+    ctrl(SDL_SCANCODE_P);
+    click_at(p);
+    CHECK_INT(tab_count, 2);
+    CHECK_STR(tab_name(1), "sample.pdf");
+}
+
 // --- What's kept between runs ----------------------------------------------------------------
 
 TEST(session_restores_tabs_panes_and_places) {
@@ -5582,8 +5750,13 @@ TEST(palette_works_with_the_mouse) {
     int i = palette_find("Zoom out");
     REQUIRE(i >= 0);
     float x = l.panel.x + 50, y = l.panel.y + l.list_y + ((float)i + 0.5f) * l.row_h;
+    // Hovering shades the entry, but doesn't select it.
+    REQUIRE(i > 0);
+    Patch row = patch_take((SDL_FRect){ x, y - 8, 200, 16 });
     mouse_move(x, y);
-    CHECK_INT(palette.selected, i);
+    CHECK_INT(palette.selected, 0);
+    CHECK_INT(palette.hover, i);
+    CHECK(patch_changed(row) > 0);
     click(x, y);
     CHECK(!palette.open);
     CHECK_INT(zoom_percent(reader()->zoom), 90);
@@ -5602,6 +5775,22 @@ TEST(palette_works_with_the_mouse) {
     int was = palette.list_scroll;
     touchpad_natural_up(l.panel.x + 50, l.panel.y + l.list_y + 20, 1.0f);
     CHECK(palette.list_scroll > was);
+    key(SDL_SCANCODE_ESCAPE, 0);
+    // A recent file opens where the modifiers say, as with Enter.
+    ctrl(SDL_SCANCODE_O);
+    type("labels");
+    shift(SDL_SCANCODE_RETURN);
+    ctrl(SDL_SCANCODE_K);
+    type("sample.pdf");
+    i = palette_find("sample.pdf");
+    REQUIRE(i >= 0);
+    l = palette_at();
+    T.mods = SDL_KMOD_LCTRL;
+    click(l.panel.x + 50, l.panel.y + l.list_y + ((float)i + 0.5f) * l.row_h);
+    T.mods = 0;
+    CHECK_INT(tab_count, 1);
+    CHECK_INT(pane_count(tab()->root), 2);
+    CHECK_STR(reader()->path, doc("sample.pdf"));
 }
 
 // --- Skins -----------------------------------------------------------------------------
@@ -5909,6 +6098,10 @@ static const Test TESTS[] = {
     T_(open_dialog_dims_the_document_behind_it),
     T_(open_dialog_spells_out_the_keys_that_open_a_file),
     T_(ctrl_p_quick_opens_recently_read_files),
+    T_(open_dialog_works_with_the_mouse),
+    T_(quick_open_works_with_the_mouse),
+    T_(a_click_outside_the_open_dialog_closes_it),
+    T_(a_click_outside_the_first_open_dialog_does_not_quit),
     T_(session_restores_tabs_panes_and_places),
     T_(session_tabs_open_when_first_shown),
     T_(places_are_saved_while_reading_and_survive_a_crash),

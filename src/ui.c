@@ -38,6 +38,28 @@ static void pixmap_fill_rect(fz_pixmap *pix, int x, int y, int w, int h, uint32_
     }
 }
 
+// The background of the row under the mouse in the open dialog's and the
+// palette's lists: the panel's, a little towards the text's color. Fainter
+// than theme.selected and without its hue, as it isn't the selected row.
+static uint32_t ui_hover_color(void) {
+    uint32_t color = 0;
+    for (int shift = 0; shift <= 16; shift += 8) {
+        int panel = (theme.panel >> shift) & 0xFF, text = (theme.text >> shift) & 0xFF;
+        color |= (uint32_t)(panel + (text - panel) * 8 / 100) << shift;
+    }
+    return color;
+}
+
+// How many rows a turn of the wheel by `dy` scrolls those lists: 3 a notch.
+// `rest` keeps the part of a row left over, for the small fractions of a
+// notch touchpads send.
+static int ui_wheel_rows(float *rest, float dy) {
+    *rest -= dy * 3.0f;
+    int rows = (int)*rest;
+    *rest -= (float)rows;
+    return rows;
+}
+
 // Copy `len` bytes of `s` (all of it if len < 0) into a terminated buffer.
 static void ui_copy_text(char *buf, size_t size, const char *s, int len) {
     if (len < 0) len = (int)strlen(s);

@@ -30,6 +30,12 @@
 //   Ctrl+Enter / Ctrl+Shift+Enter                      the same, in a new pane to the right / below
 //   Ctrl+P                                             switch between folder and recent files
 //   Esc                                                close
+//
+// A click on a match is Enter on it, with the same modifiers; a click
+// outside the dialog closes it. The wheel scrolls the list. The match under
+// the mouse is shaded, but not selected: the selection is the keyboard's,
+// and a mouse lying where the dialog comes up doesn't move it. (All as in
+// the palette.)
 
 #include <dirent.h>
 #include <strings.h>
@@ -88,11 +94,13 @@ typedef struct {
     int  match_count;
     int  selected;
     int  list_scroll; // first visible match
+    int  hover;       // the match under the mouse, or -1, as last drawn
+    float wheel_rest; // see ui_wheel_rows
 
     int  valid_len;   // bytes of input that form a valid path; the rest is red
     char error[512];  // shown under the list, e.g. when a file fails to open
     char result[PATH_MAX];
-    enum open_where where; // how Enter was pressed for it
+    enum open_where where; // how Enter was pressed (or the match clicked) for it
 
     // Recent mode: a list of paths (copies) instead of a folder listing.
     bool   recent_mode;
@@ -348,9 +356,18 @@ static void open_dialog_move_selection(OpenDialog *d, int delta) {
     d->dirty = true;
 }
 
-// Enter: open the selected file, or move into the selected folder. With no
-// matches, try the input itself as a file.
-[[nodiscard]] static enum open_action open_dialog_accept(OpenDialog *d) {
+static void open_dialog_scroll(OpenDialog *d, float dy) {
+    int max_scroll = SDL_max(0, d->match_count - OPEN_VISIBLE_ROWS);
+    d->list_scroll = SDL_clamp(d->list_scroll + ui_wheel_rows(&d->wheel_rest, dy), 0, max_scroll);
+    d->dirty = true;
+}
+
+// Enter with `mod` held: open the selected file, or move into the selected
+// folder. With no matches, try the input itself as a file.
+[[nodiscard]] static enum open_action open_dialog_accept(OpenDialog *d, SDL_Keymod mod) {
+    d->where = open_where_for(mod);
+    if (d->in_folder && d->where == OPEN_IN_NEW_TAB) d->where = OPEN_HERE;
+    else if (d->in_folder && d->where == OPEN_HERE)  d->where = OPEN_IN_NEW_TAB;
     if (d->recent_mode) {
         if (d->match_count == 0) return OPEN_ACTION_NONE;
         snprintf(d->result, sizeof(d->result), "%s", d->recent[d->matches[d->selected]]);
@@ -380,7 +397,52 @@ static void open_dialog_move_selection(OpenDialog *d, int delta) {
     return OPEN_ACTION_OPEN_FILE;
 }
 
-[[nodiscard]] static enum open_action open_dialog_handle_event(OpenDialog *d, const SDL_Event *e) {
+typedef struct {
+    SDL_Rect panel; // output pixels
+    float pad, size, row_h;
+    float list_y;   // the first match's top, from the panel's top
+} OpenDialogLayout;
+
+static OpenDialogLayout open_dialog_layout(int out_w, int out_h, float pr) {
+    OpenDialogLayout l = {};
+    l.size   = OPEN_FONT_PX * pr;
+    l.row_h  = SDL_roundf(l.size * 1.6f);
+    l.pad    = SDL_roundf(10.0f * pr);
+    l.list_y = l.pad + l.row_h + l.pad * 0.5f; // below the input row
+    int w = (int)SDL_min((float)out_w - 2.0f * l.pad, OPEN_MAX_WIDTH_PX * pr);
+    // Input row, the list, and a footer row for errors / "n of m".
+    int h = (int)(l.list_y + OPEN_VISIBLE_ROWS * l.row_h + l.row_h + l.pad);
+    l.panel = (SDL_Rect){ (out_w - w) / 2, (int)SDL_max(l.pad, out_h * 0.08f), w, h };
+    return l;
+}
+
+// The index in d->matches of the one at (x, y), or -1.
+static int open_dialog_match_at(const OpenDialog *d, OpenDialogLayout l, float x, float y) {
+    x -= (float)l.panel.x;
+    y -= (float)l.panel.y + l.list_y;
+    if (x < 0.0f || x >= (float)l.panel.w || y < 0.0f) return -1;
+    int row = (int)(y / l.row_h);
+    if (row >= OPEN_VISIBLE_ROWS) return -1;
+    int i = d->list_scroll + row;
+    return i < d->match_count ? i : -1;
+}
+
+// Handle a key, text or a mouse button going down.
+[[nodiscard]] static enum open_action open_dialog_handle_event(OpenDialog *d, const SDL_Event *e, int out_w, int out_h,
+                                                               float pr) {
+    if (e->type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
+        // The second press of a double click does nothing: the first may
+        // have gone into a folder, and there's another match there now.
+        if (e->button.clicks % 2 == 0) return OPEN_ACTION_NONE;
+        OpenDialogLayout l = open_dialog_layout(out_w, out_h, pr);
+        float x = e->button.x * pr, y = e->button.y * pr;
+        if (!SDL_PointInRect(&(SDL_Point){ (int)x, (int)y }, &l.panel)) return OPEN_ACTION_CLOSE;
+        int i = e->button.button == SDL_BUTTON_LEFT ? open_dialog_match_at(d, l, x, y) : -1;
+        if (i < 0) return OPEN_ACTION_NONE;
+        d->selected = i; // (if it can't be opened, the dialog stays, with this one selected)
+        d->dirty = true;
+        return open_dialog_accept(d, SDL_GetModState());
+    }
     if (e->type == SDL_EVENT_TEXT_INPUT) {
         open_dialog_insert(d, e->text.text);
         return OPEN_ACTION_NONE;
@@ -393,10 +455,7 @@ static void open_dialog_move_selection(OpenDialog *d, int delta) {
     switch (event_key(e)) {
     case SDLK_ESCAPE: return OPEN_ACTION_CLOSE;
     case SDLK_RETURN: case SDLK_KP_ENTER:
-        d->where = open_where_for(mod);
-        if (d->in_folder && d->where == OPEN_IN_NEW_TAB) d->where = OPEN_HERE;
-        else if (d->in_folder && d->where == OPEN_HERE)  d->where = OPEN_IN_NEW_TAB;
-        return open_dialog_accept(d);
+        return open_dialog_accept(d, mod);
     case SDLK_TAB:  open_dialog_move_selection(d, shift ? -1 : 1); break;
     case SDLK_DOWN: open_dialog_move_selection(d, 1); break;
     case SDLK_UP:   open_dialog_move_selection(d, -1); break;
@@ -454,11 +513,10 @@ static const char *open_dialog_hint(const OpenDialog *d) {
         : "Enter: new tab   Shift+Enter: this pane   Ctrl+Enter: split right   Ctrl+Shift+Enter: split down";
 }
 
-static void open_dialog_render(OpenDialog *d, SDL_Renderer *renderer, int w, int h, float pr) {
+static void open_dialog_render(OpenDialog *d, SDL_Renderer *renderer, OpenDialogLayout l, float pr) {
     fz_context *ctx = ui.ctx;
-    float size  = OPEN_FONT_PX * pr;
-    float row_h = SDL_roundf(size * 1.6f);
-    float pad   = SDL_roundf(10.0f * pr);
+    int w = l.panel.w, h = l.panel.h;
+    float size = l.size, row_h = l.row_h, pad = l.pad, list_y = l.list_y;
     float text_dy = row_h * 0.5f + size * 0.35f; // baseline offset within a row
 
     fz_pixmap *pix = nullptr;
@@ -487,8 +545,11 @@ static void open_dialog_render(OpenDialog *d, SDL_Renderer *renderer, int w, int
         d->ime_box = (SDL_Rect){ (int)input_x, (int)input_y, (int)input_w, (int)row_h };
         d->ime_caret = (int)(caret_x - input_x);
 
-        // Selected-row highlight.
-        float list_y = input_y + row_h + pad * 0.5f;
+        // The rows under the mouse and selected.
+        if (d->hover >= 0) {
+            pixmap_fill_rect(pix, (int)pad, (int)(list_y + (d->hover - d->list_scroll) * row_h), (int)input_w, (int)row_h,
+                             ui_hover_color());
+        }
         int sel_row = d->selected - d->list_scroll;
         if (d->match_count > 0 && sel_row >= 0 && sel_row < OPEN_VISIBLE_ROWS) {
             pixmap_fill_rect(pix, (int)pad, (int)(list_y + sel_row * row_h), (int)input_w, (int)row_h, theme.selected);
@@ -564,28 +625,27 @@ static void open_dialog_render(OpenDialog *d, SDL_Renderer *renderer, int w, int
     }
 }
 
-static void open_dialog_draw(OpenDialog *d, SDL_Renderer *renderer, int out_w, int out_h, float pr) {
+// The mouse is at (mx, my), negative if not over the window.
+static void open_dialog_draw(OpenDialog *d, SDL_Renderer *renderer, int out_w, int out_h, float mx, float my, float pr) {
     // Dim the document behind the panel.
     SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
     SDL_SetRenderDrawColor(renderer, 0, 0, 0, theme.dark ? 120 : 70);
     SDL_RenderFillRect(renderer, nullptr);
     SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_NONE);
 
-    float size  = OPEN_FONT_PX * pr;
-    float row_h = SDL_roundf(size * 1.6f);
-    float pad   = SDL_roundf(10.0f * pr);
-    int w = (int)SDL_min((float)out_w - 2.0f * pad, OPEN_MAX_WIDTH_PX * pr);
-    // Input row, the list, and a footer row for errors / "n of m".
-    int h = (int)(pad + row_h + pad * 0.5f + OPEN_VISIBLE_ROWS * row_h + row_h + pad);
-    if (w < 1 || h < 1) return;
+    OpenDialogLayout l = open_dialog_layout(out_w, out_h, pr);
+    SDL_Rect dst = l.panel;
+    if (dst.w < 1 || dst.h < 1) return;
 
-    if (d->dirty || !d->texture || d->tex_w != w || d->tex_h != h) {
-        open_dialog_render(d, renderer, w, h, pr);
+    int hover = open_dialog_match_at(d, l, mx, my);
+    if (d->hover != hover) d->dirty = true;
+    d->hover = hover;
+    if (d->dirty || !d->texture || d->tex_w != dst.w || d->tex_h != dst.h) {
+        open_dialog_render(d, renderer, l, pr);
         d->dirty = false;
     }
     if (!d->texture) return;
 
-    SDL_Rect dst = { (out_w - w) / 2, (int)SDL_max(pad, out_h * 0.08f), w, h };
     draw_texture(renderer, d->texture, dst);
     ui_ime_area((SDL_Rect){ dst.x + d->ime_box.x, dst.y + d->ime_box.y, d->ime_box.w, d->ime_box.h }, d->ime_caret);
 }

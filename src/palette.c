@@ -35,7 +35,9 @@
 //   Enter                                              run the selected entry
 //   Shift/Ctrl/Ctrl+Shift+Enter                        a recent file: open it in this pane / a split
 //   Esc, Ctrl+K, Ctrl+Shift+P, Alt+X                   close
-// A click on an entry runs it; a click anywhere else closes the palette.
+// A click on an entry runs it (as Enter with the same modifiers); a click
+// outside the palette closes it. The wheel scrolls the list. The entry under
+// the mouse is shaded, but not selected: that's only for the keys.
 
 constexpr int   PALETTE_VISIBLE_ROWS = 12;     // entries shown at once
 constexpr float PALETTE_FONT_PX      = 14.0f;  // logical pixels
@@ -219,10 +221,12 @@ typedef struct {
     int          match_count;
     int          selected;
     int          list_scroll; // first visible match
+    int          hover;       // the match under the mouse, or -1, as last drawn
+    float        wheel_rest;  // see ui_wheel_rows
     Arena        arena;       // recent files' paths and folders
 
     PaletteItem result; // what Enter or a click picked
-    enum open_where where; // for a recent file: how Enter was pressed for it
+    enum open_where where; // for a recent file: how Enter was pressed (or it was clicked)
 
     SDL_Texture *texture;
     int  tex_w, tex_h;
@@ -595,10 +599,11 @@ static void palette_end(Palette *p) {
     p->open = false;
 }
 
-// The entry at match index `i` was picked: remember it in p->result.
-static void palette_pick(Palette *p, int i) {
+// The entry at match index `i` was picked, with `mod` held: remember it in
+// p->result.
+static void palette_pick(Palette *p, int i, SDL_Keymod mod) {
     p->result = p->items[p->matches[i].item];
-    p->where  = OPEN_IN_NEW_TAB; // (Enter with a modifier says otherwise after this)
+    p->where  = open_where_for(mod);
     enum command c = p->result.cmd;
     if (c == CMD_GOTO_PAGE_N || c == CMD_OPEN_RECENT_FILE || c == CMD_OPEN_RECENT_FOLDER || c == CMD_HONK) return; // (keep the secret)
     // Remember it as used most recently (each command is in the list once).
@@ -642,9 +647,9 @@ static void palette_move(Palette *p, int delta) {
     palette_select(p, (p->selected + delta + p->match_count) % p->match_count);
 }
 
-static void palette_scroll(Palette *p, int rows) {
+static void palette_scroll(Palette *p, float dy) {
     int max_scroll = SDL_max(0, p->match_count - PALETTE_VISIBLE_ROWS);
-    p->list_scroll = SDL_clamp(p->list_scroll + rows, 0, max_scroll);
+    p->list_scroll = SDL_clamp(p->list_scroll + ui_wheel_rows(&p->wheel_rest, dy), 0, max_scroll);
     p->dirty = true;
 }
 
@@ -674,8 +679,7 @@ enum palette_action : int {
         case SDLK_K: return PALETTE_ACTION_CLOSE;
         case SDLK_RETURN: case SDLK_KP_ENTER: // open a recent file in a split; nothing else takes Ctrl
             if (p->match_count == 0 || p->items[p->matches[p->selected].item].cmd != CMD_OPEN_RECENT_FILE) break;
-            palette_pick(p, p->selected);
-            p->where = open_where_for(mod);
+            palette_pick(p, p->selected, mod);
             return PALETTE_ACTION_RUN;
         case SDLK_P: if (shift) return PALETTE_ACTION_CLOSE; palette_move(p, -1); break;
         case SDLK_N: palette_move(p, 1); break;
@@ -698,8 +702,7 @@ enum palette_action : int {
     case SDLK_ESCAPE: return PALETTE_ACTION_CLOSE;
     case SDLK_RETURN: case SDLK_KP_ENTER:
         if (p->match_count == 0) return PALETTE_ACTION_NONE;
-        palette_pick(p, p->selected);
-        p->where = open_where_for(mod);
+        palette_pick(p, p->selected, mod);
         return PALETTE_ACTION_RUN;
     case SDLK_TAB:      palette_move(p, shift ? -1 : 1); break;
     case SDLK_DOWN:     palette_move(p, 1); break;
@@ -785,6 +788,11 @@ static void palette_render(Palette *p, SDL_Renderer *renderer, PaletteLayout l, 
         p->ime_box = (SDL_Rect){ (int)pad, (int)pad, (int)input_w, (int)row_h };
         p->ime_caret = (int)(text_x0 + caret_w - shift - pad);
 
+        // The rows under the mouse and selected.
+        if (p->hover >= 0) {
+            pixmap_fill_rect(pix, border, (int)(l.list_y + (float)(p->hover - p->list_scroll) * row_h), w - 2 * border,
+                             (int)row_h, ui_hover_color());
+        }
         int sel_row = p->selected - p->list_scroll;
         if (p->match_count > 0 && sel_row >= 0 && sel_row < l.rows) {
             pixmap_fill_rect(pix, border, (int)(l.list_y + (float)sel_row * row_h), w - 2 * border, (int)row_h,
@@ -851,9 +859,13 @@ static void palette_render(Palette *p, SDL_Renderer *renderer, PaletteLayout l, 
     }
 }
 
-static void palette_draw(Palette *p, SDL_Renderer *renderer, PaletteLayout l, float pr) {
+// The mouse is at (mx, my), negative if not over the window.
+static void palette_draw(Palette *p, SDL_Renderer *renderer, PaletteLayout l, float mx, float my, float pr) {
     int w = (int)l.panel.w, h = (int)l.panel.h;
     if (w < 1 || h < 1) return;
+    int hover = palette_match_at(p, l, mx, my);
+    if (p->hover != hover) p->dirty = true;
+    p->hover = hover;
     if (p->dirty || !p->texture || p->tex_w != w || p->tex_h != h) {
         palette_render(p, renderer, l, pr);
         p->dirty = false;

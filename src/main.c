@@ -39,6 +39,7 @@
 //                             see file_picker.c); in the dialog,
 //                             Shift+Enter opens it in this pane instead, Ctrl+Enter in a
 //                             new pane to the right, Ctrl+Shift+Enter in one below
+//                             (or click a file, with the same modifiers)
 //                             (The palette's "Open folder…" opens a whole folder in one
 //                             tab, with its tree on the left: see folder.c)
 //   Ctrl+P                    quick open: a recently read file, opened the same ways
@@ -2674,8 +2675,11 @@ int main(int argc, char **argv) {
         }
         if (menu.open) menu_draw(&menu, renderer, menu_at, pixel_ratio);
         if (props.active) props_draw(&props, renderer, out_w, out_h, pixel_ratio);
-        if (open_dialog.active) open_dialog_draw(&open_dialog, renderer, out_w, out_h, pixel_ratio);
-        if (palette.open) palette_draw(&palette, renderer, palette_layout(&palette, out_w, bar_h, pixel_ratio), pixel_ratio);
+        bool mouse_here = SDL_GetMouseFocus() == window;
+        float list_mx = mouse_here ? abs_mx : -1.0f, list_my = mouse_here ? abs_my : -1.0f;
+        if (open_dialog.active) open_dialog_draw(&open_dialog, renderer, out_w, out_h, list_mx, list_my, pixel_ratio);
+        if (palette.open) palette_draw(&palette, renderer, palette_layout(&palette, out_w, bar_h, pixel_ratio),
+                                       list_mx, list_my, pixel_ratio);
         goose_flight_draw(renderer, out_w, out_h, pixel_ratio); // over everything
         ui_ime_sync(window, pixel_ratio);
         SDL_RenderPresent(renderer);
@@ -2745,8 +2749,8 @@ int main(int argc, char **argv) {
             }
 
             // While the open dialog or the properties are up, they get all
-            // keyboard input; while a toolbar box has focus, it gets
-            // everything but Ctrl shortcuts (which leave the box and then
+            // keyboard input (and the dialog all clicks); while a toolbar
+            // box has focus, it gets everything but Ctrl shortcuts (which leave the box and then
             // work as usual). A key closes the menu (Esc does nothing else).
             bool consumed = false;
             bool box_focused = palette.open || open_dialog.active || toolbar.focus != TOOLBAR_FIELD_NONE;
@@ -2782,11 +2786,16 @@ int main(int argc, char **argv) {
             } else if (props.active && (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_TEXT_INPUT)) {
                 consumed = true;
                 if (!props_handle_key(&props, &e, out_w, out_h, pixel_ratio)) props_end(&props);
-            } else if (open_dialog.active && (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_TEXT_INPUT)) {
+            } else if (open_dialog.active && (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_TEXT_INPUT ||
+                                              e.type == SDL_EVENT_MOUSE_BUTTON_DOWN)) {
                 consumed = true;
-                switch (open_dialog_handle_event(&open_dialog, &e)) {
+                switch (open_dialog_handle_event(&open_dialog, &e, out_w, out_h, pixel_ratio)) {
                 case OPEN_ACTION_NONE: break;
                 case OPEN_ACTION_CLOSE:
+                    // Esc quits from the blank tab started with, but a
+                    // click beside the dialog is too easily made to: it
+                    // has no document to go back to, so the dialog stays.
+                    if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && tab_is_blank(tab)) break;
                     open_dialog_end(&open_dialog);
                     if (tab_is_blank(tab)) tabs_close(active_tab); // the blank tab started with: quit
                     break;
@@ -2852,22 +2861,17 @@ int main(int argc, char **argv) {
                 if (strcmp(e.text.text, "/") == 0 && (reader->doc || reader->find)) cmd = CMD_FIND;
                 if (strcmp(e.text.text, ":") == 0) cmd = CMD_PALETTE;
                 break;
-            case SDL_EVENT_MOUSE_MOTION:
-                // The palette's entry under the mouse is selected.
-                if (palette.open) {
-                    int i = palette_match_at(&palette, palette_layout(&palette, out_w, bar_h, pixel_ratio),
-                                             e.motion.x * pixel_ratio, e.motion.y * pixel_ratio);
-                    if (i >= 0 && i != palette.selected) palette_select(&palette, i);
-                }
-                break;
             case SDL_EVENT_MOUSE_WHEEL: {
                 // The wheel's direction is the desktop's to choose: with
                 // natural scrolling on (GNOME's default for touchpads) the
                 // compositor sends the turn reversed and marks it FLIPPED,
                 // so the content follows the fingers. Don't undo that.
                 if (palette.open) {
-                    float dy = e.wheel.y;
-                    palette_scroll(&palette, dy > 0.0f ? -3 : dy < 0.0f ? 3 : 0);
+                    palette_scroll(&palette, e.wheel.y);
+                    break;
+                }
+                if (open_dialog.active) {
+                    open_dialog_scroll(&open_dialog, e.wheel.y);
                     break;
                 }
                 if (props.active) {
@@ -2906,7 +2910,6 @@ int main(int argc, char **argv) {
                 r->scroll_y -= dy * wheel_step;
             } break;
             case SDL_EVENT_MOUSE_BUTTON_DOWN: {
-                if (open_dialog.active) break;
                 float bx = (float)e.button.x * pixel_ratio;
                 float by = (float)e.button.y * pixel_ratio;
                 pressed_link = nullptr;
@@ -2917,7 +2920,7 @@ int main(int argc, char **argv) {
                     PaletteLayout pl = palette_layout(&palette, out_w, bar_h, pixel_ratio);
                     int i = e.button.button == SDL_BUTTON_LEFT ? palette_match_at(&palette, pl, bx, by) : -1;
                     if (i >= 0) {
-                        palette_pick(&palette, i);
+                        palette_pick(&palette, i, SDL_GetModState());
                         palette_end(&palette);
                         cmd = palette.result.cmd;
                     } else if (!point_in_frect(bx, by, pl.panel)) {
