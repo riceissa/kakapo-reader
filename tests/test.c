@@ -3259,9 +3259,9 @@ TEST(open_dialog_lists_folders_then_documents) {
     launch(doc("sample.pdf"));
     // It starts in the document's folder, listing sub/ first, then the
     // documents by name (not notes.dat): sub/ book broken images (epub, pdf)
-    // labels sample toc wide.
+    // labels sample scans toc wide.
     ctrl(SDL_SCANCODE_O);
-    for (int i = 0; i < 8; i++) key(SDL_SCANCODE_DOWN, 0);
+    for (int i = 0; i < 9; i++) key(SDL_SCANCODE_DOWN, 0);
     shift(SDL_SCANCODE_RETURN); // in this pane (Enter: a new tab)
     CHECK_STR(tab_name(0), "wide.pdf");
     CHECK_INT(tab_count, 1);
@@ -5318,6 +5318,24 @@ TEST(searching_many_documents_can_be_interrupted) {
     quit(); // in the middle of it
 }
 
+// Several threads reading JPEG 2000 images at once: the OpenJPEG in the
+// Flatpak's MuPDF can't do that without a lock (so this only crashed there).
+TEST(searching_a_folder_of_jpeg_2000_scans) {
+    for (int i = 0; i < 40; i++) {
+        char name[64];
+        snprintf(name, sizeof(name), "home/Scans/scan %02d.pdf", i);
+        make_link(out_file(name), doc("scans.pdf"));
+    }
+    launch(doc("labels.pdf"));
+    char scans[PATH_MAX];
+    snprintf(scans, sizeof(scans), "%s", out_file("home/Scans"));
+    open_folder(scans);
+    ctrl_shift(SDL_SCANCODE_F);
+    type("scanned");
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_STR(matches_status(), "160 matches in 40 documents; searched 40 documents");
+}
+
 // Listing a folder can take seconds (one from the portal, in a Flatpak).
 // Enter shows that the search is on right away all the same.
 TEST(searching_a_slow_folder_shows_at_once_that_it_is_searching) {
@@ -5909,6 +5927,7 @@ static const Test TESTS[] = {
     T_(a_list_of_matches_scrolls_and_collapses),
     T_(a_list_of_matches_is_a_pane_like_others_but_not_saved),
     T_(searching_many_documents_can_be_interrupted),
+    T_(searching_a_folder_of_jpeg_2000_scans),
     T_(searching_a_slow_folder_shows_at_once_that_it_is_searching),
     T_(palette_offers_searching_many_documents),
     T_(palette_puts_recently_used_commands_first),

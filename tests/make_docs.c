@@ -16,6 +16,7 @@
 //   book.epub    3 chapters, nested nav, a link between chapters, Japanese text
 //   images.pdf   one page of small images: plain, flipped, turned, cropped,
 //                see-through and a stencil
+//   scans.pdf    4 pages of text, each with 100 JPEG 2000 images of its own
 //   images.epub  a paragraph, the same small image, a paragraph
 //   broken.pdf   not a PDF at all
 //   sub/nested.pdf, notes.dat   for the open dialog (the .dat isn't listed)
@@ -347,6 +348,37 @@ static void make_images_pdf(fz_context *ctx, const char *path) {
     pdf_finish(&d, path);
 }
 
+// Every image is an object of its own: mupdf keeps one it has read.
+static void make_scans_pdf(fz_context *ctx, const char *path) {
+    DocWriter d = pdf_begin(ctx);
+    fz_image *image = test_image(ctx, nullptr);
+    fz_buffer *jpx = fz_new_buffer_from_image_as_jpx(ctx, image, fz_default_color_params, 80);
+    pdf_obj *xobjects = pdf_dict_put_dict(ctx, d.resources, PDF_NAME(XObject), 400);
+    for (int page = 0; page < 4; page++) {
+        pdf_begin_page(&d, 612, 792);
+        pdf_text(&d, 72, 60, 24, "A scanned page");
+        for (int i = 0; i < 100; i++) {
+            pdf_obj *dict = pdf_new_dict(ctx, d.pdf, 6);
+            pdf_dict_put(ctx, dict, PDF_NAME(Type), PDF_NAME(XObject));
+            pdf_dict_put(ctx, dict, PDF_NAME(Subtype), PDF_NAME(Image));
+            pdf_dict_put_int(ctx, dict, PDF_NAME(Width), 40);
+            pdf_dict_put_int(ctx, dict, PDF_NAME(Height), 20);
+            pdf_dict_put(ctx, dict, PDF_NAME(Filter), PDF_NAME(JPXDecode));
+            pdf_obj *ref = pdf_add_stream(ctx, d.pdf, jpx, dict, 1);
+            char name[16];
+            snprintf(name, sizeof(name), "J%d", page * 100 + i);
+            pdf_dict_puts(ctx, xobjects, name, ref);
+            fz_append_printf(ctx, d.content, "q 40 0 0 20 %d %d cm /%s Do Q\n", 72 + i % 10 * 45, 600 - i / 10 * 25, name);
+            pdf_drop_obj(ctx, ref);
+            pdf_drop_obj(ctx, dict);
+        }
+        pdf_end_page(&d);
+    }
+    fz_drop_buffer(ctx, jpx);
+    fz_drop_image(ctx, image);
+    pdf_finish(&d, path);
+}
+
 static void zip_add(fz_context *ctx, fz_zip_writer *zip, const char *name, const char *text, bool compress) {
     fz_buffer *b = fz_new_buffer_from_copied_data(ctx, (const unsigned char *)text, strlen(text));
     fz_write_zip_entry(ctx, zip, name, b, compress);
@@ -483,6 +515,7 @@ static void make_docs(const char *dir) {
         snprintf(path, sizeof(path), "%s/sub/nested.pdf", dir); make_nested_pdf(ctx, path);
         snprintf(path, sizeof(path), "%s/book.epub", dir);      make_book_epub(ctx, path);
         snprintf(path, sizeof(path), "%s/images.pdf", dir);     make_images_pdf(ctx, path);
+        snprintf(path, sizeof(path), "%s/scans.pdf", dir);      make_scans_pdf(ctx, path);
         snprintf(path, sizeof(path), "%s/images.epub", dir);    make_images_epub(ctx, path);
     }
     fz_catch(ctx) {

@@ -106,12 +106,13 @@ static bool       find_quitting; // (under it) the reader is quitting: no more e
 // --- The threads ----------------------------------------------------------------
 
 // MuPDF's locks for a thread's context. It shares nothing with other
-// contexts but HarfBuzz, which MuPDF gives its memory through a global that
-// this one lock guards, so none of the others are needed. MuPDF also takes
-// it for every character it reads, though, and then the threads mostly wait
-// for each other (12 copies of 7 books: 21 s with it, 5 s without). So
-// where HarfBuzz can't be used (see find_page_is_plain), it isn't taken
-// either: `user` points to whether it is, which only changes between pages.
+// contexts but HarfBuzz and OpenJPEG, which MuPDF gives their memory
+// through globals that this one lock guards, so none of the others are
+// needed. MuPDF also takes it for every character it reads, though, and
+// then the threads mostly wait for each other (12 copies of 7 books: 21 s
+// with it, 5 s without). So where neither can be used (see find_has_jpx
+// and find_page_is_plain), it isn't taken either: `user` points to whether
+// it is, which only changes between pages.
 static void find_fz_lock(void *user, int lock) {
     if (lock == FZ_LOCK_FREETYPE && *(const bool *)user) render_lock(nullptr, lock);
 }
@@ -119,13 +120,44 @@ static void find_fz_unlock(void *user, int lock) {
     if (lock == FZ_LOCK_FREETYPE && *(const bool *)user) render_unlock(nullptr, lock);
 }
 
+// Whether a PDF has JPEG 2000 images (or may have: it's damaged). MuPDF
+// reads the images on a page even when it's just after the text, these
+// with OpenJPEG. They can be anywhere (in forms, patterns, glyphs, as
+// masks), so this looks through all the streams in the file. (One in the
+// middle of a page's content can't be JPEG 2000: MuPDF refuses it.)
+static bool find_has_jpx(fz_context *ctx, pdf_document *pdf) {
+    bool found = false;
+    pdf_obj *obj = nullptr;
+    fz_var(found);
+    fz_var(obj);
+    fz_try(ctx) {
+        int repaired = pdf_was_repaired(ctx, pdf);
+        for (int i = 1; i < pdf_xref_len(ctx, pdf) && !found; i++) {
+            if (pdf_get_xref_entry_no_null(ctx, pdf, i)->type != 'n') continue; // unused, or in an object stream: not a stream
+            obj = pdf_load_object(ctx, pdf, i);
+            pdf_obj *filter = pdf_dict_geta(ctx, obj, PDF_NAME(Filter), PDF_NAME(F));
+            found = pdf_name_eq(ctx, filter, PDF_NAME(JPXDecode));
+            for (int k = 0; k < pdf_array_len(ctx, filter) && !found; k++) {
+                found = pdf_name_eq(ctx, pdf_array_get(ctx, filter, k), PDF_NAME(JPXDecode));
+            }
+            pdf_drop_obj(ctx, obj);
+            obj = nullptr;
+        }
+        if (pdf_was_repaired(ctx, pdf) != repaired) found = true; // the objects changed on the way
+    }
+    fz_catch(ctx) {
+        fz_ignore_error(ctx); // a damaged object: if a page needs it, find_search_page says so
+        pdf_drop_obj(ctx, obj);
+        found = true;
+    }
+    return found;
+}
+
 // Whether reading this page's text surely doesn't involve HarfBuzz. MuPDF
 // uses that to lay out HTML: the pages of an EPUB, and in a PDF the rich
 // text of an annotation that comes without its looks. So: a PDF's page with
 // no annotations but links.
-static bool find_page_is_plain(fz_context *ctx, fz_document *doc, int page) {
-    pdf_document *pdf = pdf_specifics(ctx, doc);
-    if (!pdf) return false;
+static bool find_page_is_plain(fz_context *ctx, pdf_document *pdf, int page) {
     bool plain = true;
     fz_var(plain);
     fz_try(ctx) {
@@ -432,12 +464,14 @@ static int find_thread(void *arg) {
             fz_set_error_callback(ctx, nullptr, nullptr);
             doc = find_open(ctx, page.doc->path, &pages);
         }
+        pdf_document *pdf = doc ? pdf_specifics(ctx, doc) : nullptr;
+        bool need_lock = !pdf || find_has_jpx(ctx, pdf);
         for (page.page = 0; page.page < pages && doc; page.page++) {
             SDL_LockMutex(find_lock);
             bool stop = job->cancelled || job->hit_count >= FIND_MAX_HITS;
             SDL_UnlockMutex(find_lock);
             if (stop) break;
-            use_lock = !find_page_is_plain(ctx, doc, page.page);
+            use_lock = need_lock || !find_page_is_plain(ctx, pdf, page.page);
             find_search_page(ctx, doc, &page);
             use_lock = true;
         }
