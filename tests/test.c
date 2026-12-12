@@ -3460,6 +3460,24 @@ TEST(open_dialog_dims_the_document_behind_it) {
     CHECK(window_bg_color() == before);
 }
 
+// The footer names whole shortcuts (not "Shift: this pane"), and they fit
+// beside the position in a long list: it's left out when they don't.
+TEST(open_dialog_spells_out_the_keys_that_open_a_file) {
+    launch(doc("sample.pdf"));
+    static OpenDialog d; // (the reader is parked: ui.ctx is free)
+    ui_init();
+    for (int in_folder = 0; in_folder <= 1; in_folder++) {
+        d.in_folder = in_folder;
+        const char *hint = open_dialog_hint(&d);
+        CHECK(strstr(hint, in_folder ? "Enter: this pane " : "Enter: new tab ") == hint);
+        CHECK(strstr(hint, in_folder ? " Shift+Enter: new tab " : " Shift+Enter: this pane "));
+        CHECK(strstr(hint, " Ctrl+Enter: split right "));
+        CHECK(strstr(hint, " Ctrl+Shift+Enter: split down"));
+        float room = OPEN_MAX_WIDTH_PX - ui_text_width("1000 of 1000", -1, OPEN_FONT_PX) - 60.0f;
+        CHECK(ui_text_width(hint, -1, OPEN_FONT_PX * 0.85f) < room);
+    }
+}
+
 TEST(ctrl_p_quick_opens_recently_read_files) {
     launch(doc("sample.pdf"));
     show(5, 0);
@@ -5889,6 +5907,7 @@ static const Test TESTS[] = {
     T_(file_picker_says_which_of_several_files_were_left_out),
     T_(flatpak_mupdf_leaves_out_what_a_reader_never_uses),
     T_(open_dialog_dims_the_document_behind_it),
+    T_(open_dialog_spells_out_the_keys_that_open_a_file),
     T_(ctrl_p_quick_opens_recently_read_files),
     T_(session_restores_tabs_panes_and_places),
     T_(session_tabs_open_when_first_shown),

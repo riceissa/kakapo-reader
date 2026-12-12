@@ -446,6 +446,14 @@ static float open_dialog_draw_input(fz_device *dev, const OpenDialog *d, int fro
     return ui_draw_text(dev, d->input + valid, to - valid, x, y, size, theme.invalid);
 }
 
+// What the footer says the keys do. Each is spelled out in full: "Shift:
+// this pane" reads as if pressing Shift alone did it.
+static const char *open_dialog_hint(const OpenDialog *d) {
+    return d->in_folder
+        ? "Enter: this pane   Shift+Enter: new tab   Ctrl+Enter: split right   Ctrl+Shift+Enter: split down"
+        : "Enter: new tab   Shift+Enter: this pane   Ctrl+Enter: split right   Ctrl+Shift+Enter: split down";
+}
+
 static void open_dialog_render(OpenDialog *d, SDL_Renderer *renderer, int w, int h, float pr) {
     fz_context *ctx = ui.ctx;
     float size  = OPEN_FONT_PX * pr;
@@ -537,9 +545,7 @@ static void open_dialog_render(OpenDialog *d, SDL_Renderer *renderer, int w, int
             snprintf(info, sizeof(info), "%d of %d", d->selected + 1, d->match_count);
             footer_end = ui_draw_text(dev, info, -1, pad * 1.6f, y + text_dy, size, theme.dim);
         }
-        const char *hint = d->in_folder
-            ? "Enter: this pane   Shift: new tab   Ctrl: split right   Ctrl+Shift: split down"
-            : "Enter: new tab   Shift: this pane   Ctrl: split right   Ctrl+Shift: split down";
+        const char *hint = open_dialog_hint(d);
         float hint_size = size * 0.85f;
         float hint_x = (float)w - pad * 1.6f - ui_text_width(hint, -1, hint_size);
         if (hint_x > footer_end + pad * 2.0f) ui_draw_text(dev, hint, -1, hint_x, y + text_dy, hint_size, theme.dim);
