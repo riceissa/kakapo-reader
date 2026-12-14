@@ -6162,6 +6162,37 @@ TEST(the_tropical_skin_has_a_river_light_and_dark) {
     CHECK_UI_COLORS(&THEME_TROPICAL_DARK);
 }
 
+// Where the alligator starts in the toolbar: the first column of its green, or -1.
+static int alligator_x(void) {
+    int w, h;
+    output_size(&w, &h);
+    float tabs_h = (float)tab_bar_height(1.0f), bar_h = (float)toolbar_height(1.0f);
+    for (int x = 0; x < w; x++) {
+        if (count_pixels((SDL_FRect){ (float)x, tabs_h, 1, bar_h }, is_alligator) > 0) return x;
+    }
+    return -1;
+}
+
+TEST(the_toolbar_picture_stays_put_while_searching) {
+    write_file(settings_file(), "skin tropical\n");
+    launch(doc("book.epub"), doc("sample.pdf"));
+    int x = alligator_x();
+    CHECK(x >= 0);
+    // Whatever the match count says, and however wide that is.
+    ctrl(SDL_SCANCODE_F);
+    for (const char *c = "the zzz"; *c; c++) {
+        type((char[]){ *c, 0 });
+        CHECK_INT(alligator_x(), x);
+    }
+    CHECK_INT(reader()->search.hit_count, 0);
+    key(SDL_SCANCODE_ESCAPE, 0);
+    CHECK_INT(alligator_x(), x);
+    // And in a document without the book page box.
+    ctrl(SDL_SCANCODE_TAB);
+    CHECK_STR(reader()->path, doc("book.epub"));
+    CHECK_INT(alligator_x(), x);
+}
+
 TEST(the_tropical_skin_is_read_from_the_settings_file) {
     write_file(settings_file(), "skin tropical\n");
     launch(doc("sample.pdf"));
@@ -6327,6 +6358,7 @@ static const Test TESTS[] = {
     T_(toolbar_menu_sets_the_skin_which_leaves_the_pages_alone),
     T_(palette_sets_the_skin_and_the_settings_file_keeps_it),
     T_(the_tropical_skin_has_a_river_light_and_dark),
+    T_(the_toolbar_picture_stays_put_while_searching),
     T_(the_tropical_skin_is_read_from_the_settings_file),
     T_(honk_calls_the_goose_only_in_the_fairytale_skin),
     T_(auto_themes_follow_the_desktop_live),

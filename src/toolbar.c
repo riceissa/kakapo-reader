@@ -438,9 +438,13 @@ static void toolbar_render(Toolbar *t, SDL_Renderer *renderer, int w, int h, flo
                             : theme.skin == SKIN_TROPICAL  ? (theme.dark ? TROPICAL_TOOLBAR_DARK : TROPICAL_TOOLBAR_LIGHT)
                             : nullptr;
         if (picture) {
-            // In the empty stretch between the zoom and search boxes, if it fits.
-            float gap_x0 = l.zoom_in.x + l.zoom_in.w + 12.0f * pr;
-            float gap_x1 = l.search_box.x - 12.0f * pr - (status[0] ? ui_text_width(status, -1, size) + 12.0f * pr : 0.0f);
+            // Part of the background, between the zoom and search boxes if it
+            // fits. Where it is depends only on the window's width (hence the
+            // made-up page count), so it stays put whatever the toolbar
+            // shows; the match count is drawn over it if it reaches that far.
+            ToolbarLayout fixed = toolbar_layout(w, 0.0f, pr, 999, true);
+            float gap_x0 = fixed.zoom_in.x + fixed.zoom_in.w + 12.0f * pr;
+            float gap_x1 = fixed.search_box.x - 12.0f * pr;
             float dw = 220.0f * pr, dh = 34.0f * pr;
             if (gap_x1 - gap_x0 >= dw) {
                 float x = SDL_roundf((gap_x0 + gap_x1 - dw) / 2.0f), y = SDL_roundf(((float)h - dh) / 2.0f);
