@@ -14,7 +14,7 @@
 // command also has other words people may know it by (`also`: "bookmark"
 // and "save location" find "Mark this spot"); when one of those is what
 // matched, it's shown dimmed after the name. A plain substring anywhere
-// matches too, ranked last.
+// matches too, ranked last. (See fuzzy.c.)
 //
 // With a number typed (alone, or after something like "page" or "go
 // to"), the first entry is "Go to page N". After the commands come the
@@ -242,69 +242,6 @@ static enum command palette_used[CMD_COUNT];
 static int palette_used_count;
 
 // --- Matching ------------------------------------------------------------------
-
-static bool fuzzy_is_alnum(unsigned char c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c >= 0x80;
-}
-
-static bool fuzzy_word_start(Str s, ptrdiff_t i) {
-    if (i == 0) return true;
-    unsigned char a = (unsigned char)s.ptr[i - 1], b = (unsigned char)s.ptr[i];
-    if (!fuzzy_is_alnum(a) && fuzzy_is_alnum(b)) return true;
-    if (a >= 'a' && a <= 'z' && b >= 'A' && b <= 'Z') return true; // camelCase
-    if (!(a >= '0' && a <= '9') && b >= '0' && b <= '9') return true;
-    return false;
-}
-
-static char fuzzy_lower(char c) {
-    return c >= 'A' && c <= 'Z' ? (char)(c - 'A' + 'a') : c;
-}
-
-// Whether q (lowercase) is anywhere in s, ignoring case.
-static bool fuzzy_contains(Str s, Str q) {
-    for (ptrdiff_t i = 0; i + q.len <= s.len; i++) {
-        ptrdiff_t k = 0;
-        while (k < q.len && fuzzy_lower(s.ptr[i + k]) == q.ptr[k]) k++;
-        if (k == q.len) return true;
-    }
-    return false;
-}
-
-// How well `q` (lowercase, no spaces) matches `s`, or -1 if it doesn't. Each letter of q must be found in s in order, at
-// the start of a word or right after the letter before it. Runs of
-// letters score more than letters scattered over words, and starting at
-// the very start of s more than anywhere else. If that fails, q anywhere
-// in s scores 1.
-static int fuzzy_score(Str s, Str q) {
-    if (q.len == 0) return 0;
-    if (q.len > s.len || s.len > 255) return -1;
-    int m = (int)q.len, n = (int)s.len;
-
-    // prev[j]: the best score with the previous letter of q at s[j] (-1: can't).
-    int buf[2][256];
-    int *prev = buf[0], *cur = buf[1];
-    for (int k = 0; k < m; k++) {
-        int best_before = -1; // best of prev[0 .. j-1]
-        for (int j = 0; j < n; j++) {
-            cur[j] = -1;
-            if (fuzzy_lower(s.ptr[j]) == q.ptr[k]) {
-                bool start = fuzzy_word_start(s, j);
-                if (k == 0) {
-                    if (start) cur[j] = j == 0 ? 3 : 2;
-                } else {
-                    if (j > 0 && prev[j - 1] >= 0) cur[j] = prev[j - 1] + 3;
-                    if (start && best_before >= 0) cur[j] = SDL_max(cur[j], best_before + 2);
-                }
-            }
-            if (k > 0) best_before = SDL_max(best_before, prev[j]);
-        }
-        int *t = prev; prev = cur; cur = t;
-    }
-    int best = -1;
-    for (int j = 0; j < n; j++) best = SDL_max(best, prev[j]);
-    if (best >= 0) return best;
-    return fuzzy_contains(s, q) ? 1 : -1;
-}
 
 // The query as fuzzy_score wants it: lowercase, spaces dropped.
 static void palette_squeeze(char *out, size_t size, Str s) {

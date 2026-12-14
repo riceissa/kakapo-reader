@@ -14,6 +14,12 @@
 // something may have changed. When the focused pane's document changes,
 // the folders it's in are expanded and its row scrolled into view.
 //
+// For Ctrl+P (quick open), a folder also keeps a list of every document in
+// it and its subfolders. A thread makes it, first when the tab is shown, so
+// nothing waits for it: reading a big folder through a Flatpak's portal
+// takes seconds. It may be out of date: each Ctrl+P shows it as it is and
+// has it made again, and the dialog changes if it came out different.
+//
 // The tree belongs to the tab; the table of contents still belongs to each
 // pane. Its width is one setting for all tabs (SessionWindow.tree_w).
 
@@ -26,6 +32,26 @@ struct TreeNode {
     bool        is_dir, is_link;
     bool        open;   // a folder, expanded (then it has been read)
 };
+
+// Every document in a folder.
+typedef struct {
+    Arena paths, shown; // arrays of strings
+    Arena text;
+    int   count;
+    bool  partial; // there are too many: not all of them
+} FolderFiles;
+
+// A thread listing a folder's documents. folder_lock guards done and
+// dropped; files is the thread's until it's done.
+typedef struct {
+    char path[PATH_MAX];
+    FolderFiles files;
+    bool done;    // the main thread frees this
+    bool dropped; // no one wants it any more: the thread does
+} FolderListing;
+
+static SDL_Mutex *folder_lock;     // one for all of them, never destroyed
+static bool       folder_quitting; // (under it) the reader is quitting: no more events
 
 typedef struct {
     char path[PATH_MAX]; // no '/' at the end (except "/" itself)
@@ -42,6 +68,10 @@ typedef struct {
     float     scroll;    // first visible row, fractional
     char      revealed[PATH_MAX]; // the document last scrolled to
     Sidebar   drawn;
+
+    FolderFiles    files;   // as last listed
+    bool           listed;  // it has been
+    FolderListing *listing; // being made again (or for the first time), or nullptr
 } Folder;
 
 static Folder *folder_new(const char *path) {
@@ -52,8 +82,27 @@ static Folder *folder_new(const char *path) {
     return f;
 }
 
+static void folder_files_release(FolderFiles *files) {
+    arena_release(&files->paths);
+    arena_release(&files->shown);
+    arena_release(&files->text);
+}
+
+static void folder_listing_free(FolderListing *l) {
+    folder_files_release(&l->files);
+    free(l);
+}
+
 static void folder_free(Folder *f) {
     if (!f) return;
+    if (f->listing) {
+        SDL_LockMutex(folder_lock);
+        bool done = f->listing->done;
+        f->listing->dropped = true;
+        SDL_UnlockMutex(folder_lock);
+        if (done) folder_listing_free(f->listing);
+    }
+    folder_files_release(&f->files);
     for (int i = 0; i < 2; i++) arena_release(&f->arenas[i]);
     arena_release(&f->visible_arena);
     if (f->drawn.texture) SDL_DestroyTexture(f->drawn.texture);
@@ -203,17 +252,6 @@ static void folder_reveal(Folder *f, const char *path, float h, float pr) {
     }
 }
 
-// Before drawing: read the folder if it hasn't been, and follow the
-// focused pane's document (its path; empty if there's none).
-static void folder_update(Folder *f, const char *doc_path, float h, float pr) {
-    if (!f->root) folder_rescan(f);
-    if (strcmp(f->revealed, doc_path) != 0) {
-        snprintf(f->revealed, sizeof(f->revealed), "%s", doc_path);
-        folder_reveal(f, doc_path, h, pr);
-    }
-    f->scroll = list_clamp_scroll(f->scroll, f->visible_count, h, pr);
-}
-
 // The row at y (from the tree's top), or nullptr.
 static TreeNode *folder_node_at(const Folder *f, float y, float pr) {
     int row = (int)SDL_floorf(y / SDL_roundf(SIDEBAR_ROW_PX * pr) + f->scroll);
@@ -239,16 +277,9 @@ static void folder_draw(Folder *f, SDL_Renderer *renderer, const char *doc_path,
                       dragging, bar_hover, bar_dragging);
 }
 
-// --- All the documents in a folder ("Find file in folder…") ---------------------
+// --- All the documents in a folder ----------------------------------------------
 
 constexpr int FOLDER_FIND_BUDGET = 50000; // names looked at: someone may open their home folder
-
-typedef struct {
-    Arena paths, shown; // arrays of strings
-    Arena text;
-    int   count;
-    bool  partial; // the budget ran out
-} FolderFiles;
 
 static void folder_append_files(FolderFiles *files, const TreeNode *dir, const char *path, const char *shown) {
     for (const TreeNode *node = dir->child; node; node = node->next) {
@@ -280,4 +311,82 @@ static FolderFiles folder_files(fz_context *ctx, const Folder *f) {
     folder_append_files(&files, &root, f->path, folder_name(f));
     arena_release(&a);
     return files;
+}
+
+static int folder_list_thread(void *arg) {
+    FolderListing *l = arg;
+    fz_context *ctx = fz_new_context(nullptr, nullptr, FZ_STORE_DEFAULT); // only tells documents from other files
+    if (ctx) {
+        register_document_handlers(ctx);
+        Folder *f = folder_new(l->path);
+        l->files = folder_files(ctx, f);
+        folder_free(f);
+        fz_drop_context(ctx);
+    }
+    SDL_LockMutex(folder_lock);
+    bool dropped = l->dropped;
+    l->done = true;
+    if (!dropped && !folder_quitting) SDL_PushEvent(&(SDL_Event){ .type = RENDER_EVENT }); // folder_update collects it
+    SDL_UnlockMutex(folder_lock);
+    if (dropped) folder_listing_free(l);
+    return 0;
+}
+
+// List f's documents (again), on a thread, unless one is at it already.
+static void folder_list_start(Folder *f) {
+    if (f->listing) return;
+    if (!folder_lock) folder_lock = SDL_CreateMutex();
+    f->listing = calloc(1, sizeof(*f->listing));
+    snprintf(f->listing->path, sizeof(f->listing->path), "%s", f->path);
+    SDL_Thread *t = SDL_CreateThread(folder_list_thread, "folder", f->listing);
+    if (t) {
+        SDL_DetachThread(t);
+    } else {
+        fprintf(stderr, "error: could not start a thread to list a folder: %s\n", SDL_GetError());
+        folder_list_thread(f->listing); // then everything waits for it
+    }
+}
+
+// Take the new list if it's done. Returns whether it's different (or the first).
+static bool folder_list_collect(Folder *f) {
+    FolderListing *l = f->listing;
+    if (!l) return false;
+    SDL_LockMutex(folder_lock);
+    bool done = l->done;
+    SDL_UnlockMutex(folder_lock);
+    if (!done) return false;
+
+    bool same = f->listed && f->files.count == l->files.count && f->files.partial == l->files.partial;
+    const char **old = (const char **)f->files.paths.base, **new = (const char **)l->files.paths.base;
+    for (int i = 0; same && i < f->files.count; i++) same = strcmp(old[i], new[i]) == 0;
+    if (!same) {
+        FolderFiles t = f->files;
+        f->files = l->files;
+        l->files = t;
+    }
+    f->listed = true;
+    f->listing = nullptr;
+    folder_listing_free(l);
+    return !same;
+}
+
+// The reader is quitting: a thread still running mustn't use SDL's events any more.
+static void folder_quit(void) {
+    SDL_LockMutex(folder_lock);
+    folder_quitting = true;
+    SDL_UnlockMutex(folder_lock);
+}
+
+// Before drawing: read the folder if it hasn't been, and follow the
+// focused pane's document (its path; empty if there's none). Returns
+// whether the list of its documents changed.
+static bool folder_update(Folder *f, const char *doc_path, float h, float pr) {
+    if (!f->root) folder_rescan(f);
+    if (strcmp(f->revealed, doc_path) != 0) {
+        snprintf(f->revealed, sizeof(f->revealed), "%s", doc_path);
+        folder_reveal(f, doc_path, h, pr);
+    }
+    f->scroll = list_clamp_scroll(f->scroll, f->visible_count, h, pr);
+    if (!f->listed) folder_list_start(f);
+    return folder_list_collect(f);
 }

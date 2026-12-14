@@ -14,11 +14,15 @@
 // names in that folder. Only folders and files mupdf can open are listed.
 // The part of the input that isn't a valid path is drawn in red.
 //
-// Recent mode (Ctrl+P, "quick open") lists recently read files instead, newest first;
-// the input filters them (case-insensitive substring of the full path).
-// "Find file in folder…" lists every document in the tab's folder the same
-// way (see folder.c); there Enter opens it in this pane and Shift+Enter in
-// a new tab, as the tab is for going through the folder.
+// Recent mode (Ctrl+P, "quick open") lists recently read files instead,
+// newest first. In a folder's tab it lists every document in the folder
+// before them (those read recently first), and has a checkbox to leave the
+// others out, off each time it comes up ("Find file in folder…" is the same
+// with it on). There Enter opens a document of the folder in this pane and
+// Shift+Enter in a new tab, as the tab is for going through the folder; the
+// others open as they do elsewhere. The footer says which, for the selected one.
+//
+// Typing in recent mode filters and ranks: see quick_word_score.
 //
 // Keys:
 //   typing, Backspace, Delete, Left/Right, Home/End   edit the input
@@ -29,6 +33,7 @@
 //   Shift+Enter                                        the same, in this pane
 //   Ctrl+Enter / Ctrl+Shift+Enter                      the same, in a new pane to the right / below
 //   Ctrl+P                                             switch between folder and recent files
+//   Ctrl+F                                             in a folder's tab: only the folder's documents, or all
 //   Esc                                                close
 //
 // A click on a match is Enter on it, with the same modifiers; a click
@@ -93,6 +98,7 @@ typedef struct {
     int  *matches;
     int  match_count;
     int  selected;
+    bool sel_moved;   // by the user, since the input last changed
     int  list_scroll; // first visible match
     int  hover;       // the match under the mouse, or -1, as last drawn
     float wheel_rest; // see ui_wheel_rows
@@ -108,8 +114,13 @@ typedef struct {
     char **recent;
     char **recent_shown; // the path shown and matched: the real one behind a portal path (recent_shown_path)
     int    recent_count;
-    bool   in_folder; // recent mode, but these are a folder's files
-    char   placeholder[160];   // shown while the input is empty
+    bool   in_folder;      // it's for a folder's tab (see folder.c):
+    int    folder_count;   //   the first this many of recent are the folder's documents
+    bool   only_folder;    //   the checkbox: don't list the others
+    bool   folder_listing; //   its documents are still being looked for
+    bool   folder_partial; //   the folder has too many files to list them all
+    char   folder_name[81];
+    bool   box_hover;      //   the mouse is on the checkbox, as last drawn
     char   doc_path[PATH_MAX]; // the document the dialog was opened from, for switching modes
 
     SDL_Texture *texture;
@@ -192,21 +203,85 @@ static void open_dialog_list_dir(OpenDialog *d, const char *dir) {
     qsort(d->entries, d->entry_count, sizeof(*d->entries), compare_entries);
 }
 
+// How well `q` (one word of what's typed, lowercase) matches a document, or
+// -1 if it doesn't. Best is at the start of a word in its name, then
+// anywhere in its name, then in its path. If it's nowhere as typed, *loose
+// is set, and its letters may be the first ones of words in the name or
+// (from three letters on) just be in it in order.
+static int quick_word_score(Str name, Str path, Str q, bool *loose) {
+    int best = 0, len = (int)q.len;
+    for (ptrdiff_t i = 0; i + q.len <= name.len; i++) {
+        if (!fuzzy_contains((Str){ name.ptr + i, q.len }, q)) continue;
+        ptrdiff_t end = i + q.len;
+        bool start = fuzzy_word_start(name, i);
+        bool whole = start && (end == name.len || !fuzzy_is_alnum((unsigned char)name.ptr[end]));
+        best = SDL_max(best, (start ? 4 : 3) * len + whole);
+    }
+    if (best > 0) return best;
+    if (fuzzy_contains(path, q)) return len;
+    *loose = true;
+    int score = fuzzy_score(name, q);
+    if (score >= 0) return score;
+    return q.len >= 3 && fuzzy_scattered(name, q) ? 1 : -1;
+}
+
+typedef struct {
+    int  index; // into recent
+    int  score;
+    bool loose; // some word only matches loosely (see quick_word_score)
+    bool in_folder;
+} QuickMatch;
+
+// Best first. The folder's documents go before the others, except that one
+// with what's typed in it as typed beats any that only match loosely.
+static int compare_quick_matches(const void *a, const void *b) {
+    const QuickMatch *x = a, *y = b;
+    if (x->loose != y->loose) return x->loose - y->loose;
+    if (x->in_folder != y->in_folder) return y->in_folder - x->in_folder;
+    if (x->score != y->score) return y->score - x->score;
+    return x->index - y->index; // the order they're listed in
+}
+
+// Recent mode: the documents that match every word typed, in any order.
+static void open_dialog_match_recent(OpenDialog *d) {
+    int count = d->in_folder && d->only_folder ? d->folder_count : d->recent_count;
+    d->matches = arena_push(&d->match_arena, (size_t)count * sizeof(*d->matches));
+    QuickMatch *found = arena_push(&d->match_arena, (size_t)count * sizeof(*found));
+
+    char query[PATH_MAX];
+    for (int i = 0; i <= d->input_len; i++) query[i] = fuzzy_lower(d->input[i]);
+    for (int i = 0; i < count; i++) {
+        const char *shown = d->recent_shown[i];
+        const char *slash = strrchr(shown, '/');
+        Str name = str_from_cstr(slash ? slash + 1 : shown);
+        QuickMatch m = { .index = i, .in_folder = i < d->folder_count };
+        // All of the folder's are in the folder: its name finds none of them.
+        const char *inside = m.in_folder ? strchr(shown, '/') : nullptr;
+        Str path = str_from_cstr(inside ? inside + 1 : shown);
+
+        Str words = str_from_cstr(query);
+        for (Str word; m.score >= 0 && (word = str_chop_word(&words)).len > 0; ) {
+            int score = quick_word_score(name, path, word, &m.loose);
+            m.score = score < 0 ? -1 : m.score + score;
+        }
+        if (m.score >= 0) found[d->match_count++] = m;
+    }
+    if (d->match_count > 0) qsort(found, (size_t)d->match_count, sizeof(*found), compare_quick_matches);
+    for (int i = 0; i < d->match_count; i++) d->matches[i] = found[i].index;
+}
+
 // Recompute the listing, matches and valid/red split after the input changed.
 static void open_dialog_refresh(OpenDialog *d) {
     d->dirty = true;
     d->selected = 0;
+    d->sel_moved = false;
     d->list_scroll = 0;
     d->match_count = 0;
     d->error[0] = 0;
     arena_reset(&d->match_arena);
 
     if (d->recent_mode) {
-        d->matches = arena_push(&d->match_arena, d->recent_count * sizeof(*d->matches));
-        for (int i = 0; i < d->recent_count; i++) {
-            if (contains_ignoring_case(d->recent_shown[i], d->input) ||
-                (!d->in_folder && contains_ignoring_case(d->recent[i], d->input))) d->matches[d->match_count++] = i;
-        }
+        open_dialog_match_recent(d);
         d->valid_len = (d->match_count > 0 || d->input_len == 0) ? d->input_len : 0;
         return;
     }
@@ -279,12 +354,9 @@ static void open_dialog_begin(OpenDialog *d, const char *current_doc_path) {
     d->active = true;
 }
 
-// List `paths` (copied), shown as `shown` says, or if that's nullptr as
-// recent files are. The callers below say what they are.
-static void open_dialog_begin_list(OpenDialog *d, const char *current_doc_path, const char **paths, const char **shown,
-                                   int count) {
-    ui_init();
-    if (current_doc_path != d->doc_path) snprintf(d->doc_path, sizeof(d->doc_path), "%s", current_doc_path);
+// Recent mode lists `paths` (copied), shown as `shown` says, or if that's
+// nullptr as recent files are.
+static void open_dialog_set_recent(OpenDialog *d, const char **paths, const char **shown, int count) {
     arena_reset(&d->recent_arena);
     d->recent = arena_push(&d->recent_arena, count * sizeof(*d->recent));
     d->recent_shown = arena_push(&d->recent_arena, count * sizeof(*d->recent_shown));
@@ -293,24 +365,37 @@ static void open_dialog_begin_list(OpenDialog *d, const char *current_doc_path, 
         d->recent_shown[i] = arena_strdup(&d->recent_arena, shown ? shown[i] : recent_shown_path(paths[i]));
     }
     d->recent_count = count;
+    d->folder_count = 0;
+}
+
+// Open (or switch to) recent mode, with nothing typed. The caller sets what
+// it lists first, and the folder_... fields if in_folder.
+static void open_dialog_begin_recent(OpenDialog *d, const char *current_doc_path, bool in_folder, bool only_folder) {
+    ui_init();
+    if (current_doc_path != d->doc_path) snprintf(d->doc_path, sizeof(d->doc_path), "%s", current_doc_path);
     d->recent_mode = true;
-    d->in_folder = shown != nullptr;
+    d->in_folder   = in_folder;
+    d->only_folder = only_folder;
     open_dialog_set_input(d, "");
     d->active = true;
 }
 
-// Open (or switch to) recent mode, listing `paths`, newest first.
-static void open_dialog_begin_recent(OpenDialog *d, const char *current_doc_path, const char **paths, int count) {
-    snprintf(d->placeholder, sizeof(d->placeholder), "Recent files (type to filter, Ctrl+P for folders)");
-    open_dialog_begin_list(d, current_doc_path, paths, nullptr, count);
+// What recent mode lists was just set again while it's open: show that,
+// with the same file selected if the user had moved to one (else the first).
+static void open_dialog_recent_changed(OpenDialog *d, const char *selected, int scroll) {
+    open_dialog_refresh(d);
+    d->list_scroll = SDL_clamp(scroll, 0, SDL_max(0, d->match_count - OPEN_VISIBLE_ROWS));
+    for (int i = 0; selected[0] && i < d->match_count; i++) {
+        if (strcmp(d->recent[d->matches[i]], selected) != 0) continue;
+        d->selected = i;
+        d->sel_moved = true;
+        d->list_scroll = SDL_clamp(d->list_scroll, SDL_max(0, i - OPEN_VISIBLE_ROWS + 1), i);
+    }
 }
 
-// List the documents in the folder called `name`; `partial`: not all of them.
-static void open_dialog_begin_in_folder(OpenDialog *d, const char *current_doc_path, const char *name, bool partial,
-                                        const char **paths, const char **shown, int count) {
-    snprintf(d->placeholder, sizeof(d->placeholder), "%s in %.80s (type to filter)",
-             partial ? "Some of the files (there are too many)" : "Files", name);
-    open_dialog_begin_list(d, current_doc_path, paths, shown, count);
+static void open_dialog_toggle_only_folder(OpenDialog *d) {
+    d->only_folder = !d->only_folder;
+    open_dialog_refresh(d);
 }
 
 static void open_dialog_end(OpenDialog *d) {
@@ -351,6 +436,7 @@ static int utf8_next(const char *s, int len, int i) {
 static void open_dialog_move_selection(OpenDialog *d, int delta) {
     if (d->match_count == 0) return;
     d->selected = (d->selected + delta + d->match_count) % d->match_count;
+    d->sel_moved = true;
     if (d->selected < d->list_scroll) d->list_scroll = d->selected;
     if (d->selected >= d->list_scroll + OPEN_VISIBLE_ROWS) d->list_scroll = d->selected - OPEN_VISIBLE_ROWS + 1;
     d->dirty = true;
@@ -362,12 +448,21 @@ static void open_dialog_scroll(OpenDialog *d, float dy) {
     d->dirty = true;
 }
 
+// Whether the selected file is one of the folder's, in a folder's tab: then
+// Enter opens it in this pane, and Shift+Enter in a new tab.
+static bool open_dialog_on_folder_file(const OpenDialog *d) {
+    if (!d->in_folder) return false;
+    return d->match_count == 0 || d->matches[d->selected] < d->folder_count;
+}
+
 // Enter with `mod` held: open the selected file, or move into the selected
 // folder. With no matches, try the input itself as a file.
 [[nodiscard]] static enum open_action open_dialog_accept(OpenDialog *d, SDL_Keymod mod) {
     d->where = open_where_for(mod);
-    if (d->in_folder && d->where == OPEN_IN_NEW_TAB) d->where = OPEN_HERE;
-    else if (d->in_folder && d->where == OPEN_HERE)  d->where = OPEN_IN_NEW_TAB;
+    if (open_dialog_on_folder_file(d)) {
+        if (d->where == OPEN_IN_NEW_TAB) d->where = OPEN_HERE;
+        else if (d->where == OPEN_HERE)  d->where = OPEN_IN_NEW_TAB;
+    }
     if (d->recent_mode) {
         if (d->match_count == 0) return OPEN_ACTION_NONE;
         snprintf(d->result, sizeof(d->result), "%s", d->recent[d->matches[d->selected]]);
@@ -401,17 +496,21 @@ typedef struct {
     SDL_Rect panel; // output pixels
     float pad, size, row_h;
     float list_y;   // the first match's top, from the panel's top
+    float box_y;    // in a folder's tab, the checkbox's row's, else 0
 } OpenDialogLayout;
 
-static OpenDialogLayout open_dialog_layout(int out_w, int out_h, float pr) {
+static OpenDialogLayout open_dialog_layout(bool in_folder, int out_w, int out_h, float pr) {
     OpenDialogLayout l = {};
     l.size   = OPEN_FONT_PX * pr;
     l.row_h  = SDL_roundf(l.size * 1.6f);
     l.pad    = SDL_roundf(10.0f * pr);
     l.list_y = l.pad + l.row_h + l.pad * 0.5f; // below the input row
     int w = (int)SDL_min((float)out_w - 2.0f * l.pad, OPEN_MAX_WIDTH_PX * pr);
-    // Input row, the list, and a footer row for errors / "n of m".
-    int h = (int)(l.list_y + OPEN_VISIBLE_ROWS * l.row_h + l.row_h + l.pad);
+    // Input row, the list, the checkbox's row if it has one, and a footer
+    // row for errors / "n of m".
+    float list_end = l.list_y + OPEN_VISIBLE_ROWS * l.row_h;
+    if (in_folder) l.box_y = list_end + SDL_roundf(l.pad * 0.5f);
+    int h = (int)((in_folder ? l.box_y + l.row_h : list_end) + l.row_h + l.pad);
     l.panel = (SDL_Rect){ (out_w - w) / 2, (int)SDL_max(l.pad, out_h * 0.08f), w, h };
     return l;
 }
@@ -427,18 +526,30 @@ static int open_dialog_match_at(const OpenDialog *d, OpenDialogLayout l, float x
     return i < d->match_count ? i : -1;
 }
 
+// Whether (x, y) is on the checkbox's row.
+static bool open_dialog_on_box(OpenDialogLayout l, float x, float y) {
+    x -= (float)l.panel.x + l.pad;
+    y -= (float)l.panel.y + l.box_y;
+    return l.box_y > 0.0f && x >= 0.0f && x < (float)l.panel.w - 2.0f * l.pad && y >= 0.0f && y < l.row_h;
+}
+
 // Handle a key, text or a mouse button going down.
 [[nodiscard]] static enum open_action open_dialog_handle_event(OpenDialog *d, const SDL_Event *e, int out_w, int out_h,
                                                                float pr) {
     if (e->type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
+        OpenDialogLayout l = open_dialog_layout(d->in_folder, out_w, out_h, pr);
+        float x = e->button.x * pr, y = e->button.y * pr;
+        if (e->button.button == SDL_BUTTON_LEFT && open_dialog_on_box(l, x, y)) {
+            open_dialog_toggle_only_folder(d); // each press, however fast
+            return OPEN_ACTION_NONE;
+        }
         // The second press of a double click does nothing: the first may
         // have gone into a folder, and there's another match there now.
         if (e->button.clicks % 2 == 0) return OPEN_ACTION_NONE;
-        OpenDialogLayout l = open_dialog_layout(out_w, out_h, pr);
-        float x = e->button.x * pr, y = e->button.y * pr;
         if (!SDL_PointInRect(&(SDL_Point){ (int)x, (int)y }, &l.panel)) return OPEN_ACTION_CLOSE;
         int i = e->button.button == SDL_BUTTON_LEFT ? open_dialog_match_at(d, l, x, y) : -1;
         if (i < 0) return OPEN_ACTION_NONE;
+        d->sel_moved = true;
         d->selected = i; // (if it can't be opened, the dialog stays, with this one selected)
         d->dirty = true;
         return open_dialog_accept(d, SDL_GetModState());
@@ -488,6 +599,9 @@ static int open_dialog_match_at(const OpenDialog *d, OpenDialogLayout l, float x
     case SDLK_P:
         if (ctrl && !shift) return OPEN_ACTION_TOGGLE_RECENT;
         break;
+    case SDLK_F:
+        if (ctrl && !shift && d->in_folder) open_dialog_toggle_only_folder(d);
+        break;
     }
     return OPEN_ACTION_NONE;
 }
@@ -508,9 +622,34 @@ static float open_dialog_draw_input(fz_device *dev, const OpenDialog *d, int fro
 // What the footer says the keys do. Each is spelled out in full: "Shift:
 // this pane" reads as if pressing Shift alone did it.
 static const char *open_dialog_hint(const OpenDialog *d) {
-    return d->in_folder
+    return open_dialog_on_folder_file(d)
         ? "Enter: this pane   Shift+Enter: new tab   Ctrl+Enter: split right   Ctrl+Shift+Enter: split down"
         : "Enter: new tab   Shift+Enter: this pane   Ctrl+Enter: split right   Ctrl+Shift+Enter: split down";
+}
+
+// Recent mode: what an empty input says.
+static void open_dialog_placeholder(const OpenDialog *d, char *out, size_t size) {
+    if (!d->in_folder) {
+        snprintf(out, size, "Recent files (type to filter, Ctrl+P for folders)");
+        return;
+    }
+    snprintf(out, size, "%s in %s%s (type to filter)", d->folder_partial ? "Some of the files (there are too many)" : "Files",
+             d->folder_name, d->only_folder ? "" : ", then recent files");
+}
+
+// The checkbox for only_folder, in the row at (x, y).
+static void open_dialog_draw_box(fz_device *dev, const OpenDialog *d, float x, float y, float row_h, float size, float pr) {
+    float side = SDL_roundf(13.0f * pr), top = y + SDL_roundf((row_h - side) * 0.5f);
+    fz_point frame[] = { { x, top }, { x + side, top }, { x + side, top + side }, { x, top + side }, { x, top } };
+    ui_stroke(dev, frame, SDL_arraysize(frame), SDL_max(1.0f, 1.25f * pr), d->only_folder ? theme.accent : theme.dim);
+    if (d->only_folder) {
+        fz_point check[] = { { x + side * 0.22f, top + side * 0.52f }, { x + side * 0.43f, top + side * 0.73f },
+                             { x + side * 0.79f, top + side * 0.28f } };
+        ui_stroke(dev, check, SDL_arraysize(check), 1.75f * pr, theme.accent);
+    }
+    float base = y + row_h * 0.5f + size * 0.35f, gap = SDL_roundf(8.0f * pr);
+    float end = ui_draw_text(dev, "Only show documents in this folder", -1, x + side + gap, base, size, theme.text);
+    ui_draw_text(dev, "Ctrl+F", -1, end + gap * 1.5f, base, size * 0.85f, theme.dim);
 }
 
 static void open_dialog_render(OpenDialog *d, SDL_Renderer *renderer, OpenDialogLayout l, float pr) {
@@ -550,6 +689,7 @@ static void open_dialog_render(OpenDialog *d, SDL_Renderer *renderer, OpenDialog
             pixmap_fill_rect(pix, (int)pad, (int)(list_y + (d->hover - d->list_scroll) * row_h), (int)input_w, (int)row_h,
                              ui_hover_color());
         }
+        if (d->box_hover) pixmap_fill_rect(pix, (int)pad, (int)l.box_y, (int)input_w, (int)row_h, ui_hover_color());
         int sel_row = d->selected - d->list_scroll;
         if (d->match_count > 0 && sel_row >= 0 && sel_row < OPEN_VISIBLE_ROWS) {
             pixmap_fill_rect(pix, (int)pad, (int)(list_y + sel_row * row_h), (int)input_w, (int)row_h, theme.selected);
@@ -564,7 +704,9 @@ static void open_dialog_render(OpenDialog *d, SDL_Renderer *renderer, OpenDialog
         }
         open_dialog_draw_input(dev, d, d->caret, d->input_len, x, input_y + text_dy, size);
         if (d->recent_mode && d->input_len == 0 && !ui_ime_composing()) {
-            ui_draw_text(dev, d->placeholder, -1, text_x0 + pad * 0.4f,
+            char placeholder[200];
+            open_dialog_placeholder(d, placeholder, sizeof(placeholder));
+            ui_draw_text(dev, placeholder, -1, text_x0 + pad * 0.4f,
                          input_y + text_dy, size, theme.dim);
         }
 
@@ -589,11 +731,13 @@ static void open_dialog_render(OpenDialog *d, SDL_Renderer *renderer, OpenDialog
             }
             y += row_h;
         }
-        if (d->match_count == 0 && d->valid_len == d->input_len) {
+        if (d->match_count == 0 && d->valid_len == d->input_len && !(d->in_folder && d->folder_listing)) {
             const char *empty = d->recent_mode && !d->in_folder ? "no recent files yet" : "no documents here";
             ui_draw_text(dev, empty, -1, pad * 1.6f, y + text_dy, size, theme.dim);
             y += row_h;
         }
+
+        if (d->in_folder) open_dialog_draw_box(dev, d, pad * 1.6f, l.box_y, row_h, size, pr);
 
         // Footer: position in the list, or an error; on the right, where
         // Enter opens the file (if there's room for it).
@@ -601,6 +745,8 @@ static void open_dialog_render(OpenDialog *d, SDL_Renderer *renderer, OpenDialog
         float footer_end = pad * 1.6f;
         if (d->error[0]) {
             footer_end = ui_draw_text(dev, d->error, -1, pad * 1.6f, y + text_dy, size, theme.invalid);
+        } else if (d->in_folder && d->folder_listing) {
+            footer_end = ui_draw_text(dev, "Looking through the folder…", -1, pad * 1.6f, y + text_dy, size, theme.dim);
         } else if (d->match_count > OPEN_VISIBLE_ROWS) {
             char info[64];
             snprintf(info, sizeof(info), "%d of %d", d->selected + 1, d->match_count);
@@ -633,13 +779,16 @@ static void open_dialog_draw(OpenDialog *d, SDL_Renderer *renderer, int out_w, i
     SDL_RenderFillRect(renderer, nullptr);
     SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_NONE);
 
-    OpenDialogLayout l = open_dialog_layout(out_w, out_h, pr);
+    OpenDialogLayout l = open_dialog_layout(d->in_folder, out_w, out_h, pr);
     SDL_Rect dst = l.panel;
     if (dst.w < 1 || dst.h < 1) return;
 
     int hover = open_dialog_match_at(d, l, mx, my);
     if (d->hover != hover) d->dirty = true;
     d->hover = hover;
+    bool box_hover = open_dialog_on_box(l, mx, my);
+    if (d->box_hover != box_hover) d->dirty = true;
+    d->box_hover = box_hover;
     if (d->dirty || !d->texture || d->tex_w != dst.w || d->tex_h != dst.h) {
         open_dialog_render(d, renderer, l, pr);
         d->dirty = false;

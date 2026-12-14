@@ -291,6 +291,8 @@ static bool find_running(const Reader *r) {
 // Whether the reader has more to do before what it shows is final.
 static bool reader_busy(void) {
     if (tab_count == 0) return false;
+    const Folder *f = tabs[active_tab].folder;
+    if (f && f->listing && !SDL_GetAtomicInt(&T.folders_held)) return true;
     for (Pane *p = pane_first_leaf(tabs[active_tab].root); p; p = pane_next_leaf(p)) {
         if (search_scanning(p->reader) || (find_running(p->reader) && !T.ignore_finds)) return true;
         if (p->reader->pages_missing > 0 && !T.ignore_renders) return true; // pages still rendering
@@ -3467,7 +3469,7 @@ TEST(open_dialog_spells_out_the_keys_that_open_a_file) {
     static OpenDialog d; // (the reader is parked: ui.ctx is free)
     ui_init();
     for (int in_folder = 0; in_folder <= 1; in_folder++) {
-        d.in_folder = in_folder;
+        d.in_folder = in_folder; // with nothing selected, as for one of the folder's
         const char *hint = open_dialog_hint(&d);
         CHECK(strstr(hint, in_folder ? "Enter: this pane " : "Enter: new tab ") == hint);
         CHECK(strstr(hint, in_folder ? " Shift+Enter: new tab " : " Shift+Enter: this pane "));
@@ -3528,7 +3530,7 @@ TEST(ctrl_p_quick_opens_recently_read_files) {
 static SDL_FPoint open_dialog_row(int row) {
     int w, h;
     output_size(&w, &h);
-    OpenDialogLayout l = open_dialog_layout(w, h, 1.0f);
+    OpenDialogLayout l = open_dialog_layout(false, w, h, 1.0f);
     return (SDL_FPoint){ (float)l.panel.x + 60, (float)l.panel.y + l.list_y + ((float)row + 0.5f) * l.row_h };
 }
 
@@ -3668,6 +3670,60 @@ TEST(a_click_outside_the_first_open_dialog_does_not_quit) {
     type(doc("sample.pdf")); // the dialog is still there
     key(SDL_SCANCODE_RETURN, 0);
     CHECK_STR(tab_name(0), "sample.pdf");
+}
+
+// What d (a dialog of the test's own) lists for `query`: the names, in order.
+static const char *quick_open_names(OpenDialog *d, const char *query) {
+    static char out[4096];
+    size_t n = 0;
+    out[0] = 0;
+    open_dialog_set_input(d, query);
+    for (int i = 0; i < d->match_count; i++) {
+        n += (size_t)snprintf(out + n, sizeof(out) - n, "%s|", strrchr(d->recent_shown[d->matches[i]], '/') + 1);
+    }
+    return out;
+}
+
+// Typing in quick open: words in any order, the best match first.
+TEST(quick_open_matches_words_in_any_order) {
+    launch(doc("sample.pdf"));
+    static OpenDialog d; // (the reader is parked: ui.ctx is free)
+    static const char *paths[] = {
+        "/b/maths/Particle Physics.pdf",
+        "/b/art/Birds of New Zealand.epub",
+        "/b/Knuth - The Art of Computer Programming.pdf",
+        "/b/1998knuth_tex.pdf",
+        "/b/open_dialog.pdf",
+    };
+    open_dialog_set_recent(&d, paths, nullptr, SDL_arraysize(paths));
+    open_dialog_begin_recent(&d, "", false, false);
+    const char *all = "Particle Physics.pdf|Birds of New Zealand.epub|Knuth - The Art of Computer Programming.pdf|"
+                      "1998knuth_tex.pdf|open_dialog.pdf|";
+    CHECK_STR(quick_open_names(&d, ""), all);
+    CHECK_STR(quick_open_names(&d, "  "), all);
+    CHECK_STR(quick_open_names(&d, "art KNUTH"), "Knuth - The Art of Computer Programming.pdf|");
+    // A word, then inside one, then in the folder's name.
+    CHECK_STR(quick_open_names(&d, "art"),
+              "Knuth - The Art of Computer Programming.pdf|Particle Physics.pdf|Birds of New Zealand.epub|");
+    CHECK_STR(quick_open_names(&d, "knuth"), "Knuth - The Art of Computer Programming.pdf|1998knuth_tex.pdf|");
+    CHECK_STR(quick_open_names(&d, "art/birds of"), "Birds of New Zealand.epub|");
+    // Words' first letters, and letters left out.
+    CHECK_STR(quick_open_names(&d, "bonz"), "Birds of New Zealand.epub|");
+    CHECK_STR(quick_open_names(&d, "opdlg"), "open_dialog.pdf|");
+    CHECK_STR(quick_open_names(&d, "knuth zebra"), "");
+    // In a folder's tab its documents go first, but not when they only
+    // match loosely and another has just what's typed.
+    static const char *in_folder[] = { "/f/The Old Cat.pdf", "/f/x/my birds.pdf", "/b/toc.pdf", "/b/Birds.pdf" };
+    static const char *shown[]     = { "f/The Old Cat.pdf",  "f/x/my birds.pdf",  "/b/toc.pdf", "/b/Birds.pdf" };
+    open_dialog_set_recent(&d, in_folder, shown, 4);
+    d.folder_count = 2;
+    open_dialog_begin_recent(&d, "", true, false);
+    CHECK_STR(quick_open_names(&d, "birds"), "my birds.pdf|Birds.pdf|");
+    CHECK_STR(quick_open_names(&d, "toc"), "toc.pdf|The Old Cat.pdf|");
+    CHECK_STR(quick_open_names(&d, "f/"), ""); // the folder itself isn't matched
+    CHECK_STR(quick_open_names(&d, "x/"), "my birds.pdf|");
+    open_dialog_toggle_only_folder(&d);
+    CHECK_STR(quick_open_names(&d, "toc"), "The Old Cat.pdf|");
 }
 
 TEST(quick_open_works_with_the_mouse) {
@@ -4888,6 +4944,205 @@ TEST(right_click_in_a_folder_tree_offers_ways_to_open) {
     CHECK_STR(bar_label(1), "My Books: Sample.pdf"); // as it was
 }
 
+// Ctrl+P in a folder's tab: the folder's documents come first and open in
+// the tab; the others read recently come after, and open in a new one.
+TEST(ctrl_p_in_a_folder_tab_lists_its_documents_first) {
+    const char *books = make_books();
+    launch(doc("labels.pdf"), doc("sample.pdf"));
+    open_folder(books);
+    CHECK_INT(tab_count, 3);
+    click_at(tree_row("wide.pdf"));
+    click_at(tree_row("Sample.pdf"));
+    // Read in the folder (but not the one here), the rest of it, the others.
+    static OpenDialog d; // (the reader is parked: ui.ctx is free)
+    quick_open_begin(&d, reader(), tab()->folder, false);
+    CHECK_INT(d.folder_count, 4);
+    const char *listed = quick_open_names(&d, "");
+    CHECK(strncmp(listed, "wide.pdf|toc.pdf|labels.pdf|broken.pdf|", 39) == 0);
+    CHECK_INT(d.recent_count, 6);
+    CHECK_CONTAINS(listed + 39, "sample.pdf|");
+    CHECK_CONTAINS(listed + 39, "labels.pdf|");
+    CHECK_STR(d.recent_shown[0], "My Books/wide.pdf");
+
+    ctrl(SDL_SCANCODE_P);
+    key(SDL_SCANCODE_RETURN, 0); // the one before, in this pane
+    CHECK_INT(tab_count, 3);
+    CHECK_STR(bar_label(2), "My Books: wide.pdf");
+    // Both labels.pdf match: the folder's is first.
+    ctrl(SDL_SCANCODE_P);
+    type("labels");
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_INT(tab_count, 3);
+    CHECK_STR(reader()->path, out_file("home/My Books/papers/labels.pdf"));
+    // The other one, by Enter: a new tab, and the folder's is as it was.
+    ctrl(SDL_SCANCODE_P);
+    type("labels");
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_INT(tab_count, 4);
+    CHECK_STR(reader()->path, doc("labels.pdf"));
+    CHECK(!folder());
+    CHECK_STR(bar_label(2), "My Books: labels.pdf");
+    // By a click, the same for each.
+    alt(SDL_SCANCODE_3);
+    ctrl(SDL_SCANCODE_P);
+    type("sample");
+    click_at(open_dialog_row(0));
+    CHECK_INT(tab_count, 4);
+    CHECK_STR(bar_label(2), "My Books: Sample.pdf");
+    ctrl(SDL_SCANCODE_P);
+    type("sample");
+    click_at(open_dialog_row(0)); // (the one here isn't listed)
+    CHECK_INT(tab_count, 5);
+    CHECK_STR(reader()->path, doc("sample.pdf"));
+    // Shift swaps them: one from elsewhere in this pane, the folder's in a new tab.
+    alt(SDL_SCANCODE_3);
+    ctrl(SDL_SCANCODE_P);
+    type("sample");
+    shift(SDL_SCANCODE_RETURN);
+    CHECK_INT(tab_count, 5);
+    CHECK_STR(reader()->path, doc("sample.pdf"));
+    CHECK(folder());
+    ctrl(SDL_SCANCODE_P);
+    type("toc");
+    shift(SDL_SCANCODE_RETURN);
+    CHECK_INT(tab_count, 6);
+    CHECK_STR(reader()->path, out_file("home/My Books/papers/old/toc.pdf"));
+    CHECK(!folder());
+    // In a tab with no folder, its documents are only listed if they've
+    // been read, and open in a new tab as any other.
+    ctrl(SDL_SCANCODE_P);
+    type("broken");
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_INT(tab_count, 6);
+    key(SDL_SCANCODE_ESCAPE, 0);
+    ctrl(SDL_SCANCODE_P);
+    type("my books/wide");
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_INT(tab_count, 7);
+    CHECK(!folder());
+    // Ctrl+P again lists folders, and once more is back to the folder's tab's list.
+    alt(SDL_SCANCODE_3);
+    ctrl(SDL_SCANCODE_P);
+    ctrl(SDL_SCANCODE_P);
+    ctrl(SDL_SCANCODE_P);
+    type("old/toc");
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_INT(tab_count, 7);
+    CHECK_STR(bar_label(2), "My Books: toc.pdf");
+}
+
+// The checkbox in a folder's tab leaves out the documents that aren't in
+// the folder. It's off each time the list comes up.
+TEST(quick_open_can_show_only_the_folders_documents) {
+    const char *books = make_books();
+    launch(doc("scans.pdf"));
+    open_folder(books);
+    int w, h;
+    output_size(&w, &h);
+    OpenDialogLayout l = open_dialog_layout(true, w, h, 1.0f);
+    SDL_FPoint box = { (float)l.panel.x + 60, (float)l.panel.y + l.box_y + l.row_h * 0.5f };
+    float blank = (float)(l.panel.x + l.panel.w) - 60.0f;
+
+    ctrl(SDL_SCANCODE_P);
+    CHECK_COLOR(blank, box.y, theme.panel);
+    mouse_move(box.x, box.y);
+    CHECK_COLOR(blank, box.y, ui_hover_color());
+    type("scans");
+    click_at(box);
+    key(SDL_SCANCODE_RETURN, 0); // nothing's listed
+    CHECK_INT(tab_count, 2);
+    click_at(box); // right after: not taken for a double click
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_INT(tab_count, 3);
+    CHECK_STR(tab_name(2), "scans.pdf");
+    // The same with Ctrl+F; what's typed stays.
+    alt(SDL_SCANCODE_2);
+    ctrl(SDL_SCANCODE_P);
+    type("scans");
+    ctrl(SDL_SCANCODE_F);
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_INT(tab_count, 3);
+    key(SDL_SCANCODE_ESCAPE, 0);
+    ctrl(SDL_SCANCODE_P); // off again
+    type("scans");
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_INT(tab_count, 4);
+    // "Find file in folder…" has it on.
+    alt(SDL_SCANCODE_2);
+    palette_run("find file in");
+    type("scans");
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_INT(tab_count, 4);
+    ctrl(SDL_SCANCODE_F);
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_INT(tab_count, 5);
+    // There's none in a tab with no folder: Ctrl+F does nothing.
+    ctrl(SDL_SCANCODE_P);
+    type("scans");
+    ctrl(SDL_SCANCODE_F);
+    key(SDL_SCANCODE_ESCAPE, 0);
+    CHECK_INT(tab_count, 5);
+}
+
+// Reading a big folder can take seconds (through a Flatpak's portal), so
+// Ctrl+P never waits for it: it shows what was there the last time, and
+// changes if that has.
+TEST(ctrl_p_does_not_wait_for_a_slow_folder) {
+    const char *books = make_books();
+    launch(doc("labels.pdf"));
+    // The first time it's listed: until then there are the recent files.
+    SDL_SetAtomicInt(&T.folders_held, 1);
+    open_folder(books);
+    CHECK(!folder()->listed);
+    ctrl(SDL_SCANCODE_P);
+    type("toc");
+    key(SDL_SCANCODE_RETURN, 0); // not found yet: the dialog stays
+    CHECK(!reader()->doc);
+    SDL_SetAtomicInt(&T.folders_held, 0);
+    step();
+    CHECK_INT(folder()->files.count, 5);
+    key(SDL_SCANCODE_RETURN, 0); // now it is; what was typed is still there
+    CHECK_STR(bar_label(1), "My Books: toc.pdf");
+    // From then on it's all there at once.
+    SDL_SetAtomicInt(&T.folders_held, 1);
+    make_link(out_file("home/My Books/a new sample.pdf"), doc("sample.pdf"));
+    ctrl(SDL_SCANCODE_P);
+    CHECK(folder()->listing);
+    type("wide");
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_STR(bar_label(1), "My Books: wide.pdf");
+    // The new file comes in above the selected one, which stays selected.
+    ctrl(SDL_SCANCODE_P);
+    type("pdf"); // toc (read here last), labels, broken, Sample, then labels (elsewhere)
+    key(SDL_SCANCODE_DOWN, 0);
+    key(SDL_SCANCODE_DOWN, 0);
+    key(SDL_SCANCODE_DOWN, 0);
+    SDL_SetAtomicInt(&T.folders_held, 0);
+    step();
+    CHECK_INT(folder()->files.count, 6);
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_STR(bar_label(1), "My Books: Sample.pdf");
+    ctrl(SDL_SCANCODE_P);
+    type("a new");
+    key(SDL_SCANCODE_RETURN, 0);
+    CHECK_STR(bar_label(1), "My Books: a new sample.pdf");
+    // The tab can be closed, and the reader quit, while it's being read.
+    SDL_SetAtomicInt(&T.folders_held, 1);
+    ctrl(SDL_SCANCODE_P);
+    key(SDL_SCANCODE_ESCAPE, 0);
+    CHECK(folder()->listing);
+    Folder *f = folder_new(books);
+    folder_list_start(f);
+    folder_free(f);
+    SDL_SetAtomicInt(&T.folders_held, 0);
+    wait_ms(50);
+    SDL_SetAtomicInt(&T.folders_held, 1);
+    ctrl(SDL_SCANCODE_P);
+    key(SDL_SCANCODE_ESCAPE, 0);
+    quit();
+    SDL_SetAtomicInt(&T.folders_held, 0);
+}
+
 // "Find file in folder…" lists every document in the folder, subfolders
 // too (but not round in circles through a link to a folder).
 TEST(find_file_in_folder_lists_all_its_documents) {
@@ -5090,6 +5345,25 @@ TEST(a_portal_folder_is_listed_by_its_real_path) {
     CHECK_LACKS(palette_item(i)->keys, "doc/4444");
     CHECK_CONTAINS(palette_item(i)->keys, "home");
     key(SDL_SCANCODE_ESCAPE, 0);
+    // The same document opened on its own has another portal path. Ctrl+P
+    // in the folder's tab still knows it's the folder's, and lists it once.
+    char other[PATH_MAX], other_host[PATH_MAX + 32], alone[PATH_MAX];
+    snprintf(other, sizeof(other), "%s", out_file("doc/4444/Books/other.pdf"));
+    snprintf(other_host, sizeof(other_host), "%s/other.pdf", host);
+    make_portal_file(other, other_host);
+    snprintf(alone, sizeof(alone), "%s", out_file("doc/5555/other.pdf"));
+    make_portal_file(alone, other_host);
+    static Reader r; // (the reader is parked)
+    REQUIRE(reader_open(&r, alone));
+    history_remember(&r);
+    ctrl(SDL_SCANCODE_P); // lists the folder again
+    key(SDL_SCANCODE_ESCAPE, 0);
+    CHECK_INT(folder()->files.count, 2);
+    static OpenDialog d;
+    quick_open_begin(&d, reader(), tab()->folder, false);
+    CHECK_STR(quick_open_names(&d, "other"), "other.pdf|");
+    CHECK_INT(d.folder_count, 1);
+    CHECK_STR(d.recent[0], other);
     // Opening one from there, the picker starts in the document's real folder.
     open_folder("");
     snprintf(want, sizeof(want), "%s/", host);
@@ -6099,6 +6373,7 @@ static const Test TESTS[] = {
     T_(open_dialog_spells_out_the_keys_that_open_a_file),
     T_(ctrl_p_quick_opens_recently_read_files),
     T_(open_dialog_works_with_the_mouse),
+    T_(quick_open_matches_words_in_any_order),
     T_(quick_open_works_with_the_mouse),
     T_(a_click_outside_the_open_dialog_closes_it),
     T_(a_click_outside_the_first_open_dialog_does_not_quit),
@@ -6129,6 +6404,9 @@ static const Test TESTS[] = {
     T_(a_folder_opens_in_one_tab_with_its_tree),
     T_(ctrl_click_in_a_folder_tree_splits),
     T_(right_click_in_a_folder_tree_offers_ways_to_open),
+    T_(ctrl_p_in_a_folder_tab_lists_its_documents_first),
+    T_(quick_open_can_show_only_the_folders_documents),
+    T_(ctrl_p_does_not_wait_for_a_slow_folder),
     T_(find_file_in_folder_lists_all_its_documents),
     T_(folders_are_remembered_and_their_tabs_restored),
     T_(a_folder_tree_follows_the_folder_and_scrolls),

@@ -43,7 +43,9 @@
 //                             (The palette's "Open folder…" opens a whole folder in one
 //                             tab, with its tree on the left: see folder.c)
 //   Ctrl+P                    quick open: a recently read file, opened the same ways
-//                             (see history.c)
+//                             (see history.c). In a folder's tab, the folder's documents
+//                             come first, and open in this pane (Shift+Enter: a new tab);
+//                             Ctrl+F or the checkbox leaves the others out
 //   Ctrl+Shift+T              reopen the last closed tab or pane, splits and all (again
 //                             for the one before; "Close other panes" comes back at once)
 //   Ctrl+Enter                split the pane: the same document in a new pane to the right
@@ -1231,6 +1233,7 @@ static void book_offset_changed(const Reader *r); // after the tabs
 #include "ui.c"
 #include "fairytale.c"
 #include "tropical.c"
+#include "fuzzy.c"
 #include "open_dialog.c"
 #include "tab_bar.c"
 #include "scrollbar.c"
@@ -1997,6 +2000,91 @@ static bool tabs_open_path(const char *path) {
     return true;
 }
 
+static int compare_strings(const void *a, const void *b) {
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+// What Ctrl+P lists in reader r's pane: the recently read files. In a
+// folder's tab (or nullptr) its documents come first: those read recently,
+// newest first, then the rest in the tree's order, as far as they're known
+// (see folder_list_start).
+static void quick_open_list(OpenDialog *d, const Reader *r, const Folder *folder) {
+    static const char *recent[HISTORY_MAX_FILES];
+    int recent_count = history_recent(recent, HISTORY_MAX_FILES, r->doc ? r->path : nullptr);
+    if (!folder) {
+        open_dialog_set_recent(d, recent, nullptr, recent_count);
+        return;
+    }
+
+    const FolderFiles *files = &folder->files;
+    Arena a = {};
+    size_t max = (size_t)(recent_count + files->count);
+    const char **paths = arena_push(&a, max * sizeof(*paths));
+    const char **shown = arena_push(&a, max * sizeof(*shown));
+    int count = 0;
+
+    // The folder's documents that are in the history. In a Flatpak, one
+    // opened on its own has another portal path than in the folder: it's
+    // known by the real one.
+    char host[PATH_MAX];
+    const char *real_folder = portal_host_path(folder->path, host, sizeof(host)) ? host : folder->path;
+    const char **seen = arena_push(&a, (max + 1) * sizeof(*seen)); // sorted, to leave them out of the rest
+    for (int i = 0; i < recent_count; i++) {
+        const char *inside = path_inside(recent_shown_path(recent[i]), real_folder);
+        char path[PATH_MAX], name[PATH_MAX];
+        if (!inside || !path_join(path, sizeof(path), folder->path, inside) ||
+            !path_join(name, sizeof(name), folder_name(folder), inside)) continue;
+        recent[i] = nullptr;
+        seen[count]  = paths[count] = arena_strdup(&a, path);
+        shown[count] = arena_strdup(&a, name);
+        count++;
+    }
+    int seen_count = count;
+    if (r->doc) { // left out, as from the recent files
+        const char *inside = path_inside(recent_shown_path(r->path), real_folder);
+        char path[PATH_MAX];
+        if (inside && path_join(path, sizeof(path), folder->path, inside)) seen[seen_count++] = arena_strdup(&a, path);
+    }
+    qsort(seen, (size_t)seen_count, sizeof(*seen), compare_strings);
+
+    for (int i = 0; i < files->count; i++) {
+        const char **path = (const char **)files->paths.base + i;
+        if (bsearch(path, seen, (size_t)seen_count, sizeof(*seen), compare_strings)) continue;
+        paths[count] = *path;
+        shown[count] = ((const char **)files->shown.base)[i];
+        count++;
+    }
+    int folder_count = count;
+    for (int i = 0; i < recent_count; i++) {
+        if (!recent[i]) continue;
+        paths[count] = recent[i];
+        shown[count] = recent_shown_path(recent[i]);
+        count++;
+    }
+    open_dialog_set_recent(d, paths, shown, count);
+    arena_release(&a);
+    d->folder_count   = folder_count;
+    d->folder_partial = files->partial;
+    d->folder_listing = !folder->listed;
+    snprintf(d->folder_name, sizeof(d->folder_name), "%.80s", folder_name(folder));
+}
+
+// Ctrl+P. `only`: with the checkbox on, in a folder's tab.
+static void quick_open_begin(OpenDialog *d, const Reader *r, Folder *folder, bool only) {
+    quick_open_list(d, r, folder);
+    open_dialog_begin_recent(d, r->path, folder != nullptr, only);
+    if (folder) folder_list_start(folder); // its files may have changed: quick_open_update then
+}
+
+// The list of the folder's documents changed while it's shown.
+static void quick_open_update(OpenDialog *d, const Reader *r, const Folder *folder) {
+    char selected[PATH_MAX] = "";
+    if (d->sel_moved && d->match_count > 0) snprintf(selected, sizeof(selected), "%s", d->recent[d->matches[d->selected]]);
+    int scroll = d->list_scroll;
+    quick_open_list(d, r, folder);
+    open_dialog_recent_changed(d, selected, scroll);
+}
+
 // Read r's document from its file again (it changed on disk: a PDF
 // being rebuilt, say), keeping the view: the place on the page it was
 // on, zoom, sidebar, back/forward, book page numbering and the search.
@@ -2305,7 +2393,8 @@ int main(int argc, char **argv) {
                                                  pixel_ratio, &strip);
             if (g.scrollable) folder->scroll = scrollbar_scroll_at(g, abs_my - tree_sb_grab);
         }
-        if (folder) folder_update(folder, tab->focus->reader->path, (float)panes_area.h, pixel_ratio);
+        if (folder && folder_update(folder, tab->focus->reader->path, (float)panes_area.h, pixel_ratio) &&
+            open_dialog.active && open_dialog.in_folder) quick_open_update(&open_dialog, tab->focus->reader, folder);
         // Dragging a tab: once the mouse is over another tab's place, the
         // dragged tab moves there (and the ones in between shift over).
         if (tab_drag >= 0) {
@@ -2800,16 +2889,14 @@ int main(int argc, char **argv) {
                     if (tab_is_blank(tab)) tabs_close(active_tab); // the blank tab started with: quit
                     break;
                 case OPEN_ACTION_TOGGLE_RECENT:
-                    if (open_dialog.recent_mode && !open_dialog.in_folder && use_picker) {
+                    if (!open_dialog.recent_mode) {
+                        quick_open_begin(&open_dialog, reader, folder, false);
+                    } else if (use_picker) {
                         // Ctrl+P back from recent files: the system picker takes over.
                         open_dialog_end(&open_dialog);
                         file_picker_begin(window, open_dialog.doc_path);
-                    } else if (open_dialog.recent_mode && !open_dialog.in_folder) {
-                        open_dialog_begin(&open_dialog, open_dialog.doc_path);
                     } else {
-                        static const char *recent[HISTORY_MAX_FILES];
-                        int n = history_recent(recent, HISTORY_MAX_FILES, reader->doc ? reader->path : nullptr);
-                        open_dialog_begin_recent(&open_dialog, open_dialog.doc_path, recent, n);
+                        open_dialog_begin(&open_dialog, open_dialog.doc_path);
                     }
                     break;
                 case OPEN_ACTION_OPEN_FILE:
@@ -3515,15 +3602,7 @@ int main(int argc, char **argv) {
                 break;
             case CMD_OPEN_FOLDER: file_picker_begin_folder(window, reader->path); break;
             case CMD_OPEN_RECENT_FOLDER: tabs_open_folder(window, palette.result.path); break;
-            case CMD_FIND_IN_FOLDER: {
-                if (!folder) break;
-                FolderFiles files = folder_files(ui.ctx, folder);
-                open_dialog_begin_in_folder(&open_dialog, reader->path, folder_name(folder), files.partial,
-                                            (const char **)files.paths.base, (const char **)files.shown.base, files.count);
-                arena_release(&files.paths);
-                arena_release(&files.shown);
-                arena_release(&files.text);
-            } break;
+            case CMD_FIND_IN_FOLDER: if (folder) quick_open_begin(&open_dialog, reader, folder, true); break;
             case CMD_OPEN_TREE_FILE: {
                 char err[512] = "";
                 if (open_document(tree_file, tree_where, divider, pane_min, err, sizeof(err))) {
@@ -3563,11 +3642,7 @@ int main(int argc, char **argv) {
                 }
             } break;
             case CMD_FOLDER_TREE: if (folder) folder->hidden = !folder->hidden; break;
-            case CMD_QUICK_OPEN: {
-                static const char *recent[HISTORY_MAX_FILES];
-                int n = history_recent(recent, HISTORY_MAX_FILES, reader->doc ? reader->path : nullptr);
-                open_dialog_begin_recent(&open_dialog, reader->path, recent, n);
-            } break;
+            case CMD_QUICK_OPEN: quick_open_begin(&open_dialog, reader, folder, false); break;
             case CMD_OPEN_RECENT_FILE: {
                 char err[512] = "";
                 if (open_document(palette.result.path, palette.where, divider, pane_min, err, sizeof(err))) {
@@ -3740,6 +3815,7 @@ int main(int argc, char **argv) {
     }
 
     find_quit();
+    folder_quit();
     single_instance_stop(); // new launches start their own reader from now on
     session_save(win);
     for (int i = 0; i < tab_count; i++) {
