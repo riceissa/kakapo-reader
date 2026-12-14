@@ -22,6 +22,7 @@ static void ui_init(void) {
     if (ui.ctx) return;
     ui.ctx = fz_new_context(nullptr, nullptr, FZ_STORE_DEFAULT);
     register_document_handlers(ui.ctx); // for fz_recognize_document: the open dialog lists what opens
+    prefer_japanese_kanji(ui.ctx);
     ui.font = fz_new_base14_font(ui.ctx, "Helvetica");
 }
 

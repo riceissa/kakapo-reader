@@ -325,6 +325,7 @@ static fz_document *find_open(fz_context *ctx, const char *path, int *page_count
     fz_var(pages);
     fz_try(ctx) {
         register_document_handlers(ctx);
+        prefer_japanese_kanji(ctx); // laid out as the reader does
         doc = fz_open_document(ctx, path);
         if (fz_needs_password(ctx, doc)) fz_throw(ctx, FZ_ERROR_ARGUMENT, "it needs a password");
         if (fz_is_document_reflowable(ctx, doc)) {

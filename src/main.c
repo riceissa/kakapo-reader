@@ -102,6 +102,7 @@
 #include <SDL3/SDL.h>
 #include <mupdf/fitz.h>
 #include <mupdf/pdf.h> // page labels
+#include <mupdf/ucdn.h> // UCDN_SCRIPT_HAN
 
 // Coding conventions (C23, handmade style) live in CLAUDE.md.
 
@@ -413,6 +414,33 @@ static void register_document_handlers(fz_context *ctx) {
 #endif
 }
 
+// Kanji are drawn the Japanese way unless the text says it's in another
+// language (an EPUB's lang attribute): MuPDF's own choice is the Traditional
+// Chinese forms, also for all of the interface, whose text has no language.
+// MuPDF asks this hook first for a font for characters the text's own font
+// lacks. It asks once per context for all languages but ja, ko, zh-Hans and
+// zh-Hant (which get their own fonts anyway) and keeps the answer, so in a
+// document mixing plain "zh" and unmarked text the first one seen decides.
+static fz_font *load_fallback_font(fz_context *ctx, int script, int language, int serif, int bold, int italic) {
+    if (script != UCDN_SCRIPT_HAN) return nullptr; // nullptr: MuPDF's choice
+    switch (language) {
+    case FZ_LANG_ko:
+    case FZ_LANG_zh:
+    case FZ_LANG_zh_Hans:
+    case FZ_LANG_zh_Hant:
+        return nullptr;
+    }
+    int size = 0, subfont = 0;
+    const unsigned char *data = fz_lookup_cjk_font_by_language(ctx, "ja", &size, &subfont);
+    if (!data) return nullptr;
+    return fz_new_font_from_memory(ctx, nullptr, data, size, subfont, 0);
+}
+
+// For every context that draws or lays out text.
+static void prefer_japanese_kanji(fz_context *ctx) {
+    fz_install_load_system_font_funcs(ctx, nullptr, nullptr, load_fallback_font);
+}
+
 // Page i's size. A page that fails to load gets the size of a US Letter
 // page. (On its own, out of reader_open's loop: variables changed inside
 // a fz_try must be fz_var'd, or an optimized build may lose the change.)
@@ -472,6 +500,7 @@ static bool path_is_one_line(const char *path) {
     bool ok = true;
     fz_try(ctx) {
         register_document_handlers(ctx);
+        prefer_japanese_kanji(ctx);
         r->doc = fz_open_document(ctx, path);
         if (fz_is_document_reflowable(ctx, r->doc)) {
             fz_layout_document(ctx, r->doc, REFLOW_PAGE_W, REFLOW_PAGE_H, REFLOW_EM);

@@ -3410,6 +3410,70 @@ TEST(only_the_formats_the_reader_supports_open) {
                                                                                  : "pdf;epub;xps;oxps;cbz;fb2;mobi");
 }
 
+// The glyph MuPDF draws 近 with in `language`. Its Japanese and Chinese
+// forms differ, and are different glyphs of the same built-in font.
+static int kanji_glyph(fz_context *ctx, fz_font *base, fz_text_language language) {
+    fz_font *font = nullptr;
+    return fz_encode_character_with_fallback(ctx, base, 0x8FD1, 0, language, &font);
+}
+
+TEST(kanji_are_japanese_unless_marked_otherwise) {
+    launch(doc("book.epub"));
+    // A context without the reader's font hook, for MuPDF's own choices.
+    fz_context *plain = fz_new_context(nullptr, nullptr, FZ_STORE_DEFAULT);
+    fz_font *base = fz_new_base14_font(plain, "Helvetica");
+    int ja   = kanji_glyph(plain, base, FZ_LANG_ja);
+    int hans = kanji_glyph(plain, base, FZ_LANG_zh_Hans);
+    int hant = kanji_glyph(plain, base, FZ_LANG_zh_Hant);
+    int zh   = kanji_glyph(plain, base, FZ_LANG_zh);
+    CHECK(ja > 0 && ja != hans && ja != hant);
+    fz_drop_font(plain, base);
+    fz_drop_context(plain);
+
+    // The interface (the reader is parked: ui.ctx is free): the pixels of
+    // text drawn as the sidebar and the tabs draw theirs.
+    fz_pixmap *pix[3];
+    for (int i = 0; i < 3; i++) {
+        pix[i] = fz_new_pixmap(ui.ctx, fz_device_rgb(ui.ctx), 64, 64, nullptr, 0);
+        fz_clear_pixmap_with_value(ui.ctx, pix[i], 0xFF);
+        fz_device *dev = fz_new_draw_device(ui.ctx, fz_identity, pix[i]);
+        if (i == 0) {
+            ui_draw_text(dev, "近", -1, 4, 52, 56, 0x000000);
+        } else {
+            float black[3] = {};
+            fz_text *text = fz_new_text(ui.ctx);
+            fz_show_string(ui.ctx, text, ui.font, fz_make_matrix(56, 0, 0, -56, 4, 52), "近", 0, 0, FZ_BIDI_LTR,
+                           i == 1 ? FZ_LANG_ja : FZ_LANG_zh_Hant);
+            fz_fill_text(ui.ctx, dev, text, fz_identity, fz_device_rgb(ui.ctx), black, 1.0f, fz_default_color_params);
+            fz_drop_text(ui.ctx, text);
+        }
+        fz_close_device(ui.ctx, dev);
+        fz_drop_device(ui.ctx, dev);
+    }
+    size_t size = (size_t)pix[0]->stride * 64;
+    CHECK(memcmp(pix[0]->samples, pix[1]->samples, size) == 0);
+    CHECK(memcmp(pix[0]->samples, pix[2]->samples, size) != 0);
+    for (int i = 0; i < 3; i++) fz_drop_pixmap(ui.ctx, pix[i]);
+
+    // Documents: text in no language or a wrong one, and text that says
+    // it's Chinese.
+    fz_context *ctx = reader()->ctx;
+    base = fz_new_base14_font(ctx, "Helvetica");
+    CHECK_INT(kanji_glyph(ctx, base, FZ_LANG_UNSET), ja);
+    CHECK_INT(kanji_glyph(ctx, base, fz_text_language_from_string("en")), ja);
+    CHECK_INT(kanji_glyph(ctx, base, FZ_LANG_zh_Hans), hans);
+    CHECK_INT(kanji_glyph(ctx, base, FZ_LANG_zh_Hant), hant);
+    fz_drop_font(ctx, base);
+
+    // A document all in plain "zh" keeps MuPDF's choice.
+    ctx = fz_new_context(nullptr, nullptr, FZ_STORE_DEFAULT);
+    prefer_japanese_kanji(ctx);
+    base = fz_new_base14_font(ctx, "Helvetica");
+    CHECK_INT(kanji_glyph(ctx, base, FZ_LANG_zh), zh);
+    fz_drop_font(ctx, base);
+    fz_drop_context(ctx);
+}
+
 // The Flatpak's MuPDF is built without what a reader never uses (see the
 // manifest; security audit F4): PDF JavaScript, the Office and plain-text
 // handlers, and DOCX output. The system's MuPDF (the native build) has
@@ -6400,6 +6464,7 @@ static const Test TESTS[] = {
     T_(file_picker_opens_several_files_in_tabs_of_their_own),
     T_(file_picker_fills_the_blank_tab_with_the_first_of_several),
     T_(file_picker_says_which_of_several_files_were_left_out),
+    T_(kanji_are_japanese_unless_marked_otherwise),
     T_(flatpak_mupdf_leaves_out_what_a_reader_never_uses),
     T_(open_dialog_dims_the_document_behind_it),
     T_(open_dialog_spells_out_the_keys_that_open_a_file),
