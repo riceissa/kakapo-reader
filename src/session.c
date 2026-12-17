@@ -271,7 +271,7 @@ static void session_load_window(SessionWindow *win) {
 }
 
 // Try again to open missing reader r's document (see Reader.missing), and
-// go where it was left. If it still can't be opened, r stays missing and
+// go where it was left, with its back/forward history. If it still can't be opened, r stays missing and
 // r->error says why.
 [[nodiscard]] static bool reader_reopen(Reader *r) {
     Reader fresh = {};
@@ -289,6 +289,10 @@ static void session_load_window(SessionWindow *win) {
     fresh.pixel_ratio      = r->pixel_ratio;
     fresh.max_texture_size = r->max_texture_size;
     fresh.scale            = reader_compute_scale(&fresh);
+    memcpy(fresh.back, r->back, sizeof(r->back));
+    memcpy(fresh.forward, r->forward, sizeof(r->forward));
+    fresh.back_count    = r->back_count;
+    fresh.forward_count = r->forward_count;
     reader_close(r);
     *r = fresh;
     printf("reopened '%s' (%d pages)\n", r->path, r->page_count);

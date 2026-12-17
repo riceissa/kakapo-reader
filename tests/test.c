@@ -4545,6 +4545,89 @@ TEST(ctrl_shift_t_reopens_closed_panes_in_their_split) {
     CHECK_INT(pane_count(tab()->root), 4);
 }
 
+// Whether the reader has a file open whose name ends in `name`.
+static bool file_is_open(const char *name) {
+    DIR *dp = opendir("/proc/self/fd");
+    REQUIRE(dp);
+    bool found = false;
+    struct dirent *de;
+    while ((de = readdir(dp))) {
+        char target[PATH_MAX];
+        ssize_t n = readlinkat(dirfd(dp), de->d_name, target, sizeof(target) - 1);
+        if (n < 0) continue;
+        target[n] = 0;
+        size_t len = strlen(name);
+        if ((size_t)n >= len && strcmp(target + n - len, name) == 0) found = true;
+    }
+    closedir(dp);
+    return found;
+}
+
+// So that an external drive can be removed once its tabs are closed.
+TEST(closing_a_tab_or_pane_lets_go_of_its_file) {
+    launch(doc("labels.pdf"), doc("sample.pdf"));
+    CHECK(file_is_open("/sample.pdf"));
+    // Read at 110%, with a jump to go back from, in two panes.
+    key(SDL_SCANCODE_EQUALS, SDL_KMOD_LCTRL);
+    float start_y = reader()->scroll_y;
+    key(SDL_SCANCODE_END, 0);
+    key(SDL_SCANCODE_F12, 0);
+    float y = reader()->scroll_y, zoom = reader()->zoom;
+    int back = reader()->back_count;
+    CHECK(y > 0.0f);
+    CHECK(back > 0);
+    ctrl(SDL_SCANCODE_RETURN);
+    ctrl(SDL_SCANCODE_W);
+    CHECK_INT(closed_count, 1);
+    CHECK(closed[0].gone->reader->doc == nullptr);
+    CHECK(file_is_open("/sample.pdf")); // in the other pane
+    ctrl(SDL_SCANCODE_W);
+    CHECK_INT(tab_count, 1);
+    CHECK(!file_is_open("/sample.pdf"));
+    CHECK(file_is_open("/labels.pdf"));
+
+    // Ctrl+Shift+T opens it again, as it was.
+    ctrl_shift(SDL_SCANCODE_T);
+    CHECK(file_is_open("/sample.pdf"));
+    CHECK(reader()->doc && !reader()->missing);
+    CHECK_STR(window_title(), "sample.pdf");
+    CHECK_NEAR(reader()->scroll_y, y, 0.01);
+    CHECK_NEAR(reader()->zoom, zoom, 0.001);
+    CHECK(reader()->sidebar_open);
+    CHECK_INT(reader()->back_count, back);
+    alt(SDL_SCANCODE_LEFT);
+    CHECK_NEAR(reader()->scroll_y, start_y, 0.01);
+    ctrl_shift(SDL_SCANCODE_T);
+    CHECK_INT(pane_count(tab()->root), 2);
+    CHECK(reader()->doc != nullptr);
+    CHECK_NEAR(reader()->scroll_y, y, 0.01);
+
+    // "Close other panes" lets go of them too.
+    palette_run("close other panes");
+    CHECK(closed[closed_count - 1].gone->reader->doc == nullptr);
+    ctrl_shift(SDL_SCANCODE_T);
+    for (Pane *p = pane_first_leaf(tab()->root); p; p = pane_next_leaf(p)) CHECK(p->reader->doc != nullptr);
+}
+
+// The drive was removed after closing the tab: it comes back missing, and
+// where it was once the drive is back.
+TEST(ctrl_shift_t_after_the_drive_is_gone_brings_back_a_missing_tab) {
+    plug_in_drive();
+    launch(doc("labels.pdf"), drive_doc());
+    key(SDL_SCANCODE_END, 0);
+    float y = reader()->scroll_y;
+    ctrl(SDL_SCANCODE_W);
+    unlink(drive_doc());
+    ctrl_shift(SDL_SCANCODE_T);
+    CHECK_INT(tab_count, 2);
+    CHECK(reader()->missing);
+    CHECK_STR(window_title(), "Missing: sample.pdf");
+    plug_in_drive();
+    ctrl(SDL_SCANCODE_R);
+    CHECK(!reader()->missing);
+    CHECK_NEAR(reader()->scroll_y, y, 0.01);
+}
+
 TEST(ctrl_shift_t_remembers_the_last_twenty_closed) {
     launch(doc("sample.pdf"));
     for (int i = 0; i < CLOSED_MAX + 1; i++) {
@@ -6453,6 +6536,8 @@ static const Test TESTS[] = {
     T_(dragging_a_divider_resizes_panes),
     T_(panes_too_small_to_share_dont_split),
     T_(ctrl_shift_t_reopens_closed_panes_in_their_split),
+    T_(closing_a_tab_or_pane_lets_go_of_its_file),
+    T_(ctrl_shift_t_after_the_drive_is_gone_brings_back_a_missing_tab),
     T_(ctrl_shift_t_remembers_the_last_twenty_closed),
     T_(open_dialog_lists_folders_then_documents),
     T_(open_dialog_filters_and_goes_into_folders),

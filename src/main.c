@@ -290,10 +290,11 @@ typedef struct {
     // or F5 tries again, and so does switching to its tab (see
     // reader_reopen in session.c). Ctrl+W closes it like any other.
     bool missing;
-    // Missing only because nobody has looked at it yet: from the last
-    // session, or one of several files picked at once (see file_picker.c).
-    // It's opened when its tab is first switched to; if that fails, it's
-    // missing like any other.
+    // Missing only because it isn't needed now: from the last session, or
+    // one of several files picked at once (see file_picker.c), and nobody
+    // has looked at it yet; or its tab or pane is closed (see
+    // reader_put_away). It's opened when its tab is switched to or brought
+    // back; if that fails, it's missing like any other.
     bool untried;
     struct {
         int   zoom_pct, page;
@@ -1519,11 +1520,14 @@ static bool pane_contains(const Pane *p, const Pane *node) {
 
 // --- Reopening closed tabs and panes (Ctrl+Shift+T) --------------------------
 //
-// Closing a tab or pane doesn't free it: it goes on the `closed` stack as it
-// was, documents open, scroll positions, back/forward history and all, and
-// Ctrl+Shift+T puts the newest back. Each document's position still goes
-// into the file history when it's closed (only the page textures go). The
-// oldest is freed once there are CLOSED_MAX. Not kept across sessions.
+// Closing a tab or pane doesn't free it: it goes on the `closed` stack with
+// its splits, and Ctrl+Shift+T puts the newest back. Its documents are
+// really closed, though: one left open would keep its external drive from
+// being removed. What stays is each one's path, place and back/forward
+// history (see reader_put_away), to open it again from the file; if that's
+// gone by then, it comes back missing. Its position goes into the file
+// history too. The oldest is freed once there are CLOSED_MAX. Not kept
+// across sessions.
 //
 // A closed tab comes back where it was in the tab bar. A closed pane comes
 // back into its tab's tree: the split it was half of is kept with it (not
@@ -1551,8 +1555,35 @@ typedef struct {
 static Closed closed[CLOSED_MAX];
 static int    closed_count;
 
+// Close r's document, so that nothing uses its file any more, but keep what
+// tab_reopen_missing needs to open it again where it was.
+static void reader_put_away(Reader *r) {
+    if (!r->doc) return; // blank, missing already, or a list of matches
+    int page = reader_current_page(r);
+    Reader away = {
+        .missing          = true,
+        .untried          = true,
+        .zoom             = r->zoom,
+        .scale            = r->scale,
+        .pixel_ratio      = r->pixel_ratio,
+        .max_texture_size = r->max_texture_size,
+        .back_count       = r->back_count,
+        .forward_count    = r->forward_count,
+    };
+    away.spot.zoom_pct     = zoom_percent(r->zoom);
+    away.spot.page         = page;
+    away.spot.offset       = r->scroll_y - r->page_top[page];
+    away.spot.center_x     = r->center_x;
+    away.spot.sidebar_open = r->sidebar_open;
+    memcpy(away.path, r->path, sizeof(away.path));
+    memcpy(away.back, r->back, sizeof(away.back));
+    memcpy(away.forward, r->forward, sizeof(away.forward));
+    reader_close(r);
+    *r = away;
+}
+
 // Put each document's position into the file history (so opening it again
-// later comes back there) and drop the page textures.
+// later comes back there) and close it.
 static void pane_put_away(Pane *p) {
     if (p->split != SPLIT_NONE) {
         pane_put_away(p->child[0]);
@@ -1561,8 +1592,7 @@ static void pane_put_away(Pane *p) {
     }
     if (p->reader->doc) history_remember(p->reader);
     find_stop(p->reader);
-    reader_invalidate_cache(p->reader);
-    p->reader->selecting = false;
+    reader_put_away(p->reader);
 }
 
 static void closed_push(Closed c) {
@@ -1825,8 +1855,10 @@ static bool tabs_insert(Pane *root, Folder *folder, const Reader *focus, int ind
     return true;
 }
 
+static bool tab_reopen_missing(Tab *t); // below, after session.c and history.c
+
 // Ctrl+Shift+T: reopen the last tab or pane closed (see `closed`), and
-// switch to it. Returns false if there's nothing to reopen (or no room).
+// switch to it. A document that can't be opened any more comes back missing. Returns false if there's nothing to reopen (or no room).
 static bool tabs_reopen_closed(void) {
     if (closed_count == 0) return false;
     if (!closed[closed_count - 1].split && tab_count == MAX_TABS) return false;
@@ -1835,8 +1867,7 @@ static bool tabs_reopen_closed(void) {
         Closed c = closed[--closed_count];
         more = c.more;
         for (Pane *p = pane_first_leaf(c.gone); p; p = pane_next_leaf(p)) {
-            history_restore_book_offset(p->reader); // may have been set elsewhere meanwhile
-            p->sidebar.drawn[0] = 0;                // the theme may have changed meanwhile
+            p->sidebar.drawn[0] = 0; // the theme may have changed meanwhile
         }
         if (!c.split) {
             tabs_insert(c.gone, c.folder, c.focus, c.tab_index);
@@ -1860,6 +1891,7 @@ static bool tabs_reopen_closed(void) {
         tabs_activate(t);
         tab_focus_reader(&tabs[t], c.focus);
     } while (more && closed_count > 0);
+    tab_reopen_missing(&tabs[active_tab]);
     return true;
 }
 
@@ -1907,8 +1939,8 @@ static void save_places(SessionWindow win) {
 #include "palette.c"
 #include "about.c"
 
-// Ctrl+R / F5, and switching to a tab: try again to open the tab's
-// missing documents (see Reader.missing). Returns whether any opened.
+// Ctrl+R / F5, switching to a tab, and Ctrl+Shift+T: try (again) to open the
+// tab's missing documents (see Reader.missing). Returns whether any opened.
 static bool tab_reopen_missing(Tab *t) {
     bool any = false;
     for (Pane *p = pane_first_leaf(t->root); p; p = pane_next_leaf(p)) {
@@ -3807,6 +3839,7 @@ int main(int argc, char **argv) {
                 panning = false;
                 divider_dragging = nullptr;
                 toolbar_end_edit(&toolbar);
+                toolbar.drawn[0] = 0; // its key has the document's address, which may be reused
                 pressed_link = nullptr;
                 described_link = nullptr;
                 if (!menu.for_toolbar) menu.open = false; // it was about what was there
