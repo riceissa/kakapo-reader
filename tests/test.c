@@ -910,32 +910,33 @@ static void toolbar_menu_at(const char *file, int line, enum menu_item item) {
     menu_pick_in(file, line, &m, item);
 }
 
-// The right-click menu the reader opens at p (built as main() does).
-static Menu context_menu_at(SDL_FPoint p) {
+// Build into m the right-click menu the reader opens at p (as main() does).
+// Don't copy m after: its search entry's label points into it.
+static void context_menu_at(Menu *m, SDL_FPoint p) {
     Reader *r = reader();
     PaneGeometry g = geometry();
     bool on_page = false;
     TextPos pos = reader_hit_test(r, p.x - (float)g.view.x, p.y - (float)g.view.y, g.view.w, &on_page);
     char *selected = reader_selection_text_or_log(r, false);
     fz_link *link = on_page ? reader_link_at(r, pos) : nullptr;
-    Menu m = {};
     bool image = on_page && reader_has_image_at(r, pos);
-    menu_open_context(&m, p.x, p.y, r, selected, link, image ? &pos : nullptr, tab()->root->split != SPLIT_NONE);
+    menu_open_context(m, p.x, p.y, r, selected, link, image ? &pos : nullptr, tab()->root->split != SPLIT_NONE);
     free(selected);
-    return m;
 }
 
 // Right-click at p and pick `item`.
 #define context_menu(p, item) context_menu_pick(__FILE__, __LINE__, p, item)
 static void context_menu_pick(const char *file, int line, SDL_FPoint p, enum menu_item item) {
     right_click(p.x, p.y);
-    Menu m = context_menu_at(p);
+    Menu m = {};
+    context_menu_at(&m, p);
     menu_pick_in(file, line, &m, item);
 }
 
 // Whether the right-click menu at p would offer `item` (and not dimmed).
 static bool context_menu_has(SDL_FPoint p, enum menu_item item) {
-    Menu m = context_menu_at(p);
+    Menu m = {};
+    context_menu_at(&m, p);
     return menu_item_enabled(&m, item);
 }
 
